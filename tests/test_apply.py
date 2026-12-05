@@ -28,8 +28,8 @@ from openbot_setup.constants import (
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.openbot_db_writer import check_openbot_not_running
 from openbot_setup.planning import plan_openbot
-from openbot_setup.safe_storage import encrypt_obk1_base64, encrypt_v10_base64
-from test_export import CLI_BIN, _seed_full_openbot_dir
+from openbot_setup.safe_storage import encrypt_obk1_base64
+from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
 from test_openbot_db import create_empty_v73_db
 
 
@@ -178,7 +178,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -219,7 +219,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -300,7 +300,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -343,7 +343,7 @@ class ApplyTests(unittest.TestCase):
                 password: str | None = None
                 if mode == "v10":
                     password = "e2e-apply-v10-password"
-                    _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+                    _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
                     key_args = ["--vault-key", password]
                 else:
                     file_key = os.urandom(32)
@@ -683,7 +683,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -710,7 +710,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-prop"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -798,7 +798,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -870,7 +870,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(
@@ -934,7 +934,7 @@ class ApplyTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             self._run_cli(

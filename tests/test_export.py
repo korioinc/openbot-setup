@@ -12,6 +12,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 
+from openbot_setup import __version__
 from openbot_setup.bindings import binding_path, load_bindings, write_bindings
 from openbot_setup.constants import (
     AGENTS_DIRNAME,
@@ -27,11 +28,15 @@ from openbot_setup.constants import (
 )
 from openbot_setup.domain import ResourceBinding
 from openbot_setup.planning import plan_openbot
-from openbot_setup.safe_storage import encrypt_obk1_base64, encrypt_v10_base64
+from openbot_setup.safe_storage import SafeStorageResolver, encrypt_obk1_base64
 from test_openbot_db import create_empty_v73_db, create_fixture_db
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLI_BIN = PROJECT_ROOT / "bin" / "openbot-setup"
+
+
+def _encrypt_host_secret(plaintext: str, password: str) -> str:
+    return SafeStorageResolver(password).encrypt_base64(plaintext, "test-seed")
 
 
 def _seed_full_openbot_dir(data_dir: Path, encrypt_fn: Callable[[str], str]) -> None:
@@ -270,7 +275,7 @@ class ExportCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             res_ver = self._run_cli(["--version"], Path(tmp))
             self.assertEqual(res_ver.returncode, 0)
-            self.assertIn("openbot-setup 0.1.0", res_ver.stdout)
+            self.assertIn(f"openbot-setup {__version__}", res_ver.stdout)
 
             res_help = self._run_cli(["export", "--help"], Path(tmp))
             self.assertEqual(res_help.returncode, 0)
@@ -282,7 +287,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             out_dir = root / "repo-export"
             out_dir.mkdir()
@@ -313,7 +318,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             out_dir = root / "repo-export"
             out_dir.mkdir()
 
@@ -354,7 +359,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             other_dir = root / "other-openbot"
             other_dir.mkdir()
             out_dir = root / "repo-export"
@@ -379,7 +384,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_shared = data_dir / "workspaces" / "agent-a" / ".agents" / "skills" / "shared-tool"
             ws_shared.mkdir(parents=True)
@@ -421,7 +426,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             instr_file = data_dir / "workspaces" / "agent-a" / "AGENTS.md"
             instr_file.write_text("# Instructions A\nLine two", encoding="utf-8")
 
@@ -457,7 +462,7 @@ class ExportCliTests(unittest.TestCase):
                 json.dumps(
                     {
                         "version": 1,
-                        "record": encrypt_v10_base64(
+                        "record": _encrypt_host_secret(
                             '{"logins":[],"cards":[],"contacts":[],"apiKeys":[]}',
                             password,
                         ),
@@ -490,7 +495,7 @@ class ExportCliTests(unittest.TestCase):
 
             legacy_data = root / "legacy-openbot-data"
             legacy_data.mkdir()
-            _seed_full_openbot_dir(legacy_data, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(legacy_data, lambda s: _encrypt_host_secret(s, password))
             legacy_out = root / "legacy-repo-export"
             legacy_out.mkdir()
             write_bindings(
@@ -545,7 +550,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             out_dir = root / "repo-export"
             out_dir.mkdir()
@@ -575,7 +580,7 @@ class ExportCliTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             out_dir = root / "repo-export"
             out_dir.mkdir()

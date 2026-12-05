@@ -15,8 +15,7 @@ from openbot_setup.constants import OPENBOT_DB_FILENAME
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
 from openbot_setup.planning import plan_openbot
-from openbot_setup.safe_storage import encrypt_v10_base64
-from test_export import CLI_BIN, _seed_full_openbot_dir
+from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
 
 
 class PlanTests(unittest.TestCase):
@@ -45,7 +44,7 @@ class PlanTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
 
@@ -91,7 +90,7 @@ class PlanTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
 
@@ -128,7 +127,7 @@ class PlanTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
 
@@ -226,7 +225,7 @@ class PlanTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
 

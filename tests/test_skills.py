@@ -20,9 +20,8 @@ from openbot_setup.errors import ExportError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
 from openbot_setup.rendering import render_plan
-from openbot_setup.safe_storage import encrypt_v10_base64
 from openbot_setup.skills import index_shared_skills
-from test_export import _seed_full_openbot_dir
+from test_export import _encrypt_host_secret, _seed_full_openbot_dir
 
 
 class SkillsLifecycleTests(unittest.TestCase):
@@ -61,7 +60,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_a = data_dir / "workspaces" / "agent-a"
             builtin_dir = ws_a / ".agents" / "skills" / "openbot-data"
@@ -172,7 +171,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
@@ -214,7 +213,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_a = data_dir / "workspaces" / "agent-a"
             for slug in ("sample-skill", "legacy-skill", "pack-main", "pack-main-sub"):
@@ -318,7 +317,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
@@ -365,7 +364,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_a = data_dir / "workspaces" / "agent-a"
             claude_sample = ws_a / ".claude" / "skills" / "sample-skill"

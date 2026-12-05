@@ -30,7 +30,7 @@ from openbot_setup.openbot_files import (
     read_sidebar_pins,
     read_vault_record,
 )
-from openbot_setup.safe_storage import SafeStorageResolver, encrypt_v10_base64
+from openbot_setup.safe_storage import SafeStorageResolver
 
 
 class OpenBotFilesTests(unittest.TestCase):
@@ -185,6 +185,7 @@ class OpenBotFilesTests(unittest.TestCase):
 
     def test_vault_and_custom_secrets_decryption_ignores_logins_cards_contacts(self) -> None:
         password = "vault-test-password"
+        storage = SafeStorageResolver(password)
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
             vault_payload = {
@@ -206,7 +207,7 @@ class OpenBotFilesTests(unittest.TestCase):
                 json.dumps(
                     {
                         "version": 1,
-                        "record": encrypt_v10_base64(json.dumps(vault_payload), password),
+                        "record": storage.encrypt_base64(json.dumps(vault_payload), "test-seed"),
                     }
                 ),
                 encoding="utf-8",
@@ -222,14 +223,14 @@ class OpenBotFilesTests(unittest.TestCase):
                                 "baseUrl": "http://provider.example.com/v1",
                                 "models": [],
                                 "harness": "pi",
-                                "secret": encrypt_v10_base64(
+                                "secret": storage.encrypt_base64(
                                     json.dumps(
                                         {
                                             "apiKey": "provider-secret-123",
                                             "headers": [{"key": "X-Auth", "value": "hdr-val"}],
                                         }
                                     ),
-                                    password,
+                                    "test-seed",
                                 ),
                             }
                         ],
@@ -248,9 +249,9 @@ class OpenBotFilesTests(unittest.TestCase):
                                 "command": "custom-cli",
                                 "args": [],
                                 "envNames": ["CLI_TOKEN"],
-                                "secret": encrypt_v10_base64(
+                                "secret": storage.encrypt_base64(
                                     json.dumps({"values": {"CLI_TOKEN": "cli-secret-val"}}),
-                                    password,
+                                    "test-seed",
                                 ),
                             }
                         ],
@@ -265,7 +266,6 @@ class OpenBotFilesTests(unittest.TestCase):
             (keys_dir / "AGENT_ONLY_KEY").write_text("stale-mirror", encoding="utf-8")
             (keys_dir / "PLAIN_UNMIGRATED").write_text("plain-val\n", encoding="utf-8")
 
-            storage = SafeStorageResolver(password)
             snap = read_files_snapshot(data_dir, storage)
             self.assertEqual(len(snap.vault_api_keys), 2)
             self.assertEqual(len(snap.vault_logins), 1)
