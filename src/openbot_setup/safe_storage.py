@@ -161,8 +161,18 @@ def derive_v10_key(
     return derive_cbc_key(password, iterations)
 
 
+@functools.lru_cache(maxsize=1)
+def _load_commoncrypto() -> ctypes.CDLL | None:
+    try:
+        return ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    except OSError:
+        return None
+
+
 def _cccrypt(operation: int, data: bytes, key: bytes) -> bytes:
-    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib = _load_commoncrypto()
+    if lib is None:
+        raise VaultError("macOS CommonCrypto is unavailable")
     cc_crypt = lib.CCCrypt
     cc_crypt.argtypes = [
         ctypes.c_uint32,
@@ -248,7 +258,7 @@ def _openssl_aes128_cbc(encrypt: bool, data: bytes, key: bytes) -> bytes:
 
 
 def _aes128_cbc(encrypt: bool, data: bytes, key: bytes) -> bytes:
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and _load_commoncrypto() is not None:
         return _cccrypt(_CC_ENCRYPT if encrypt else _CC_DECRYPT, data, key)
     if _load_libcrypto() is not None:
         return _evp_aes128_cbc(encrypt, data, key)
