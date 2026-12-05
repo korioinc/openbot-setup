@@ -1,0 +1,47 @@
+{
+  "customProviders": [
+    {
+      "id": "local",
+      "name": "magpie",
+      "baseUrl": "http://magpie.example/v1",
+      "apiKey": "sk-magpie-key",
+      "models": [
+        {
+          "id": "gpt-6.2-astra",
+          "name": "gpt-6.2-astra",
+          "contextWindow": 472000,
+          "reasoningEfforts": [
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "inputs": [
+            "image",
+            "pdf"
+          ]
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "gpt-6.2-sol",
+          "contextWindow": 472000,
+          "reasoningEfforts": [
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "inputs": [
+            "image",
+            "pdf"
+          ]
+        }
+      ],
+      "headers": [],
+      "needsApiKey": true,
+      "harness": "pi"
+    }
+  ],
+  "customAgents": [],
+  "sidebarSections": [],
+  "routineFlows": [],
+  "cleared": []
+}

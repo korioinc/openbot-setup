@@ -1,0 +1,618 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+
+from openbot_setup.bindings import binding_path, load_bindings, write_bindings
+from openbot_setup.constants import (
+    AGENTS_DIRNAME,
+    AGENT_INSTRUCTIONS_FILENAME,
+    AGENT_METADATA_FILENAME,
+    CUSTOM_PROVIDERS_FILENAME,
+    MANAGED_EXPORT_FILES,
+    OPENBOT_DB_FILENAME,
+    SECRET_STORAGE_KEY_FILENAME,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PINS_FILENAME,
+    VAULT_FILENAME,
+)
+from openbot_setup.domain import ResourceBinding
+from openbot_setup.planning import plan_openbot
+from openbot_setup.safe_storage import encrypt_obk1_base64, encrypt_v10_base64
+from test_openbot_db import create_empty_v73_db, create_fixture_db
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CLI_BIN = PROJECT_ROOT / "bin" / "openbot-setup"
+
+
+def _seed_full_openbot_dir(data_dir: Path, encrypt_fn: Callable[[str], str]) -> None:
+    db_path = data_dir / OPENBOT_DB_FILENAME
+    create_fixture_db(db_path)
+
+    ws_a = data_dir / "workspaces" / "agent-a"
+    skill_dir = ws_a / ".agents" / "skills" / "sample-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# sample-skill\n", encoding="utf-8")
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+        (
+            json.dumps(
+                {
+                    "id": "agent-a",
+                    "name": "Agent A",
+                    "title": "Title A",
+                    "description": "Desc A",
+                    "avatarSeed": "seed-a",
+                    "avatarHue": 30,
+                    "provider": "pi",
+                    "model": "local/gpt-test",
+                    "reasoningEffort": "high",
+                    "notifications": True,
+                    "access": "full",
+                    "computerUse": True,
+                    "threadId": None,
+                    "workspacePath": str(ws_a),
+                    "preview": "No messages yet",
+                    "updatedAt": "2026-12-05T01:00:00Z",
+                    "avatarUrl": None,
+                    "backupModels": {"automatic": True, "order": []},
+                }
+            ),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    vault_record = {
+        "logins": [{"id": "l1", "website": "https://example.com", "username": "u", "password": "secret"}],
+        "cards": [],
+        "contacts": [],
+        "apiKeys": [
+            {"id": "k1", "name": "SHARED_API_KEY", "key": "shared-secret-value", "notes": ""},
+            {
+                "id": "k2",
+                "name": "AGENT_A_KEY",
+                "key": "agent-a-secret-value",
+                "notes": "",
+                "agents": ["agent-a"],
+            },
+        ],
+    }
+    (data_dir / VAULT_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "record": encrypt_fn(json.dumps(vault_record)),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / CUSTOM_PROVIDERS_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "local",
+                        "name": "custom-provider",
+                        "baseUrl": "http://provider.example.com/v1",
+                        "models": [{"id": "gpt-test", "name": "gpt-test"}],
+                        "harness": "pi",
+                        "secret": encrypt_fn(
+                            json.dumps({"apiKey": "provider-api-key", "headers": []}),
+                        ),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / SIDEBAR_PINS_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "members": {
+                    "owner": {
+                        "items": [{"kind": "agent", "id": "agent-a"}],
+                        "updatedAt": "2026-12-05T00:00:00Z",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / SIDEBAR_LAYOUT_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 1,
+                "sections": [{"id": "s1", "name": "Core"}],
+                "order": ["s1"],
+                "agentAssignments": {"agent-a": "s1"},
+                "agentOrder": ["agent-a"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class ExportCliTests(unittest.TestCase):
+    def _run_cli(self, args: list[str], cwd: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CLI_BIN), *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _assert_expected_export(
+        self,
+        out_dir: Path,
+        openbot_dir: Path | None = None,
+    ) -> None:
+        for filename in MANAGED_EXPORT_FILES:
+            target = out_dir / filename
+            self.assertTrue(target.is_file(), f"missing {filename}")
+            raw = target.read_text(encoding="utf-8")
+            self.assertTrue(raw.endswith("\n"))
+
+        self.assertFalse((out_dir / "env.json").exists())
+        self.assertFalse((out_dir / "agents.json").exists())
+
+        agents_dir = out_dir / AGENTS_DIRNAME
+        self.assertTrue(agents_dir.is_dir())
+        self.assertEqual(
+            sorted(p.name for p in agents_dir.iterdir() if not p.name.startswith(".")),
+            ["agent-a", "agent-b"],
+        )
+        agent_a = json.loads((agents_dir / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+        agent_b = json.loads((agents_dir / "agent-b" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+        self.assertNotIn("key", agent_a)
+        self.assertNotIn("key", agent_b)
+        self.assertEqual(agent_a["name"], "Agent A")
+        self.assertEqual(agent_b["name"], "Agent B")
+        self.assertFalse((agents_dir / "agent-a" / AGENT_INSTRUCTIONS_FILENAME).exists())
+        self.assertFalse((agents_dir / "agent-b" / AGENT_INSTRUCTIONS_FILENAME).exists())
+        self.assertNotIn("memories", agent_a)
+        self.assertEqual(agent_a["skills"], [".cache/agent-a/skills/sample-skill"])
+        self.assertTrue(
+            (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "sample-skill" / "SKILL.md").is_file()
+        )
+        self.assertEqual(agent_a["preferences"]["apiKeyNames"], ["AGENT_A_KEY"])
+        self.assertTrue(agent_a["preferences"]["pinned"])
+
+        channels = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(channels), 1)
+        self.assertNotIn("memories", channels[0])
+        self.assertEqual(channels[0]["members"], ["agent-a"])
+        self.assertEqual(channels[0]["lead"], "agent-a")
+
+        mcp = json.loads((out_dir / "mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(mcp), 1)
+        self.assertEqual(mcp[0]["name"], "custom-mcp")
+
+        workflows = json.loads((out_dir / "workflows.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(workflows), 1)
+        self.assertEqual(workflows[0]["title"], "Sample Workflow")
+        self.assertEqual(
+            workflows[0]["graph"]["nodes"][1]["fields"]["agentId"],
+            "agent-a",
+        )
+
+        settings = json.loads((out_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mcpServers", settings)
+        self.assertNotIn("workflows", settings)
+        self.assertEqual(settings["sidebarSections"], [{"name": "Core", "agentKeys": ["agent-a"]}])
+        self.assertEqual(settings["customProviders"][0]["needsApiKey"], True)
+        self.assertEqual(settings["customProviders"][0]["apiKey"], "provider-api-key")
+        self.assertEqual(settings["customProviders"][0]["headers"], [])
+        self.assertEqual(len(settings["routineFlows"]), 1)
+        self.assertEqual(settings["routineFlows"][0]["fromAgentKey"], "agent-a")
+        self.assertEqual(settings["routineFlows"][0]["toAgentKey"], "agent-b")
+        self.assertEqual(
+            settings["routineFlowPositions"],
+            [{"agentKey": "agent-a", "nodeKey": "agent:agent-b", "x": 120.5, "y": 240.0}],
+        )
+
+        server = json.loads((out_dir / "server.json").read_text(encoding="utf-8"))
+        self.assertNotIn("serverIdentity", server)
+        self.assertNotIn("channels", server)
+        self.assertEqual(server["promptCacheTtl"], "5m")
+
+        vault_data = json.loads((out_dir / "vault.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(vault_data.keys()),
+            {"logins", "cards", "contact_info", "api_keys"},
+        )
+        self.assertEqual(len(vault_data["logins"]), 1)
+        self.assertEqual(vault_data["logins"][0]["website"], "https://example.com")
+        self.assertEqual(vault_data["cards"], [])
+        self.assertEqual(vault_data["contact_info"], [])
+        self.assertEqual(
+            vault_data["api_keys"],
+            {
+                "AGENT_A_KEY": "agent-a-secret-value",
+                "SHARED_API_KEY": "shared-secret-value",
+            },
+        )
+
+        if openbot_dir is not None:
+            bpath = binding_path(out_dir)
+            self.assertTrue(bpath.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(bpath.stat().st_mode), 0o600)
+            bindings = load_bindings(out_dir, openbot_dir)
+            by_type_key = {(b.resource_type, b.key): b.remote_id for b in bindings}
+            self.assertEqual(by_type_key[("agent", "agent-a")], "agent-a")
+            self.assertEqual(by_type_key[("agent", "agent-b")], "agent-b")
+            self.assertEqual(by_type_key[("channel", "ch-1")], "ch-1")
+            self.assertEqual(by_type_key[("mcp", "custom-mcp")], "mcp-1")
+            self.assertEqual(by_type_key[("workflow", "Sample Workflow")], "wf-1")
+
+    def test_version_and_help(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res_ver = self._run_cli(["--version"], Path(tmp))
+            self.assertEqual(res_ver.returncode, 0)
+            self.assertIn("openbot-setup 0.1.0", res_ver.stdout)
+
+            res_help = self._run_cli(["export", "--help"], Path(tmp))
+            self.assertEqual(res_help.returncode, 0)
+            self.assertIn("--openbot-dir", res_help.stdout)
+
+    def test_e2e_export_idempotent_and_preserves_unmanaged_files(self) -> None:
+        password = "e2e-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+            keep_file = out_dir / "README.md"
+            keep_file.write_text("# unmanaged\n", encoding="utf-8")
+
+            res1 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir)],
+                cwd=root,
+                env_extra={"OPENBOT_VAULT_KEY": password},
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("(updated)", res1.stdout)
+
+            self._assert_expected_export(out_dir, data_dir)
+            self.assertEqual(keep_file.read_text(encoding="utf-8"), "# unmanaged\n")
+
+            res2 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("(already current)", res2.stdout)
+
+    def test_reexport_preserves_bound_agent_key_when_db_name_changes(self) -> None:
+        password = "rename-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+
+            res1 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            raw_json = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            raw_json["name"] = "Renamed Agent"
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+                (json.dumps(raw_json),),
+            )
+            conn.commit()
+            conn.close()
+
+            res2 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            agent_a = json.loads(
+                (out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(agent_a["name"], "Renamed Agent")
+            bindings = load_bindings(out_dir, data_dir)
+            bound_a = next(b for b in bindings if b.resource_type == "agent" and b.key == "agent-a")
+            self.assertEqual(bound_a.last_known_name, "Renamed Agent")
+
+    def test_export_rejects_mismatched_bindings_openbot_dir(self) -> None:
+        password = "mismatch-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            other_dir = root / "other-openbot"
+            other_dir.mkdir()
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+            write_bindings(
+                out_dir,
+                other_dir,
+                (ResourceBinding("agent", "agent-a", "agent-a", "Agent A"),),
+            )
+
+            res = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("belongs to OpenBot directory", res.stderr)
+            self.assertFalse((out_dir / AGENTS_DIRNAME).exists())
+
+    def test_export_uses_plain_slug_for_shared_skills_and_caches_unshared_only(self) -> None:
+        password = "skills-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+
+            ws_shared = data_dir / "workspaces" / "agent-a" / ".agents" / "skills" / "shared-tool"
+            ws_shared.mkdir(parents=True)
+            (ws_shared / "SKILL.md").write_text("# workspace copy\n", encoding="utf-8")
+
+            out_dir = root / "repo-export"
+            shared_skill = out_dir / "skills" / "category-a" / "shared-tool"
+            shared_skill.mkdir(parents=True)
+            (shared_skill / "SKILL.md").write_text("# library copy\n", encoding="utf-8")
+
+            res = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("library copy preserved", res.stderr)
+
+            agent_a = json.loads(
+                (out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                agent_a["skills"],
+                ["shared-tool", ".cache/agent-a/skills/sample-skill"],
+            )
+            self.assertEqual(
+                (shared_skill / "SKILL.md").read_text(encoding="utf-8"),
+                "# library copy\n",
+            )
+            self.assertFalse(
+                (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "shared-tool").exists()
+            )
+            self.assertTrue(
+                (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "sample-skill" / "SKILL.md").is_file()
+            )
+
+    def test_export_writes_optional_agents_md_and_removes_when_deleted_or_emptied(self) -> None:
+        password = "instructions-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+            instr_file = data_dir / "workspaces" / "agent-a" / "AGENTS.md"
+            instr_file.write_text("# Instructions A\nLine two", encoding="utf-8")
+
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+            res1 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("(updated)", res1.stdout)
+            exported_md = out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_INSTRUCTIONS_FILENAME
+            self.assertEqual(exported_md.read_text(encoding="utf-8"), "# Instructions A\nLine two")
+            self.assertFalse((out_dir / AGENTS_DIRNAME / "agent-b" / AGENT_INSTRUCTIONS_FILENAME).exists())
+
+            instr_file.unlink()
+            res2 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("(updated)", res2.stdout)
+            self.assertFalse(exported_md.exists())
+
+    def test_zero_agent_export_and_legacy_upper_binding_regeneration(self) -> None:
+        password = "zero-and-legacy-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zero_data = root / "zero-openbot-data"
+            zero_data.mkdir()
+            create_empty_v73_db(zero_data / OPENBOT_DB_FILENAME)
+            (zero_data / VAULT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "record": encrypt_v10_base64(
+                            '{"logins":[],"cards":[],"contacts":[],"apiKeys":[]}',
+                            password,
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            zero_out = root / "zero-repo-export"
+            zero_out.mkdir()
+            res1 = self._run_cli(
+                ["export", "--output", str(zero_out), "--openbot-dir", str(zero_data), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("(updated)", res1.stdout)
+            zero_agents_dir = zero_out / AGENTS_DIRNAME
+            self.assertTrue(zero_agents_dir.is_dir())
+            self.assertEqual(list(zero_agents_dir.iterdir()), [])
+            res2 = self._run_cli(
+                ["export", "--output", str(zero_out), "--openbot-dir", str(zero_data), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("(already current)", res2.stdout)
+            self.assertEqual(
+                plan_openbot(config_dir=zero_out, openbot_data_dir=zero_data, vault_key=password).operations,
+                (),
+            )
+
+            legacy_data = root / "legacy-openbot-data"
+            legacy_data.mkdir()
+            _seed_full_openbot_dir(legacy_data, lambda s: encrypt_v10_base64(s, password))
+            legacy_out = root / "legacy-repo-export"
+            legacy_out.mkdir()
+            write_bindings(
+                legacy_out,
+                legacy_data,
+                (
+                    ResourceBinding("agent", "AGENT_A", "agent-a", "Agent A"),
+                    ResourceBinding("agent", "AGENT_B", "agent-b", "Agent B"),
+                ),
+            )
+            res_legacy = self._run_cli(
+                ["export", "--output", str(legacy_out), "--openbot-dir", str(legacy_data), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_legacy.returncode, 0, res_legacy.stderr)
+            self.assertEqual(
+                sorted(p.name for p in (legacy_out / AGENTS_DIRNAME).iterdir() if not p.name.startswith(".")),
+                ["agent-a", "agent-b"],
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=legacy_out, openbot_data_dir=legacy_data, vault_key=password).operations,
+                (),
+            )
+
+    def test_e2e_export_linux_obk1_key_file_without_vault_key_arg(self) -> None:
+        file_key = os.urandom(32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-linux-data"
+            data_dir.mkdir()
+            (data_dir / SECRET_STORAGE_KEY_FILENAME).write_text(
+                base64.b64encode(file_key).decode("ascii") + "\n",
+                encoding="utf-8",
+            )
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_obk1_base64(s, file_key))
+
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+
+            res = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir)],
+                cwd=root,
+                env_extra={"OPENBOT_VAULT_KEY": ""},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("(updated)", res.stdout)
+            self._assert_expected_export(out_dir, data_dir)
+
+    def test_failed_vault_decryption_leaves_existing_files_untouched(self) -> None:
+        password = "correct-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+            existing_vault = out_dir / "vault.json"
+            existing_vault.write_text('{"sentinel": true}\n', encoding="utf-8")
+
+            res = self._run_cli(
+                [
+                    "export",
+                    "--output",
+                    str(out_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    "wrong-vault-password",
+                ],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(existing_vault.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+            self.assertFalse((out_dir / AGENTS_DIRNAME).exists())
+            self.assertFalse(binding_path(out_dir).exists())
+
+    def test_symlink_target_is_rejected(self) -> None:
+        password = "sym-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_v10_base64(s, password))
+
+            out_dir = root / "repo-export"
+            out_dir.mkdir()
+            outside = root / "outside.json"
+            outside.write_text("[]", encoding="utf-8")
+            (out_dir / "channels.json").symlink_to(outside)
+
+            res = self._run_cli(
+                [
+                    "export",
+                    "--output",
+                    str(out_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                ],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("not a regular file", res.stderr)
+
+            (out_dir / "channels.json").unlink()
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+            (out_dir / AGENTS_DIRNAME).symlink_to(outside_dir)
+            res_agents = self._run_cli(
+                [
+                    "export",
+                    "--output",
+                    str(out_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                ],
+                cwd=root,
+            )
+            self.assertEqual(res_agents.returncode, 1)
+            self.assertIn("not a regular directory", res_agents.stderr)

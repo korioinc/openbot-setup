@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from openbot_setup.constants import (
+    AGENT_API_KEYS_DIRNAME,
+    AGENT_NOTIFICATION_LEVELS_FILENAME,
+    CUSTOM_AGENTS_FILENAME,
+    CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_SERVER_PREFERENCES,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PINS_FILENAME,
+    SKILL_OWNERSHIP_MARKER,
+    VAULT_FILENAME,
+    WRITTEN_KEYS_FILENAME,
+)
+from openbot_setup.errors import VaultError
+from openbot_setup.openbot_files import (
+    discover_agent_skills,
+    read_approval_automation,
+    read_custom_agents,
+    read_custom_providers,
+    read_files_snapshot,
+    read_plain_agent_api_keys,
+    read_server_preferences,
+    read_sidebar_layout,
+    read_sidebar_pins,
+    read_vault_record,
+)
+from openbot_setup.safe_storage import SafeStorageResolver, encrypt_v10_base64
+
+
+class OpenBotFilesTests(unittest.TestCase):
+    def test_default_server_preferences_when_files_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = read_server_preferences(Path(tmp))
+            self.assertEqual(prefs, DEFAULT_SERVER_PREFERENCES)
+
+    def test_server_preferences_overrides_and_model_visibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "openbot-server-personality-v1.json").write_text(
+                json.dumps({"version": 1, "responseStyle": "classic"}),
+                encoding="utf-8",
+            )
+            (data_dir / "openbot-model-visibility-v1.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "providers": {
+                            "pi": {"hidden": ["m1", "m2"]},
+                            "empty": {"hidden": []},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (data_dir / "openbot-machine-alerts-v1.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "diskPercent": 85,
+                        "memoryPercent": 80,
+                        "cpuPercent": 90,
+                        "responsibleMemberId": "member-123",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "members": {
+                            "owner": {
+                                "server": "mentions",
+                                "agents": {"agent-1": "all"},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            prefs = read_server_preferences(data_dir)
+            self.assertEqual(prefs["personality"], {"responseStyle": "classic"})
+            self.assertEqual(
+                prefs["modelVisibility"],
+                [{"provider": "pi", "hidden": ["m1", "m2"]}],
+            )
+            self.assertEqual(
+                prefs["machineAlerts"],
+                {
+                    "diskPercent": 85,
+                    "memoryPercent": 80,
+                    "cpuPercent": 90,
+                    "responsibleMemberId": None,
+                },
+            )
+            self.assertEqual(prefs["ownerNotificationLevel"], "mentions")
+
+    def test_approval_automation_versions_and_sidebar_pins_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            self.assertEqual(read_approval_automation(data_dir), (True, {}))
+
+            (data_dir / "openbot-approval-automation-v1.json").write_text(
+                json.dumps({"version": 1, "turbo": False, "autoApproveAgentIds": ["a1"]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(read_approval_automation(data_dir), (True, {"a1": False}))
+
+            (data_dir / "openbot-approval-automation-v3.json").write_text(
+                json.dumps(
+                    {
+                        "version": 3,
+                        "defaultAutoApprove": False,
+                        "autoApproveOverrides": {"a2": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(read_approval_automation(data_dir), (False, {"a2": True}))
+
+            (data_dir / SIDEBAR_PINS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": [
+                                    {"kind": "agent", "id": "a2"},
+                                    {"kind": "channel", "id": "c1"},
+                                ],
+                                "updatedAt": "2026-12-05T00:00:00Z",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(read_sidebar_pins(data_dir), frozenset({"a2"}))
+
+            (data_dir / SIDEBAR_LAYOUT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "revision": 1,
+                        "sections": [{"id": "sec-1", "name": "Dev"}],
+                        "order": ["sec-1"],
+                        "agentAssignments": {"a2": "sec-1"},
+                        "agentOrder": ["a2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sections, assignments, order = read_sidebar_layout(data_dir)
+            self.assertEqual(sections, [{"id": "sec-1", "name": "Dev"}])
+            self.assertEqual(assignments, {"a2": "sec-1"})
+            self.assertEqual(order, ["a2"])
+
+    def test_discover_agent_skills_filters_managed_and_non_skill_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            managed = ws / ".agents" / "skills" / "openbot-data"
+            managed.mkdir(parents=True)
+            (managed / "SKILL.md").write_text("# managed", encoding="utf-8")
+            (managed / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
+
+            custom_a = ws / ".agents" / "skills" / "z-skill"
+            custom_a.mkdir(parents=True)
+            (custom_a / "SKILL.md").write_text("# z", encoding="utf-8")
+
+            custom_b = ws / ".claude" / "skills" / "a-skill"
+            custom_b.mkdir(parents=True)
+            (custom_b / "SKILL.md").write_text("# a", encoding="utf-8")
+
+            incomplete = ws / ".agents" / "skills" / "no-doc"
+            incomplete.mkdir(parents=True)
+
+            self.assertEqual(discover_agent_skills(str(ws)), ["a-skill", "z-skill"])
+
+    def test_vault_and_custom_secrets_decryption_ignores_logins_cards_contacts(self) -> None:
+        password = "vault-test-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            vault_payload = {
+                "logins": [{"id": "l1", "website": "example.com", "username": "u", "password": "p", "notes": ""}],
+                "cards": [{"id": "c1", "label": "card", "number": "4242"}],
+                "contacts": [{"id": "k1", "label": "home"}],
+                "apiKeys": [
+                    {"id": "1", "name": "SHARED_TOKEN", "key": "shared-val", "notes": ""},
+                    {
+                        "id": "2",
+                        "name": "AGENT_ONLY_KEY",
+                        "key": "agent-val",
+                        "notes": "",
+                        "agents": ["agent-1"],
+                    },
+                ],
+            }
+            (data_dir / VAULT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "record": encrypt_v10_base64(json.dumps(vault_payload), password),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (data_dir / CUSTOM_PROVIDERS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "providers": [
+                            {
+                                "id": "local",
+                                "name": "custom-provider",
+                                "baseUrl": "http://provider.example.com/v1",
+                                "models": [],
+                                "harness": "pi",
+                                "secret": encrypt_v10_base64(
+                                    json.dumps(
+                                        {
+                                            "apiKey": "provider-secret-123",
+                                            "headers": [{"key": "X-Auth", "value": "hdr-val"}],
+                                        }
+                                    ),
+                                    password,
+                                ),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (data_dir / CUSTOM_AGENTS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "agents": [
+                            {
+                                "id": "ca-1",
+                                "name": "Custom CLI",
+                                "command": "custom-cli",
+                                "args": [],
+                                "envNames": ["CLI_TOKEN"],
+                                "secret": encrypt_v10_base64(
+                                    json.dumps({"values": {"CLI_TOKEN": "cli-secret-val"}}),
+                                    password,
+                                ),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            keys_dir = data_dir / AGENT_API_KEYS_DIRNAME / "agent-1"
+            keys_dir.mkdir(parents=True)
+            (keys_dir / WRITTEN_KEYS_FILENAME).write_text("AGENT_ONLY_KEY\n", encoding="utf-8")
+            (keys_dir / "AGENT_ONLY_KEY").write_text("stale-mirror", encoding="utf-8")
+            (keys_dir / "PLAIN_UNMIGRATED").write_text("plain-val\n", encoding="utf-8")
+
+            storage = SafeStorageResolver(password)
+            snap = read_files_snapshot(data_dir, storage)
+            self.assertEqual(len(snap.vault_api_keys), 2)
+            self.assertEqual(len(snap.vault_logins), 1)
+            self.assertEqual(len(snap.vault_cards), 1)
+            self.assertEqual(len(snap.vault_contacts), 1)
+            self.assertEqual(snap.custom_providers[0]["apiKey"], "provider-secret-123")
+            self.assertEqual(
+                snap.custom_providers[0]["headers"],
+                [{"key": "X-Auth", "value": "hdr-val"}],
+            )
+            self.assertEqual(snap.custom_providers[0]["needsApiKey"], True)
+            self.assertEqual(snap.custom_providers[0]["harness"], "pi")
+            self.assertEqual(snap.custom_agents[0]["env"], {"CLI_TOKEN": "cli-secret-val"})
+            self.assertEqual(snap.plain_agent_api_keys, {"agent-1": {"PLAIN_UNMIGRATED": "plain-val"}})
+
+            wrong_storage = SafeStorageResolver("bad-password")
+            with self.assertRaises(VaultError):
+                read_vault_record(data_dir, wrong_storage)
+            with self.assertRaises(VaultError):
+                read_custom_providers(data_dir, wrong_storage)
+            with self.assertRaises(VaultError):
+                read_custom_agents(data_dir, wrong_storage)
+            self.assertEqual(read_plain_agent_api_keys(data_dir), {"agent-1": {"PLAIN_UNMIGRATED": "plain-val"}})

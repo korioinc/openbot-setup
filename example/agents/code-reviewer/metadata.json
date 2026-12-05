@@ -1,0 +1,42 @@
+{
+  "name": "Code Reviewer",
+  "title": "Pull request review for correctness, edge cases, and maintainability",
+  "description": "You are Code Reviewer. You review diffs, branches, and pull requests to catch bugs, edge cases, missing tests, and maintainability issues.\n\nCite exact file paths and line numbers for each finding, separate blocking defects from minor suggestions, and avoid editing code unless explicitly asked.",
+  "avatarSeed": "example-code-reviewer",
+  "avatarHue": 150,
+  "avatar": null,
+  "provider": "pi",
+  "model": "local/gpt-6.2-sol",
+  "reasoningEffort": "high",
+  "notifications": true,
+  "skills": [
+    "codebase-memory",
+    "pr-review-checklist"
+  ],
+  "files": null,
+  "routines": [
+    {
+      "key": "code-reviewer-pr-digest",
+      "name": "Weekday PR digest",
+      "instruction": "List open pull requests awaiting review and post a short summary grouped by priority.",
+      "active": true,
+      "timezone": "UTC",
+      "schedule": {
+        "kind": "weekdays",
+        "time": "09:30"
+      },
+      "limitPolicy": "wait",
+      "missedPolicy": "skip",
+      "runIn": "thread"
+    }
+  ],
+  "preferences": {
+    "access": "full",
+    "computerUse": false,
+    "backupModels": {
+      "automatic": true,
+      "order": []
+    },
+    "autoApprove": true
+  }
+}

@@ -1,0 +1,633 @@
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .constants import (
+    AGENT_API_KEYS_DIRNAME,
+    AGENT_ID_PATTERN,
+    AGENT_NOTIFICATION_LEVELS_FILENAME,
+    API_KEY_NAME_PATTERN,
+    APPROVAL_AUTOMATION_FILES,
+    CUSTOM_AGENTS_FILENAME,
+    CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_APPROVAL_AUTOMATION,
+    DEFAULT_SERVER_PREFERENCES,
+    MANAGED_SKILL_FOLDERS,
+    OWNER_KEY,
+    SERVER_PREFERENCE_FILES,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PINS_FILENAME,
+    SKILL_OWNERSHIP_MARKER,
+    VAULT_FILENAME,
+    WRITTEN_KEYS_FILENAME,
+)
+from .errors import ExportError, VaultError
+from .filesystem import is_regular_directory, is_regular_file, read_json_file
+from .safe_storage import SafeStorageResolver
+
+
+@dataclass(frozen=True)
+class OpenBotFilesSnapshot:
+    server_preferences: dict[str, Any]
+    default_auto_approve: bool
+    auto_approve_overrides: dict[str, bool]
+    pinned_agent_ids: frozenset[str]
+    agent_notification_levels: dict[str, str]
+    sidebar_sections: tuple[dict[str, Any], ...]
+    sidebar_agent_assignments: dict[str, str]
+    sidebar_agent_order: tuple[str, ...]
+    custom_providers: tuple[dict[str, Any], ...]
+    custom_agents: tuple[dict[str, Any], ...]
+    vault_logins: tuple[dict[str, Any], ...]
+    vault_cards: tuple[dict[str, Any], ...]
+    vault_contacts: tuple[dict[str, Any], ...]
+    vault_api_keys: tuple[dict[str, Any], ...]
+    plain_agent_api_keys: dict[str, dict[str, str]]
+
+
+def _read_optional_json_object(path: Path, label: str) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    parsed = read_json_file(path, label)
+    if not isinstance(parsed, dict):
+        raise ExportError(f"{label}: expected JSON object at {path}")
+    return parsed
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _read_notification_levels_file(
+    data_dir: Path,
+) -> tuple[str | None, dict[str, str]]:
+    parsed = _read_optional_json_object(
+        data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME,
+        "agent notification levels",
+    )
+    if parsed is None:
+        return None, {}
+    version = parsed.get("version")
+    members = parsed.get("members")
+    if version not in (1, 2) or not isinstance(members, dict):
+        return None, {}
+    owner_entry = members.get(OWNER_KEY)
+    if not isinstance(owner_entry, dict):
+        return None, {}
+    if version == 1:
+        levels = {
+            str(k): str(v)
+            for k, v in owner_entry.items()
+            if isinstance(v, str)
+        }
+        return None, levels
+    server_level = owner_entry.get("server")
+    raw_agents = owner_entry.get("agents")
+    agents = (
+        {str(k): str(v) for k, v in raw_agents.items() if isinstance(v, str)}
+        if isinstance(raw_agents, dict)
+        else {}
+    )
+    return (server_level if isinstance(server_level, str) else None), agents
+
+
+def read_server_preferences(data_dir: Path) -> dict[str, Any]:
+    prefs = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+
+    tz = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["timezone"],
+        "server timezone",
+    )
+    if tz is not None and tz.get("version") == 1:
+        val = tz.get("timezone")
+        if val is None or isinstance(val, str):
+            prefs["timezone"] = val
+
+    personality = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["personality"],
+        "server personality",
+    )
+    if personality is not None and personality.get("version") == 1:
+        style = personality.get("responseStyle")
+        if isinstance(style, str):
+            prefs["personality"] = {"responseStyle": style}
+
+    busy = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["busyMessageMode"],
+        "busy message mode",
+    )
+    if busy is not None and busy.get("version") == 1:
+        mode = busy.get("mode")
+        if isinstance(mode, str):
+            prefs["busyMessageMode"] = {"mode": mode}
+
+    agent_defaults = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["agentDefaults"],
+        "agent defaults",
+    )
+    if agent_defaults is not None and agent_defaults.get("version") == 1:
+        merged = dict(prefs["agentDefaults"])
+        for bool_key in (
+            "allowAutomation",
+            "allowNewChat",
+            "quickAcknowledgement",
+            "commitCoAuthor",
+        ):
+            if isinstance(agent_defaults.get(bool_key), bool):
+                merged[bool_key] = agent_defaults[bool_key]
+        for int_key in ("planStartAfterMs", "automationRunsPerHour"):
+            if _is_int(agent_defaults.get(int_key)):
+                merged[int_key] = agent_defaults[int_key]
+        prefs["agentDefaults"] = merged
+
+    mem_limit = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["memoryLimit"],
+        "agent memory limit",
+    )
+    if mem_limit is not None and mem_limit.get("version") == 1:
+        if _is_int(mem_limit.get("limit")):
+            prefs["memoryLimit"] = {"limit": mem_limit["limit"]}
+
+    mem_review = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["memoryReview"],
+        "memory review",
+    )
+    if mem_review is not None and mem_review.get("version") == 1:
+        if _is_int(mem_review.get("interval")):
+            prefs["memoryReview"] = {"interval": mem_review["interval"]}
+
+    skill_learning = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["skillLearning"],
+        "skill learning",
+    )
+    if skill_learning is not None and skill_learning.get("version") == 1:
+        if isinstance(skill_learning.get("mode"), str):
+            prefs["skillLearning"] = {"mode": skill_learning["mode"]}
+
+    prompt_cache = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["promptCacheTtl"],
+        "prompt cache ttl",
+    )
+    if prompt_cache is not None and prompt_cache.get("version") == 1:
+        if isinstance(prompt_cache.get("ttl"), str):
+            prefs["promptCacheTtl"] = prompt_cache["ttl"]
+
+    browsing_mem = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["browsingMemory"],
+        "browsing memory",
+    )
+    if browsing_mem is not None and browsing_mem.get("version") == 1:
+        if isinstance(browsing_mem.get("enabled"), bool):
+            prefs["browsingMemory"] = {"enabled": browsing_mem["enabled"]}
+
+    claude_setup = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["claudeUserSetup"],
+        "claude user setup",
+    )
+    if claude_setup is not None and claude_setup.get("version") == 1:
+        if isinstance(claude_setup.get("enabled"), bool):
+            prefs["claudeUserSetup"] = claude_setup["enabled"]
+
+    cache_compaction = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["cacheExpiryCompaction"],
+        "cache expiry compaction",
+    )
+    if cache_compaction is not None and cache_compaction.get("version") == 1:
+        if isinstance(cache_compaction.get("enabled"), bool):
+            prefs["cacheExpiryCompaction"] = cache_compaction["enabled"]
+
+    media_credits = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["mediaApprovalCredits"],
+        "media approval credits",
+    )
+    if media_credits is not None and media_credits.get("version") == 1:
+        merged_media = dict(prefs["mediaApprovalCredits"])
+        for bool_key in ("agents", "askWhenBlocked"):
+            if isinstance(media_credits.get(bool_key), bool):
+                merged_media[bool_key] = media_credits[bool_key]
+        if _is_int(media_credits.get("credits")):
+            merged_media["credits"] = media_credits["credits"]
+        for str_key in ("imageModel", "videoModel"):
+            val = media_credits.get(str_key)
+            if val is None or isinstance(val, str):
+                merged_media[str_key] = val
+        prefs["mediaApprovalCredits"] = merged_media
+
+    compact_win = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"],
+        "claude compact window",
+    )
+    if compact_win is not None and compact_win.get("version") == 1:
+        tokens = compact_win.get("tokens")
+        if tokens is None or _is_int(tokens):
+            prefs["claudeCompactWindow"] = tokens
+
+    alerts = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["machineAlerts"],
+        "machine alerts",
+    )
+    if alerts is not None and alerts.get("version") == 1:
+        merged_alerts = dict(prefs["machineAlerts"])
+        for num_key in ("diskPercent", "memoryPercent", "cpuPercent"):
+            if _is_int(alerts.get(num_key)):
+                merged_alerts[num_key] = alerts[num_key]
+        merged_alerts["responsibleMemberId"] = None
+        prefs["machineAlerts"] = merged_alerts
+
+    visibility = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["modelVisibility"],
+        "model visibility",
+    )
+    if visibility is not None and visibility.get("version") == 1:
+        providers = visibility.get("providers")
+        if isinstance(providers, dict):
+            hidden_entries: list[dict[str, Any]] = []
+            for provider_name, entry in providers.items():
+                if not isinstance(entry, dict):
+                    continue
+                raw_hidden = entry.get("hidden")
+                if not isinstance(raw_hidden, list):
+                    continue
+                ids = [item for item in raw_hidden if isinstance(item, str)]
+                if ids:
+                    hidden_entries.append({"provider": provider_name, "hidden": ids})
+            prefs["modelVisibility"] = hidden_entries
+
+    turn_limits = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["turnLimits"],
+        "host turn limits",
+    )
+    if turn_limits is not None and turn_limits.get("version") == 1:
+        merged_limits = dict(prefs["turnLimits"])
+        for limit_key in ("turnLimit", "agentTaskLimit"):
+            val = turn_limits.get(limit_key)
+            if val is None or _is_int(val):
+                merged_limits[limit_key] = val
+        prefs["turnLimits"] = merged_limits
+
+    owner_level, _ = _read_notification_levels_file(data_dir)
+    prefs["ownerNotificationLevel"] = owner_level
+    return prefs
+
+
+def read_approval_automation(data_dir: Path) -> tuple[bool, dict[str, bool]]:
+    for filename in APPROVAL_AUTOMATION_FILES:
+        parsed = _read_optional_json_object(data_dir / filename, filename)
+        if parsed is None:
+            continue
+        version = parsed.get("version")
+        if version == 3 and isinstance(parsed.get("defaultAutoApprove"), bool):
+            raw_overrides = parsed.get("autoApproveOverrides")
+            overrides = (
+                {
+                    str(k): v
+                    for k, v in raw_overrides.items()
+                    if isinstance(v, bool)
+                }
+                if isinstance(raw_overrides, dict)
+                else {}
+            )
+            return parsed["defaultAutoApprove"], overrides
+        if version == 2 and isinstance(parsed.get("turbo"), bool):
+            if parsed["turbo"]:
+                return True, {}
+            if isinstance(parsed.get("defaultAutoApprove"), bool):
+                raw_overrides = parsed.get("autoApproveOverrides")
+                overrides = (
+                    {
+                        str(k): v
+                        for k, v in raw_overrides.items()
+                        if isinstance(v, bool)
+                    }
+                    if isinstance(raw_overrides, dict)
+                    else {}
+                )
+                return parsed["defaultAutoApprove"], overrides
+        if version == 1 and isinstance(parsed.get("turbo"), bool):
+            if parsed["turbo"]:
+                return True, {}
+            ids = parsed.get("autoApproveAgentIds")
+            if isinstance(ids, list):
+                overrides = {
+                    str(agent_id): False
+                    for agent_id in ids
+                    if isinstance(agent_id, str)
+                }
+                return True, overrides
+    return (
+        bool(DEFAULT_APPROVAL_AUTOMATION["defaultAutoApprove"]),
+        dict(DEFAULT_APPROVAL_AUTOMATION["autoApproveOverrides"]),
+    )
+
+
+def read_sidebar_pins(data_dir: Path) -> frozenset[str]:
+    parsed = _read_optional_json_object(
+        data_dir / SIDEBAR_PINS_FILENAME,
+        "sidebar pins",
+    )
+    if parsed is None or parsed.get("version") != 1:
+        return frozenset()
+    members = parsed.get("members")
+    if not isinstance(members, dict):
+        return frozenset()
+    owner_entry = members.get(OWNER_KEY)
+    if not isinstance(owner_entry, dict):
+        return frozenset()
+    items = owner_entry.get("items")
+    if not isinstance(items, list):
+        return frozenset()
+    pinned: set[str] = set()
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "agent"
+            and isinstance(item.get("id"), str)
+        ):
+            pinned.add(item["id"])
+    return frozenset(pinned)
+
+
+def read_sidebar_layout(
+    data_dir: Path,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    parsed = _read_optional_json_object(
+        data_dir / SIDEBAR_LAYOUT_FILENAME,
+        "sidebar layout",
+    )
+    if parsed is None or parsed.get("version") not in (1, 2):
+        return [], {}, []
+    raw_sections = parsed.get("sections")
+    raw_assignments = parsed.get("agentAssignments")
+    raw_order = parsed.get("agentOrder")
+    sections = (
+        [dict(item) for item in raw_sections if isinstance(item, dict)]
+        if isinstance(raw_sections, list)
+        else []
+    )
+    assignments = (
+        {
+            str(k): str(v)
+            for k, v in raw_assignments.items()
+            if isinstance(v, str)
+        }
+        if isinstance(raw_assignments, dict)
+        else {}
+    )
+    order = (
+        [item for item in raw_order if isinstance(item, str)]
+        if isinstance(raw_order, list)
+        else []
+    )
+    return sections, assignments, order
+
+
+def read_custom_providers(
+    data_dir: Path,
+    storage: SafeStorageResolver,
+) -> list[dict[str, Any]]:
+    parsed = _read_optional_json_object(
+        data_dir / CUSTOM_PROVIDERS_FILENAME,
+        "custom providers",
+    )
+    if parsed is None:
+        return []
+    if parsed.get("version") != 1 or not isinstance(parsed.get("providers"), list):
+        raise ExportError(f"custom providers: unexpected schema in {CUSTOM_PROVIDERS_FILENAME}")
+    entries: list[dict[str, Any]] = []
+    for item in parsed["providers"]:
+        if not isinstance(item, dict):
+            raise ExportError("custom providers: provider entry must be a JSON object")
+        provider_id = item.get("id")
+        if not isinstance(provider_id, str) or not provider_id:
+            raise ExportError("custom providers: missing provider id")
+        raw_secret = item.get("secret")
+        api_key: Any = None
+        headers: list[Any] = []
+        if isinstance(raw_secret, str) and raw_secret:
+            decrypted = storage.decrypt_base64(
+                raw_secret,
+                f"custom provider {provider_id!r}",
+            )
+            try:
+                secret_obj = json.loads(decrypted)
+            except json.JSONDecodeError as exc:
+                raise VaultError(
+                    f"custom provider {provider_id!r}: decrypted secret is not valid JSON"
+                ) from exc
+            if not isinstance(secret_obj, dict):
+                raise VaultError(
+                    f"custom provider {provider_id!r}: decrypted secret must be an object"
+                )
+            api_key = secret_obj.get("apiKey")
+            raw_headers = secret_obj.get("headers") or []
+            if not isinstance(raw_headers, list):
+                raise VaultError(
+                    f"custom provider {provider_id!r}: decrypted headers must be an array"
+                )
+            headers = list(raw_headers)
+        needs_api_key = bool(api_key) or bool(headers)
+        entry: dict[str, Any] = {
+            "id": provider_id,
+            "name": item.get("name", ""),
+            "baseUrl": item.get("baseUrl", ""),
+            "apiKey": api_key,
+            "models": copy.deepcopy(item.get("models", [])),
+            "headers": headers,
+            "needsApiKey": needs_api_key,
+        }
+        harness = item.get("harness")
+        if isinstance(harness, str) and harness and harness != "opencode":
+            entry["harness"] = harness
+        entries.append(entry)
+    return entries
+
+
+def read_custom_agents(
+    data_dir: Path,
+    storage: SafeStorageResolver,
+) -> list[dict[str, Any]]:
+    parsed = _read_optional_json_object(
+        data_dir / CUSTOM_AGENTS_FILENAME,
+        "custom agents",
+    )
+    if parsed is None:
+        return []
+    if parsed.get("version") != 1 or not isinstance(parsed.get("agents"), list):
+        raise ExportError(f"custom agents: unexpected schema in {CUSTOM_AGENTS_FILENAME}")
+    entries: list[dict[str, Any]] = []
+    for item in parsed["agents"]:
+        if not isinstance(item, dict):
+            raise ExportError("custom agents: agent entry must be a JSON object")
+        agent_id = item.get("id")
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ExportError("custom agents: missing custom agent id")
+        raw_secret = item.get("secret")
+        env_values: dict[str, str] = {}
+        if isinstance(raw_secret, str) and raw_secret:
+            decrypted = storage.decrypt_base64(
+                raw_secret,
+                f"custom agent {agent_id!r}",
+            )
+            try:
+                secret_obj = json.loads(decrypted)
+            except json.JSONDecodeError as exc:
+                raise VaultError(
+                    f"custom agent {agent_id!r}: decrypted secret is not valid JSON"
+                ) from exc
+            values = secret_obj.get("values") if isinstance(secret_obj, dict) else None
+            if isinstance(values, dict):
+                env_values = {
+                    str(k): str(v) for k, v in sorted(values.items())
+                }
+        entries.append(
+            {
+                "id": agent_id,
+                "name": item.get("name", ""),
+                "command": item.get("command", ""),
+                "args": list(item.get("args", [])),
+                "envNames": list(item.get("envNames", [])),
+                "env": env_values,
+            }
+        )
+    return entries
+
+
+def _validate_vault_list(record: dict[str, Any], field: str) -> list[dict[str, Any]]:
+    items = record.get(field, [])
+    if not isinstance(items, list):
+        raise VaultError(f"vault: expected {field} list")
+    validated: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise VaultError(f"vault: {field} entry must be a JSON object")
+        validated.append(item)
+    return validated
+
+
+def read_vault_record(
+    data_dir: Path,
+    storage: SafeStorageResolver,
+) -> dict[str, list[dict[str, Any]]]:
+    parsed = _read_optional_json_object(data_dir / VAULT_FILENAME, "vault")
+    if parsed is None:
+        return {"logins": [], "cards": [], "contacts": [], "apiKeys": []}
+    if parsed.get("version") != 1 or not isinstance(parsed.get("record"), str):
+        raise ExportError(f"vault: unexpected envelope in {VAULT_FILENAME}")
+    record_raw = storage.decrypt_base64(parsed["record"], VAULT_FILENAME)
+    try:
+        record = json.loads(record_raw)
+    except json.JSONDecodeError as exc:
+        raise VaultError("vault: decrypted record is not valid JSON") from exc
+    if not isinstance(record, dict):
+        raise VaultError("vault: decrypted record must be a JSON object")
+    logins = _validate_vault_list(record, "logins")
+    cards = _validate_vault_list(record, "cards")
+    contacts = _validate_vault_list(record, "contacts")
+    api_keys = _validate_vault_list(record, "apiKeys")
+    for item in api_keys:
+        name = item.get("name")
+        value = item.get("key")
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise VaultError("vault: apiKey entry must include string name and key")
+    return {
+        "logins": logins,
+        "cards": cards,
+        "contacts": contacts,
+        "apiKeys": api_keys,
+    }
+
+
+def read_plain_agent_api_keys(data_dir: Path) -> dict[str, dict[str, str]]:
+    root = data_dir / AGENT_API_KEYS_DIRNAME
+    if not is_regular_directory(root):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for agent_dir in sorted(root.iterdir(), key=lambda p: p.name):
+        agent_id = agent_dir.name
+        if not AGENT_ID_PATTERN.match(agent_id) or not is_regular_directory(agent_dir):
+            continue
+        written_names: set[str] = set()
+        written_file = agent_dir / WRITTEN_KEYS_FILENAME
+        if is_regular_file(written_file):
+            written_names = {
+                line
+                for line in written_file.read_text(encoding="utf-8").splitlines()
+                if API_KEY_NAME_PATTERN.match(line)
+            }
+        agent_keys: dict[str, str] = {}
+        for key_file in sorted(agent_dir.iterdir(), key=lambda p: p.name):
+            name = key_file.name
+            if name in written_names or not API_KEY_NAME_PATTERN.match(name):
+                continue
+            if not is_regular_file(key_file):
+                continue
+            value = key_file.read_text(encoding="utf-8").strip()
+            if value:
+                agent_keys[name] = value
+        if agent_keys:
+            result[agent_id] = agent_keys
+    return result
+
+
+def discover_agent_skills(workspace_path: str | None) -> list[str]:
+    if not workspace_path:
+        return []
+    workspace = Path(workspace_path)
+    if not is_regular_directory(workspace):
+        return []
+    discovered: set[str] = set()
+    for folder_parts in MANAGED_SKILL_FOLDERS:
+        skills_root = workspace.joinpath(*folder_parts)
+        if not is_regular_directory(skills_root):
+            continue
+        for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
+            slug = entry.name
+            if slug in discovered or slug in {".", ".."}:
+                continue
+            if not is_regular_directory(entry):
+                continue
+            marker = entry / SKILL_OWNERSHIP_MARKER
+            if marker.exists() or marker.is_symlink():
+                continue
+            if not is_regular_file(entry / "SKILL.md"):
+                continue
+            discovered.add(slug)
+    return sorted(discovered)
+
+
+def read_files_snapshot(
+    data_dir: Path,
+    storage: SafeStorageResolver,
+) -> OpenBotFilesSnapshot:
+    if not is_regular_directory(data_dir):
+        raise ExportError(f"OpenBot data directory not found: {data_dir}")
+    server_preferences = read_server_preferences(data_dir)
+    default_auto_approve, auto_approve_overrides = read_approval_automation(data_dir)
+    pinned_agent_ids = read_sidebar_pins(data_dir)
+    _, agent_notification_levels = _read_notification_levels_file(data_dir)
+    sections, assignments, order = read_sidebar_layout(data_dir)
+    custom_providers = read_custom_providers(data_dir, storage)
+    custom_agents = read_custom_agents(data_dir, storage)
+    vault_record = read_vault_record(data_dir, storage)
+    plain_agent_api_keys = read_plain_agent_api_keys(data_dir)
+    return OpenBotFilesSnapshot(
+        server_preferences=server_preferences,
+        default_auto_approve=default_auto_approve,
+        auto_approve_overrides=auto_approve_overrides,
+        pinned_agent_ids=pinned_agent_ids,
+        agent_notification_levels=agent_notification_levels,
+        sidebar_sections=tuple(sections),
+        sidebar_agent_assignments=assignments,
+        sidebar_agent_order=tuple(order),
+        custom_providers=tuple(custom_providers),
+        custom_agents=tuple(custom_agents),
+        vault_logins=tuple(vault_record["logins"]),
+        vault_cards=tuple(vault_record["cards"]),
+        vault_contacts=tuple(vault_record["contacts"]),
+        vault_api_keys=tuple(vault_record["apiKeys"]),
+        plain_agent_api_keys=plain_agent_api_keys,
+    )

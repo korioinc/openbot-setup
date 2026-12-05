@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import random
+import tempfile
+import unicodedata
+import unittest
+import uuid
+from pathlib import Path
+from typing import Any
+
+from openbot_setup.constants import DEFAULT_SERVER_PREFERENCES
+from openbot_setup.domain import is_valid_agent_key
+from openbot_setup.openbot_db import OpenBotDatabaseSnapshot
+from openbot_setup.openbot_files import OpenBotFilesSnapshot
+from openbot_setup.snapshot import (
+    _build_agent_keys,
+    _to_kebab_key,
+    build_export_snapshot,
+)
+
+
+def _empty_files_snapshot(
+    *,
+    sidebar_sections: tuple[dict[str, Any], ...] = (),
+    sidebar_agent_assignments: dict[str, str] | None = None,
+    sidebar_agent_order: tuple[str, ...] = (),
+) -> OpenBotFilesSnapshot:
+    return OpenBotFilesSnapshot(
+        server_preferences=dict(DEFAULT_SERVER_PREFERENCES),
+        default_auto_approve=True,
+        auto_approve_overrides={},
+        pinned_agent_ids=frozenset(),
+        agent_notification_levels={},
+        sidebar_sections=sidebar_sections,
+        sidebar_agent_assignments=sidebar_agent_assignments or {},
+        sidebar_agent_order=sidebar_agent_order,
+        custom_providers=(),
+        custom_agents=(),
+        vault_logins=(),
+        vault_cards=(),
+        vault_contacts=(),
+        vault_api_keys=(),
+        plain_agent_api_keys={},
+    )
+
+
+def _create_skill(workspace: Path, slug: str) -> None:
+    skill_dir = workspace / ".agents" / "skills" / slug
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(f"# {slug}\n", encoding="utf-8")
+
+
+def _sample_routine(routine_id: str) -> dict[str, Any]:
+    return {
+        "key": routine_id,
+        "name": "Morning",
+        "instruction": "Run",
+        "active": True,
+        "timezone": "UTC",
+        "schedule": {"kind": "daily", "time": "09:00"},
+    }
+
+
+class SnapshotAgentKeyTests(unittest.TestCase):
+    def test_substitutes_kebab_case_keys_and_extracts_instructions(self) -> None:
+        alpha_id = "agent-00000000-0000-4000-8000-000000000001"
+        beta_id = "agent-00000000-0000-4000-8000-000000000002"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_alpha = Path(tmp) / "ws-alpha"
+            ws_beta = Path(tmp) / "ws-beta"
+            _create_skill(ws_alpha, "skill-one")
+            _create_skill(ws_alpha, "skill-two")
+            _create_skill(ws_beta, "skill-three")
+            (ws_beta / "AGENTS.md").write_text("Follow steps\n", encoding="utf-8")
+
+            db = OpenBotDatabaseSnapshot(
+                schema_version=73,
+                agents=(
+                    {
+                        "id": alpha_id,
+                        "name": "Alpha Planner",
+                        "workspacePath": str(ws_alpha),
+                    },
+                    {
+                        "id": beta_id,
+                        "name": "Beta Runner",
+                        "workspacePath": str(ws_beta),
+                    },
+                ),
+                agent_routines={alpha_id: [_sample_routine("r-alpha")]},
+                channels=(
+                    {
+                        "id": "ch-alpha",
+                        "name": "alpha",
+                        "members": [{"agentId": alpha_id}, {"agentId": beta_id}],
+                        "leadAgentId": alpha_id,
+                    },
+                    {
+                        "id": "ch-beta",
+                        "name": "beta",
+                        "members": [{"agentId": beta_id}, {"agentId": alpha_id}],
+                        "leadAgentId": beta_id,
+                    },
+                ),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(
+                    {
+                        "id": "link-1",
+                        "routineId": "r-alpha",
+                        "fromAgentId": alpha_id,
+                        "toAgentId": beta_id,
+                        "instruction": "handoff",
+                    },
+                ),
+                routine_flow_positions={
+                    alpha_id: [
+                        {"nodeKey": f"agent:{beta_id}", "x": 10.0, "y": 20.0},
+                        {"nodeKey": "routine:r-alpha", "x": 30.0, "y": 40.0},
+                    ]
+                },
+                workflows=(
+                    {
+                        "title": "WF",
+                        "graph": {
+                            "nodes": [
+                                {
+                                    "id": "n1",
+                                    "kind": "agent",
+                                    "at": {"x": 0.0, "y": 0.0},
+                                    "fields": {"agentId": alpha_id},
+                                }
+                            ],
+                            "edges": [],
+                            "strokes": [],
+                        },
+                        "format": 1,
+                    },
+                ),
+            )
+            files = _empty_files_snapshot(
+                sidebar_sections=({"id": "s1", "name": "Ops"},),
+                sidebar_agent_assignments={alpha_id: "s1", beta_id: "s1"},
+                sidebar_agent_order=(beta_id, alpha_id),
+            )
+
+            snap = build_export_snapshot(db, files)
+
+            self.assertEqual(snap.agents[0]["key"], "alpha-planner")
+            self.assertEqual(
+                snap.agents[0]["skills"],
+                [
+                    ".cache/alpha-planner/skills/skill-one",
+                    ".cache/alpha-planner/skills/skill-two",
+                ],
+            )
+            self.assertEqual(snap.agents[1]["key"], "beta-runner")
+            self.assertEqual(
+                snap.agents[1]["skills"],
+                [".cache/beta-runner/skills/skill-three"],
+            )
+            self.assertEqual(snap.agent_instructions, (("beta-runner", "Follow steps\n"),))
+            self.assertEqual(
+                snap.channels[0]["members"],
+                ["alpha-planner", "beta-runner"],
+            )
+            self.assertEqual(snap.channels[0]["lead"], "alpha-planner")
+            self.assertEqual(
+                snap.channels[1]["members"],
+                ["beta-runner", "alpha-planner"],
+            )
+            self.assertEqual(snap.channels[1]["lead"], "beta-runner")
+            self.assertEqual(
+                snap.settings["sidebarSections"],
+                [{"name": "Ops", "agentKeys": ["beta-runner", "alpha-planner"]}],
+            )
+            self.assertEqual(
+                snap.settings["routineFlows"],
+                [
+                    {
+                        "routineKey": "r-alpha",
+                        "fromAgentKey": "alpha-planner",
+                        "toAgentKey": "beta-runner",
+                        "instruction": "handoff",
+                    }
+                ],
+            )
+            self.assertEqual(
+                snap.settings["routineFlowPositions"],
+                [
+                    {
+                        "agentKey": "alpha-planner",
+                        "nodeKey": "agent:beta-runner",
+                        "x": 10.0,
+                        "y": 20.0,
+                    },
+                    {
+                        "agentKey": "alpha-planner",
+                        "nodeKey": "routine:r-alpha",
+                        "x": 30.0,
+                        "y": 40.0,
+                    },
+                ],
+            )
+            self.assertEqual(
+                snap.workflows[0]["graph"]["nodes"][0]["fields"]["agentId"],
+                "alpha-planner",
+            )
+
+            (ws_alpha / "CLAUDE.md").write_text("Claude rules\n", encoding="utf-8")
+            shared_dir = Path(tmp) / "shared" / "group" / "skill-two"
+            shared_dir.mkdir(parents=True)
+            (shared_dir / "SKILL.md").write_text("# shared\n", encoding="utf-8")
+            mixed = build_export_snapshot(
+                db,
+                files,
+                shared_skills={"skill-two": shared_dir},
+            )
+            self.assertEqual(
+                mixed.agents[0]["skills"],
+                [
+                    "skill-two",
+                    ".cache/alpha-planner/skills/skill-one",
+                ],
+            )
+            self.assertEqual(
+                mixed.agent_instructions,
+                (("alpha-planner", "Claude rules\n"), ("beta-runner", "Follow steps\n")),
+            )
+            self.assertEqual(len(mixed.cached_skills), 2)
+
+    def test_to_kebab_key_formatting_edge_cases(self) -> None:
+        cases = [
+            ("Alpha Planner", "alpha-planner"),
+            ("Beta Runner", "beta-runner"),
+            ("AlphaPlanner", "alpha-planner"),
+            ("APIClient", "api-client"),
+            ("my-apiAgent v2", "my-api-agent-v2"),
+            ("  Alpha   Planner!! ", "alpha-planner"),
+            ("foo/bar/../baz", "foo-bar-baz"),
+            ("café résumé", "café-résumé"),
+            ("ΑΒΓ ΔΕΖ", "αβγ-δεζ"),
+            ("\u0130", "i"),
+            ("", ""),
+            ("---", ""),
+        ]
+        for raw_name, expected in cases:
+            self.assertEqual(_to_kebab_key(raw_name), expected, raw_name)
+        self.assertTrue(is_valid_agent_key(_to_kebab_key("\u0130stanbul")))
+
+        long_name = "alpha_beta_" * 20
+        truncated = _to_kebab_key(long_name)
+        self.assertLessEqual(len(truncated), 128)
+        self.assertFalse(truncated.endswith("-"))
+        self.assertNotIn("--", truncated)
+
+    def test_fallback_when_name_is_empty_or_punctuation_only(self) -> None:
+        keys = _build_agent_keys(
+            (
+                {"id": "agent-abc", "name": ""},
+                {"id": "agent-def", "name": "---"},
+                {"id": "---", "name": "!!!"},
+                {"id": "///", "name": None},
+            )
+        )
+        self.assertEqual(keys["agent-abc"], "agent-abc")
+        self.assertEqual(keys["agent-def"], "agent-def")
+        self.assertEqual(keys["---"], "agent-3")
+        self.assertEqual(keys["///"], "agent-4")
+
+    def test_collision_resolution_is_deterministic_in_both_orders(self) -> None:
+        order_a = _build_agent_keys(
+            (
+                {"id": "1", "name": "Beta Runner"},
+                {"id": "2", "name": "beta-runner"},
+                {"id": "3", "name": "Beta Runner 2"},
+            )
+        )
+        self.assertEqual(
+            [order_a["1"], order_a["2"], order_a["3"]],
+            ["beta-runner", "beta-runner-2", "beta-runner-2-2"],
+        )
+
+        order_b = _build_agent_keys(
+            (
+                {"id": "1", "name": "Beta Runner"},
+                {"id": "3", "name": "Beta Runner 2"},
+                {"id": "2", "name": "beta-runner"},
+            )
+        )
+        self.assertEqual(
+            [order_b["1"], order_b["3"], order_b["2"]],
+            ["beta-runner", "beta-runner-2", "beta-runner-3"],
+        )
+        for key in (*order_a.values(), *order_b.values()):
+            self.assertNotIn("--", key)
+
+    def test_128_char_collision_respects_max_length(self) -> None:
+        long_base = "a" * 128
+        keys = _build_agent_keys(
+            (
+                {"id": "1", "name": long_base},
+                {"id": "2", "name": long_base},
+            )
+        )
+        self.assertEqual(len(keys["1"]), 128)
+        self.assertEqual(len(keys["2"]), 128)
+        self.assertTrue(keys["2"].endswith("-2"))
+        self.assertNotEqual(keys["1"], keys["2"])
+
+    def test_randomized_agent_key_invariants(self) -> None:
+        rng = random.Random(42)
+        alphabet = list(
+            "abcxyzABCXYZ019_- !@#./\\éüñαβγ"
+        )
+        for trial in range(500):
+            count = rng.randint(1, 8)
+            agents: list[dict[str, Any]] = []
+            raw_ids: list[str] = []
+            for _ in range(count):
+                raw_id = f"agent-{uuid.UUID(int=rng.getrandbits(128))}"
+                raw_ids.append(raw_id)
+                name_len = rng.randint(0, 40)
+                if rng.random() < 0.25 and agents:
+                    name = str(rng.choice(agents)["name"])
+                else:
+                    name = "".join(rng.choice(alphabet) for _ in range(name_len))
+                agents.append(
+                    {
+                        "id": raw_id,
+                        "name": name,
+                        "workspacePath": f"/nonexistent/{trial}/{raw_id}",
+                    }
+                )
+
+            db = OpenBotDatabaseSnapshot(
+                schema_version=73,
+                agents=tuple(agents),
+                agent_routines={},
+                channels=(
+                    {
+                        "id": "ch-1",
+                        "name": "main",
+                        "members": [{"agentId": aid} for aid in raw_ids],
+                        "leadAgentId": raw_ids[0],
+                    },
+                ),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            snap1 = build_export_snapshot(db, _empty_files_snapshot())
+            snap2 = build_export_snapshot(db, _empty_files_snapshot())
+
+            keys1 = [entry["key"] for entry in snap1.agents]
+            keys2 = [entry["key"] for entry in snap2.agents]
+            self.assertEqual(keys1, keys2)
+            self.assertEqual(len({k.casefold() for k in keys1}), len(keys1))
+
+            for raw_agent, entry, raw_id in zip(agents, snap1.agents, raw_ids, strict=True):
+                key = entry["key"]
+                self.assertTrue(is_valid_agent_key(key), key)
+                if _to_kebab_key(str(raw_agent["name"])):
+                    self.assertNotEqual(key, raw_id)
+                    self.assertTrue(all(raw_id not in skill for skill in entry["skills"]))
+
+            channel = snap1.channels[0]
+            self.assertEqual(channel["members"], keys1)
+            self.assertEqual(channel["lead"], keys1[0])
+            for raw_agent, raw_id in zip(agents, raw_ids, strict=True):
+                if _to_kebab_key(str(raw_agent["name"])):
+                    self.assertNotIn(raw_id, channel["members"])
+                    self.assertNotEqual(raw_id, channel["lead"])

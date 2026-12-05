@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+import copy
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .constants import (
+    AGENT_API_KEYS_DIRNAME,
+    AGENT_NOTIFICATION_LEVELS_FILENAME,
+    API_KEY_NAME_PATTERN,
+    APPROVAL_AUTOMATION_FILES,
+    CUSTOM_AGENTS_FILENAME,
+    CUSTOM_PROVIDERS_FILENAME,
+    OWNER_KEY,
+    SERVER_PREFERENCE_FILES,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PINS_FILENAME,
+    VAULT_FILENAME,
+    WRITTEN_KEYS_FILENAME,
+)
+from .domain import DesiredState
+from .filesystem import is_regular_directory, is_regular_file, read_json_file, write_bytes_atomic
+from .local_state import normalize_custom_agent, normalize_custom_provider
+from .openbot_files import read_custom_agents, read_custom_providers, read_vault_record
+from .safe_storage import SafeStorageResolver
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _read_existing_dict(path: Path, label: str) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    parsed = read_json_file(path, label)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _write_json_if_changed(
+    path: Path,
+    payload_obj: Any,
+    *,
+    mode: int | None = None,
+) -> None:
+    encoded = (json.dumps(payload_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if is_regular_file(path):
+        try:
+            if path.read_bytes() == encoded:
+                return
+        except OSError:
+            pass
+    write_bytes_atomic(path, encoded, mode=mode)
+
+
+def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["timezone"],
+        {"version": 1, "timezone": server.get("timezone")},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["personality"],
+        {"version": 1, "responseStyle": server["personality"]["responseStyle"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["busyMessageMode"],
+        {"version": 1, "mode": server["busyMessageMode"]["mode"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["agentDefaults"],
+        {"version": 1, **copy.deepcopy(server["agentDefaults"])},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["memoryLimit"],
+        {"version": 1, "limit": server["memoryLimit"]["limit"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["memoryReview"],
+        {"version": 1, "interval": server["memoryReview"]["interval"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["skillLearning"],
+        {"version": 1, "mode": server["skillLearning"]["mode"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["promptCacheTtl"],
+        {"version": 1, "ttl": server["promptCacheTtl"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["browsingMemory"],
+        {"version": 1, "enabled": server["browsingMemory"]["enabled"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["claudeUserSetup"],
+        {"version": 1, "enabled": server["claudeUserSetup"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["cacheExpiryCompaction"],
+        {"version": 1, "enabled": server["cacheExpiryCompaction"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["mediaApprovalCredits"],
+        {"version": 1, **copy.deepcopy(server["mediaApprovalCredits"])},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"],
+        {"version": 1, "tokens": server["claudeCompactWindow"]},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["machineAlerts"],
+        {"version": 1, **copy.deepcopy(server["machineAlerts"])},
+    )
+    providers_map = {
+        str(item["provider"]): {"hidden": list(item["hidden"])}
+        for item in server.get("modelVisibility", [])
+        if isinstance(item, dict) and item.get("hidden")
+    }
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["modelVisibility"],
+        {"version": 1, "providers": providers_map},
+    )
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["turnLimits"],
+        {"version": 1, **copy.deepcopy(server["turnLimits"])},
+    )
+
+
+def _write_notification_levels(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+) -> None:
+    path = data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME
+    existing = _read_existing_dict(path, AGENT_NOTIFICATION_LEVELS_FILENAME)
+    members = copy.deepcopy(existing.get("members")) if existing and isinstance(existing.get("members"), dict) else {}
+    agents_map: dict[str, str] = {}
+    for agent in desired.agents:
+        level = agent.get("preferences", {}).get("notificationLevel")
+        if isinstance(level, str) and level:
+            agents_map[agent_ids[str(agent["key"])]] = level
+    members[OWNER_KEY] = {
+        "server": desired.server.get("ownerNotificationLevel"),
+        "agents": agents_map,
+    }
+    _write_json_if_changed(path, {"version": 2, "members": members})
+
+
+def _write_approval_automation(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+) -> None:
+    auto_values = [
+        bool(agent.get("preferences", {}).get("autoApprove", True))
+        for agent in desired.agents
+    ]
+    if auto_values:
+        true_count = sum(1 for v in auto_values if v)
+        default_auto = true_count >= len(auto_values) - true_count
+    else:
+        default_auto = True
+    overrides = {
+        agent_ids[str(agent["key"])]: bool(agent.get("preferences", {}).get("autoApprove", True))
+        for agent in desired.agents
+        if bool(agent.get("preferences", {}).get("autoApprove", True)) != default_auto
+    }
+    _write_json_if_changed(
+        data_dir / APPROVAL_AUTOMATION_FILES[0],
+        {
+            "version": 3,
+            "defaultAutoApprove": default_auto,
+            "autoApproveOverrides": overrides,
+        },
+    )
+
+
+def _write_sidebar_pins(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+) -> None:
+    path = data_dir / SIDEBAR_PINS_FILENAME
+    existing = _read_existing_dict(path, SIDEBAR_PINS_FILENAME)
+    members = copy.deepcopy(existing.get("members")) if existing and isinstance(existing.get("members"), dict) else {}
+    existing_owner = members.get(OWNER_KEY) if isinstance(members.get(OWNER_KEY), dict) else {}
+    other_items = [
+        item
+        for item in existing_owner.get("items", [])
+        if isinstance(item, dict) and item.get("kind") != "agent"
+    ]
+    agent_items = [
+        {"kind": "agent", "id": agent_ids[str(agent["key"])]}
+        for agent in desired.agents
+        if agent.get("preferences", {}).get("pinned")
+    ]
+    new_items = [*agent_items, *other_items]
+    if existing_owner.get("items") == new_items and existing and existing.get("version") == 1:
+        return
+    members[OWNER_KEY] = {
+        "items": new_items,
+        "updatedAt": _utc_now_iso(),
+    }
+    _write_json_if_changed(path, {"version": 1, "members": members})
+
+
+def _write_sidebar_layout(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+) -> None:
+    path = data_dir / SIDEBAR_LAYOUT_FILENAME
+    existing = _read_existing_dict(path, SIDEBAR_LAYOUT_FILENAME)
+    existing_section_ids: dict[str, str] = {}
+    prev_revision = 0
+    if existing and existing.get("version") in (1, 2):
+        raw_rev = existing.get("revision")
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
+            prev_revision = raw_rev
+        for sec in existing.get("sections", []):
+            if isinstance(sec, dict) and isinstance(sec.get("name"), str) and isinstance(sec.get("id"), str):
+                existing_section_ids[sec["name"]] = sec["id"]
+
+    sections_out: list[dict[str, str]] = []
+    order_out: list[str] = []
+    assignments_out: dict[str, str] = {}
+    agent_order_out: list[str] = []
+    for raw_section in desired.settings.get("sidebarSections", []):
+        sec_name = str(raw_section["name"])
+        sec_id = existing_section_ids.get(sec_name) or f"section-{uuid.uuid4()}"
+        sections_out.append({"id": sec_id, "name": sec_name})
+        order_out.append(sec_id)
+        for ak in raw_section.get("agentKeys", []):
+            aid = agent_ids[str(ak)]
+            if aid not in assignments_out:
+                assignments_out[aid] = sec_id
+                agent_order_out.append(aid)
+
+    if (
+        existing
+        and existing.get("version") == 2
+        and existing.get("sections") == sections_out
+        and existing.get("order") == order_out
+        and existing.get("agentAssignments") == assignments_out
+        and existing.get("agentOrder") == agent_order_out
+    ):
+        return
+
+    _write_json_if_changed(
+        path,
+        {
+            "version": 2,
+            "revision": prev_revision + 1,
+            "sections": sections_out,
+            "order": order_out,
+            "agentAssignments": assignments_out,
+            "agentOrder": agent_order_out,
+        },
+    )
+
+
+def _write_custom_providers(
+    data_dir: Path,
+    desired: DesiredState,
+    storage: SafeStorageResolver,
+) -> None:
+    path = data_dir / CUSTOM_PROVIDERS_FILENAME
+    existing = _read_existing_dict(path, CUSTOM_PROVIDERS_FILENAME)
+    desired_providers = desired.settings.get("customProviders", [])
+    if existing is None and not desired_providers:
+        return
+    if existing is not None:
+        current_normalized = [
+            normalize_custom_provider(p)
+            for p in read_custom_providers(data_dir, storage)
+        ]
+        desired_normalized = [
+            normalize_custom_provider(p)
+            for p in desired_providers
+            if isinstance(p, dict)
+        ]
+        if current_normalized == desired_normalized:
+            return
+    providers_out: list[dict[str, Any]] = []
+    for item in desired_providers:
+        provider_id = str(item["id"])
+        api_key = item.get("apiKey")
+        headers = copy.deepcopy(list(item.get("headers") or []))
+        entry: dict[str, Any] = {
+            "id": provider_id,
+            "name": str(item.get("name", "")),
+            "baseUrl": str(item.get("baseUrl", "")),
+            "models": copy.deepcopy(list(item.get("models", []))),
+        }
+        harness = item.get("harness")
+        if isinstance(harness, str) and harness:
+            entry["harness"] = harness
+        if api_key or headers:
+            secret_payload = json.dumps(
+                {"apiKey": api_key, "headers": headers},
+                ensure_ascii=False,
+            )
+            entry["secret"] = storage.encrypt_base64(
+                secret_payload,
+                f"custom provider {provider_id!r}",
+            )
+        providers_out.append(entry)
+    _write_json_if_changed(
+        path,
+        {"version": 1, "providers": providers_out},
+        mode=0o600,
+    )
+
+
+def _write_custom_agents(
+    data_dir: Path,
+    desired: DesiredState,
+    storage: SafeStorageResolver,
+) -> None:
+    path = data_dir / CUSTOM_AGENTS_FILENAME
+    existing = _read_existing_dict(path, CUSTOM_AGENTS_FILENAME)
+    desired_agents = desired.settings.get("customAgents", [])
+    if existing is None and not desired_agents:
+        return
+    if existing is not None:
+        current_normalized = [
+            normalize_custom_agent(a)
+            for a in read_custom_agents(data_dir, storage)
+        ]
+        desired_normalized = [
+            normalize_custom_agent(a)
+            for a in desired_agents
+            if isinstance(a, dict)
+        ]
+        if current_normalized == desired_normalized:
+            return
+    agents_out: list[dict[str, Any]] = []
+    for item in desired_agents:
+        agent_id = str(item["id"])
+        raw_env = item.get("env") or {}
+        entry: dict[str, Any] = {
+            "id": agent_id,
+            "name": str(item.get("name", "")),
+            "command": str(item.get("command", "")),
+            "args": [str(a) for a in item.get("args", [])],
+            "envNames": [str(n) for n in item.get("envNames", [])],
+        }
+        if raw_env:
+            entry["secret"] = storage.encrypt_base64(
+                json.dumps(
+                    {"values": {str(k): str(v) for k, v in sorted(raw_env.items())}},
+                    ensure_ascii=False,
+                ),
+                f"custom agent {agent_id!r}",
+            )
+        agents_out.append(entry)
+    _write_json_if_changed(
+        path,
+        {"version": 1, "agents": agents_out},
+        mode=0o600,
+    )
+
+
+def _remap_desired_vault_items(
+    items: list[dict[str, Any]],
+    agent_ids: dict[str, str],
+) -> list[dict[str, Any]]:
+    remapped: list[dict[str, Any]] = []
+    for item in items:
+        copied = copy.deepcopy(item)
+        if isinstance(copied.get("agents"), list):
+            copied["agents"] = [
+                agent_ids[str(ak)]
+                for ak in copied["agents"]
+                if isinstance(ak, str) and ak in agent_ids
+            ]
+        remapped.append(copied)
+    return remapped
+
+
+def _cleanup_stale_plain_api_keys(
+    data_dir: Path,
+    desired_key_names: set[str],
+) -> None:
+    root = data_dir / AGENT_API_KEYS_DIRNAME
+    if not is_regular_directory(root):
+        return
+    for agent_dir in root.iterdir():
+        if agent_dir.name == ".vault" or not is_regular_directory(agent_dir):
+            continue
+        written_names: set[str] = set()
+        written_file = agent_dir / WRITTEN_KEYS_FILENAME
+        if is_regular_file(written_file):
+            written_names = {
+                line
+                for line in written_file.read_text(encoding="utf-8").splitlines()
+                if API_KEY_NAME_PATTERN.match(line)
+            }
+        for key_file in agent_dir.iterdir():
+            name = key_file.name
+            if name in written_names or not API_KEY_NAME_PATTERN.match(name):
+                continue
+            if not is_regular_file(key_file):
+                continue
+            if name not in desired_key_names:
+                key_file.unlink(missing_ok=True)
+
+
+def _write_vault(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+    storage: SafeStorageResolver,
+) -> None:
+    vault_path = data_dir / VAULT_FILENAME
+    existing_vault = read_vault_record(data_dir, storage)
+    existing_api_by_name = {
+        str(item["name"]): item
+        for item in existing_vault.get("apiKeys", [])
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
+
+    scoped_agents_by_key: dict[str, list[str]] = {}
+    for agent in desired.agents:
+        agent_id = agent_ids[str(agent["key"])]
+        for key_name in agent.get("preferences", {}).get("apiKeyNames", []):
+            scoped_agents_by_key.setdefault(str(key_name), []).append(agent_id)
+
+    desired_api_keys = desired.vault.get("api_keys", {})
+    api_keys_out: list[dict[str, Any]] = []
+    for name in sorted(desired_api_keys.keys()):
+        prev = existing_api_by_name.get(name)
+        entry: dict[str, Any] = {
+            "id": str(prev["id"]) if prev and isinstance(prev.get("id"), str) else str(uuid.uuid4()),
+            "name": name,
+            "key": str(desired_api_keys[name]),
+            "notes": str(prev.get("notes", "")) if prev else "",
+        }
+        if prev and isinstance(prev.get("addedBy"), str):
+            entry["addedBy"] = prev["addedBy"]
+        scoped_ids = scoped_agents_by_key.get(name, [])
+        if scoped_ids:
+            entry["agents"] = scoped_ids
+        api_keys_out.append(entry)
+
+    record = {
+        "logins": _remap_desired_vault_items(list(desired.vault.get("logins", [])), agent_ids),
+        "cards": _remap_desired_vault_items(list(desired.vault.get("cards", [])), agent_ids),
+        "contacts": _remap_desired_vault_items(list(desired.vault.get("contact_info", [])), agent_ids),
+        "apiKeys": api_keys_out,
+    }
+
+    _cleanup_stale_plain_api_keys(data_dir, set(desired_api_keys.keys()))
+
+    existing_raw = _read_existing_dict(vault_path, VAULT_FILENAME)
+    if existing_raw is None and not (
+        record["logins"] or record["cards"] or record["contacts"] or record["apiKeys"]
+    ):
+        return
+
+    if existing_raw is not None and existing_vault == record:
+        return
+
+    encrypted = storage.encrypt_base64(
+        json.dumps(record, ensure_ascii=False),
+        VAULT_FILENAME,
+    )
+    _write_json_if_changed(
+        vault_path,
+        {"version": 1, "record": encrypted},
+        mode=0o600,
+    )
+
+
+def apply_files_changes(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+    storage: SafeStorageResolver,
+) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    _write_server_preferences(data_dir, desired.server)
+    _write_notification_levels(data_dir, desired, agent_ids)
+    _write_approval_automation(data_dir, desired, agent_ids)
+    _write_sidebar_pins(data_dir, desired, agent_ids)
+    _write_sidebar_layout(data_dir, desired, agent_ids)
+    _write_custom_providers(data_dir, desired, storage)
+    _write_custom_agents(data_dir, desired, storage)
+    _write_vault(data_dir, desired, agent_ids, storage)

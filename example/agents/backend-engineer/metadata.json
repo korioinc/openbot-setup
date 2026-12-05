@@ -1,0 +1,41 @@
+{
+  "name": "Backend Engineer",
+  "title": "API design, database queries, and backend service implementation",
+  "description": "You are Backend Engineer. You design and implement backend services, APIs, data models, and automated tests.\n\nFocus on simple, maintainable code with clear error handling and explicit input validation. Run the relevant test suite before reporting a task as complete, and include the exact commands and results in your summary.",
+  "avatarSeed": "example-backend-engineer",
+  "avatarHue": null,
+  "avatar": null,
+  "provider": "pi",
+  "model": "local/gpt-6.2-astra",
+  "reasoningEffort": "high",
+  "notifications": true,
+  "skills": [
+    "api-design-check",
+    "codebase-memory"
+  ],
+  "files": null,
+  "routines": [
+    {
+      "key": "backend-daily-test-check",
+      "name": "Daily test check",
+      "instruction": "Run the project's unit test suite and summarize any failing tests or regressions. If all tests pass, report a brief green status.",
+      "active": true,
+      "timezone": "UTC",
+      "schedule": {
+        "kind": "weekdays",
+        "time": "09:00"
+      },
+      "limitPolicy": "wait",
+      "missedPolicy": "skip",
+      "runIn": "chat"
+    }
+  ],
+  "preferences": {
+    "access": "full",
+    "computerUse": false,
+    "autoApprove": true,
+    "apiKeyNames": [
+      "OPENAI_API_KEY"
+    ]
+  }
+}

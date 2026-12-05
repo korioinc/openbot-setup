@@ -1,0 +1,565 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from openbot_setup.errors import ExportError
+from openbot_setup.openbot_db import open_readonly_database, read_database_snapshot
+
+V73_SCHEMA_SQL = """
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+CREATE TABLE orchestration_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    command_id TEXT NOT NULL,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json))
+);
+CREATE TABLE orchestration_command_receipts (
+    command_id TEXT PRIMARY KEY,
+    accepted_at TEXT NOT NULL,
+    first_sequence INTEGER NOT NULL,
+    last_sequence INTEGER NOT NULL,
+    result_json TEXT NOT NULL CHECK(json_valid(result_json))
+);
+CREATE TABLE projection_threads (
+    thread_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    active_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL
+);
+CREATE TABLE projection_agents (
+    agent_id TEXT PRIMARY KEY,
+    thread_id TEXT,
+    model TEXT NOT NULL,
+    updated_at TEXT,
+    sort_order INTEGER NOT NULL,
+    agent_json TEXT NOT NULL CHECK(json_valid(agent_json)),
+    last_event_sequence INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE projection_agent_memories (
+    memory_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    normalized_text TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('automatic', 'manual')),
+    source_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(agent_id, normalized_text)
+);
+CREATE TABLE projection_agent_routines (
+    routine_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    active INTEGER NOT NULL CHECK(active IN (0, 1)),
+    timezone TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    limit_policy TEXT NOT NULL DEFAULT 'wait' CHECK(limit_policy IN ('wait', 'skip')),
+    missed_policy TEXT NOT NULL DEFAULT 'skip' CHECK(missed_policy IN ('skip', 'run-once')),
+    run_in TEXT NOT NULL DEFAULT 'chat' CHECK(run_in IN ('chat', 'thread'))
+);
+CREATE TABLE projection_routine_triggers (
+    trigger_id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES projection_agent_routines(routine_id) ON DELETE CASCADE,
+    schedule_json TEXT NOT NULL CHECK(json_valid(schedule_json)),
+    next_run_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(routine_id)
+);
+CREATE TABLE projection_routine_runs (
+    run_id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES projection_agent_routines(routine_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    trigger_id TEXT,
+    run_kind TEXT NOT NULL CHECK(run_kind IN ('scheduled', 'manual')),
+    scheduled_for TEXT NOT NULL,
+    routine_name TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    delivery_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'needs-attention', 'succeeded', 'failed', 'interrupted', 'cancelled')),
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE projection_channels (
+    channel_id TEXT PRIMARY KEY,
+    channel_json TEXT NOT NULL CHECK(json_valid(channel_json))
+);
+CREATE TABLE projection_channel_messages (
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id),
+    message_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    message_json TEXT NOT NULL CHECK(json_valid(message_json)),
+    PRIMARY KEY(channel_id, message_id)
+);
+CREATE TABLE projection_channel_tasks (
+    task_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id),
+    task_json TEXT NOT NULL CHECK(json_valid(task_json))
+);
+CREATE TABLE projection_channel_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id),
+    task_id TEXT NOT NULL REFERENCES projection_channel_tasks(task_id),
+    delivery_id TEXT UNIQUE,
+    assignment_json TEXT NOT NULL CHECK(json_valid(assignment_json))
+);
+CREATE TABLE projection_channel_contexts (
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id),
+    agent_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL UNIQUE REFERENCES projection_threads(thread_id),
+    session_id TEXT,
+    through_sequence INTEGER NOT NULL DEFAULT 0,
+    summary_version INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(channel_id, agent_id)
+);
+CREATE TABLE projection_channel_summaries (
+    channel_id TEXT PRIMARY KEY REFERENCES projection_channels(channel_id),
+    version INTEGER NOT NULL,
+    through_sequence INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE TABLE projection_channel_reads (
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id),
+    member_id TEXT NOT NULL,
+    through_sequence INTEGER NOT NULL,
+    PRIMARY KEY(channel_id, member_id)
+);
+CREATE TABLE projection_channel_memories (
+    memory_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    normalized_text TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('automatic', 'manual')),
+    source_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(channel_id, normalized_text)
+);
+CREATE TABLE projection_channel_routines (
+    routine_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES projection_channels(channel_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    active INTEGER NOT NULL CHECK(active IN (0, 1)),
+    timezone TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    limit_policy TEXT NOT NULL DEFAULT 'wait' CHECK(limit_policy IN ('wait', 'skip')),
+    missed_policy TEXT NOT NULL DEFAULT 'skip' CHECK(missed_policy IN ('skip', 'run-once'))
+);
+CREATE TABLE projection_channel_routine_triggers (
+    trigger_id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES projection_channel_routines(routine_id) ON DELETE CASCADE,
+    schedule_json TEXT NOT NULL CHECK(json_valid(schedule_json)),
+    next_run_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    last_event_sequence INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(routine_id)
+);
+CREATE TABLE projection_mcp_servers (
+    mcp_server_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK(transport IN ('stdio', 'http')),
+    enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+    command TEXT NOT NULL,
+    args_json TEXT NOT NULL CHECK(json_valid(args_json)),
+    env_json TEXT NOT NULL CHECK(json_valid(env_json)),
+    env_passthrough_json TEXT NOT NULL CHECK(json_valid(env_passthrough_json)),
+    working_directory TEXT NOT NULL,
+    url TEXT NOT NULL,
+    headers_json TEXT NOT NULL CHECK(json_valid(headers_json)),
+    position INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX mcp_servers_name ON projection_mcp_servers(name);
+CREATE TABLE routine_flow_links (
+    link_id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES projection_agent_routines(routine_id) ON DELETE CASCADE,
+    from_agent_id TEXT NOT NULL,
+    to_agent_id TEXT NOT NULL,
+    instruction TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    CHECK(from_agent_id <> to_agent_id),
+    UNIQUE(routine_id, from_agent_id, to_agent_id)
+);
+CREATE TABLE routine_flow_positions (
+    canvas_agent_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(canvas_agent_id, node_key)
+);
+CREATE TABLE routine_flow_steps (
+    step_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES projection_routine_runs(run_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    delivery_id TEXT,
+    input TEXT NOT NULL,
+    output TEXT,
+    status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'failed', 'skipped', 'cancelled')),
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_id, agent_id)
+);
+CREATE TABLE workflows (
+    workflow_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 160),
+    graph_revision INTEGER NOT NULL DEFAULT 0 CHECK(graph_revision >= 0),
+    strokes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(strokes_json)),
+    next_run_number INTEGER NOT NULL DEFAULT 1 CHECK(next_run_number >= 1),
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1))
+);
+CREATE TABLE workflow_nodes (
+    workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position >= 0),
+    kind TEXT NOT NULL CHECK(kind IN ('text', 'prompt', 'asset', 'llm', 'agent', 'image', 'trigger', 'condition', 'approval', 'output', 'note', 'shape')),
+    agent_id TEXT,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    width REAL,
+    height REAL,
+    font REAL,
+    locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0, 1)),
+    fields_json TEXT NOT NULL CHECK(json_valid(fields_json)),
+    schedule_json TEXT CHECK(schedule_json IS NULL OR (kind = 'trigger' AND json_valid(schedule_json))),
+    PRIMARY KEY(workflow_id, node_id)
+);
+CREATE TABLE workflow_edges (
+    workflow_id TEXT NOT NULL,
+    edge_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position >= 0),
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    port_type TEXT NOT NULL CHECK(port_type IN ('text', 'image', 'file')),
+    branch TEXT CHECK(branch IS NULL OR branch IN ('yes', 'no')),
+    CHECK(from_node_id <> to_node_id),
+    PRIMARY KEY(workflow_id, edge_id),
+    FOREIGN KEY(workflow_id, from_node_id) REFERENCES workflow_nodes(workflow_id, node_id) ON DELETE CASCADE,
+    FOREIGN KEY(workflow_id, to_node_id) REFERENCES workflow_nodes(workflow_id, node_id) ON DELETE CASCADE
+);
+CREATE TABLE workflow_triggers (
+    workflow_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('manual', 'schedule', 'webhook')),
+    timezone TEXT,
+    schedule_json TEXT CHECK(schedule_json IS NULL OR json_valid(schedule_json)),
+    next_due_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(workflow_id, node_id),
+    FOREIGN KEY(workflow_id, node_id) REFERENCES workflow_nodes(workflow_id, node_id) ON DELETE CASCADE
+);
+"""
+
+
+def create_empty_v73_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(V73_SCHEMA_SQL)
+    conn.execute(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (73, '2026-12-05T00:00:00Z')"
+    )
+    conn.commit()
+    conn.close()
+
+
+def create_fixture_db(db_path: Path) -> None:
+    create_empty_v73_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(
+        "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) VALUES (?, ?, 'agents', 'agents', 'agent.created', '2026-12-05T01:00:00Z', ?)",
+        (
+            "ev-seed-1",
+            "cmd-seed-1",
+            json.dumps(
+                {
+                    "agents": [
+                        {"id": "agent-a", "name": "Agent A", "description": "A"},
+                        {"id": "agent-b", "name": "Agent B", "description": "B"},
+                    ]
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO orchestration_command_receipts VALUES (?, '2026-12-05T01:00:00Z', 1, 1, 'null')",
+        ("cmd-seed-1",),
+    )
+    conn.execute(
+        "INSERT INTO projection_agents VALUES (?, NULL, ?, ?, ?, ?, 1)",
+        (
+            "agent-b",
+            "model-b",
+            "2026-12-05T01:00:00Z",
+            1,
+            json.dumps(
+                {
+                    "id": "agent-b",
+                    "name": "Agent B",
+                    "title": "",
+                    "description": "B",
+                    "notifications": True,
+                    "provider": "codex",
+                    "model": "model-b",
+                    "reasoningEffort": "low",
+                    "threadId": None,
+                    "workspacePath": str(db_path.parent / "workspaces" / "agent-b"),
+                    "preview": "No messages yet",
+                    "updatedAt": "2026-12-05T01:00:00Z",
+                    "avatarSeed": "agent-b",
+                    "avatarHue": None,
+                    "avatarUrl": None,
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_agents VALUES (?, NULL, ?, ?, ?, ?, 1)",
+        (
+            "agent-a",
+            "model-a",
+            "2026-12-05T01:00:00Z",
+            0,
+            json.dumps(
+                {
+                    "id": "agent-a",
+                    "name": "Agent A",
+                    "title": "",
+                    "description": "A",
+                    "notifications": True,
+                    "provider": "codex",
+                    "model": "model-a",
+                    "reasoningEffort": "low",
+                    "threadId": None,
+                    "workspacePath": str(db_path.parent / "workspaces" / "agent-a"),
+                    "preview": "No messages yet",
+                    "updatedAt": "2026-12-05T01:00:00Z",
+                    "avatarSeed": "agent-a",
+                    "avatarHue": None,
+                    "avatarUrl": None,
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_agent_routines VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        (
+            "r-daily",
+            "agent-a",
+            "Daily",
+            "Run daily",
+            1,
+            "UTC",
+            "2026-12-05T01:00:00Z",
+            "2026-12-05T02:00:00Z",
+            "wait",
+            "skip",
+            "thread",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_routine_triggers VALUES (?, ?, ?, ?, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+        ("t-daily", "r-daily", '{"kind":"daily","time":"09:00"}', "2026-12-06T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO projection_agent_routines VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        (
+            "r-webhook-only",
+            "agent-a",
+            "Webhook Only",
+            "Should be excluded from scheduled routines",
+            1,
+            "UTC",
+            "2026-12-05T01:00:00Z",
+            "2026-12-05T01:00:00Z",
+            "wait",
+            "skip",
+            "chat",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_channels VALUES (?, ?)",
+        (
+            "ch-1",
+            json.dumps(
+                {
+                    "id": "ch-1",
+                    "name": "general",
+                    "title": "",
+                    "instructions": "",
+                    "members": [{"agentId": "agent-a"}],
+                    "leadAgentId": "agent-a",
+                    "archived": False,
+                    "revision": 1,
+                    "createdAt": "2026-12-05T01:00:00Z",
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_threads VALUES ('th-ch-1', 'agent-a', 'Thread', NULL, '2026-12-05T01:00:00Z', '2026-12-05T01:00:00Z', 1)"
+    )
+    conn.execute(
+        "INSERT INTO projection_channel_contexts VALUES ('ch-1', 'agent-a', 'th-ch-1', NULL, 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO projection_channel_routines VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        (
+            "cr-1",
+            "ch-1",
+            "Channel Routine",
+            "Check channel",
+            1,
+            "UTC",
+            "2026-12-05T01:00:00Z",
+            "2026-12-05T02:00:00Z",
+            "wait",
+            "skip",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO projection_channel_routine_triggers VALUES (?, ?, ?, ?, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+        ("ct-1", "cr-1", '{"kind":"weekdays","time":"10:00"}', "2026-12-07T01:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO projection_mcp_servers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-12-05T01:00:00Z', '2026-12-05T01:00:00Z')",
+        (
+            "mcp-1",
+            "custom-mcp",
+            "stdio",
+            1,
+            "uvx",
+            '["my-mcp"]',
+            '[{"key":"API_KEY","value":"plain-mcp-secret"}]',
+            '["PASS_ENV"]',
+            "/tmp",
+            "",
+            "[]",
+            0,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO routine_flow_links VALUES (?, ?, ?, ?, ?, ?)",
+        ("link-1", "r-daily", "agent-a", "agent-b", "handoff", "2026-12-05T01:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO routine_flow_positions VALUES (?, ?, ?, ?, '2026-12-05T01:00:00Z')",
+        ("agent-a", "agent:agent-b", 120.5, 240.0),
+    )
+    conn.execute(
+        "INSERT INTO workflows (workflow_id, title, strokes_json, created_at, updated_at) VALUES (?, ?, ?, '2026-12-05T03:00:00Z', ?)",
+        ("wf-1", "Sample Workflow", "[]", "2026-12-05T03:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO workflow_nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "wf-1",
+            "n1",
+            0,
+            "trigger",
+            None,
+            10.0,
+            20.0,
+            150.0,
+            80.0,
+            None,
+            1,
+            '{"trigger":"manual"}',
+            None,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO workflow_nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "wf-1",
+            "n2",
+            1,
+            "agent",
+            "agent-a",
+            300.0,
+            20.0,
+            None,
+            None,
+            None,
+            0,
+            '{"agentId":"agent-a"}',
+            None,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO workflow_triggers VALUES ('wf-1', 'n1', 'manual', NULL, NULL, NULL, '2026-12-05T03:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO workflow_edges VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("wf-1", "e1", 0, "n1", "n2", "text", "yes"),
+    )
+    conn.commit()
+    conn.close()
+
+
+class OpenBotDatabaseTests(unittest.TestCase):
+    def test_reads_ordered_entities_and_workflow_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "openbot.db"
+            create_fixture_db(db_path)
+
+            snap = read_database_snapshot(db_path)
+            self.assertEqual(snap.schema_version, 73)
+            self.assertEqual([a["id"] for a in snap.agents], ["agent-a", "agent-b"])
+            self.assertEqual([r["key"] for r in snap.agent_routines["agent-a"]], ["r-daily"])
+            self.assertEqual(snap.agent_routines["agent-a"][0]["runIn"], "thread")
+            self.assertEqual(len(snap.channel_routines["ch-1"]), 1)
+            self.assertEqual(snap.mcp_servers[0]["id"], "")
+            self.assertEqual(snap.mcp_server_ids, ("mcp-1",))
+            self.assertEqual(
+                snap.mcp_servers[0]["env"],
+                [{"key": "API_KEY", "value": "plain-mcp-secret"}],
+            )
+            self.assertEqual(len(snap.routine_flow_links), 1)
+            self.assertEqual(snap.routine_flow_positions["agent-a"][0]["x"], 120.5)
+            self.assertEqual(len(snap.workflows), 1)
+            self.assertEqual(snap.workflow_ids, ("wf-1",))
+            wf = snap.workflows[0]
+            self.assertEqual(wf["title"], "Sample Workflow")
+            self.assertEqual(wf["graph"]["nodes"][0]["size"], {"width": 150.0, "height": 80.0})
+            self.assertTrue(wf["graph"]["nodes"][0]["locked"])
+            self.assertEqual(wf["graph"]["edges"][0]["branch"], "yes")
+
+    def test_readonly_connection_rejects_writes_and_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.db"
+            with self.assertRaises(ExportError):
+                read_database_snapshot(missing)
+
+            db_path = Path(tmp) / "openbot.db"
+            create_fixture_db(db_path)
+            with open_readonly_database(db_path) as conn:
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("DELETE FROM projection_agents")

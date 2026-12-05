@@ -1,0 +1,52 @@
+{
+  "timezone": null,
+  "personality": {
+    "responseStyle": "classic"
+  },
+  "busyMessageMode": {
+    "mode": "steer"
+  },
+  "agentDefaults": {
+    "allowAutomation": true,
+    "allowNewChat": true,
+    "quickAcknowledgement": true,
+    "planStartAfterMs": 10000,
+    "automationRunsPerHour": 30,
+    "commitCoAuthor": false
+  },
+  "memoryLimit": {
+    "limit": 512
+  },
+  "memoryReview": {
+    "interval": 40
+  },
+  "skillLearning": {
+    "mode": "automatic"
+  },
+  "promptCacheTtl": "5m",
+  "browsingMemory": {
+    "enabled": true
+  },
+  "claudeUserSetup": false,
+  "cacheExpiryCompaction": true,
+  "mediaApprovalCredits": {
+    "agents": false,
+    "askWhenBlocked": false,
+    "credits": 50,
+    "imageModel": null,
+    "videoModel": null
+  },
+  "claudeCompactWindow": null,
+  "machineAlerts": {
+    "diskPercent": 90,
+    "memoryPercent": 90,
+    "cpuPercent": 95,
+    "responsibleMemberId": null
+  },
+  "modelVisibility": [],
+  "turnLimits": {
+    "turnLimit": null,
+    "agentTaskLimit": null
+  },
+  "ownerNotificationLevel": null
+}

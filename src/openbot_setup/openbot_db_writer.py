@@ -1,0 +1,1010 @@
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .constants import RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
+from .domain import DesiredState, Plan
+from .errors import ApplyError
+from .filesystem import is_regular_file, read_json_file
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _running_openbot_error_message(platform: str | None = None) -> str:
+    base = (
+        "OpenBot appears to be running (active run marker found); "
+        "quit OpenBot before running apply"
+    )
+    target_platform = sys.platform if platform is None else platform
+    if target_platform.startswith("linux"):
+        return (
+            f"{base}\n"
+            "Stop OpenBot on Linux first, for example:\n"
+            "  systemctl --user stop openbot\n"
+            "  sudo systemctl stop openbot\n"
+            "  pkill -TERM -x openbot"
+        )
+    return base
+
+
+def check_openbot_not_running(
+    data_dir: Path,
+    *,
+    now_ms: int | None = None,
+    platform: str | None = None,
+) -> None:
+    marker_path = data_dir / RUN_MARKER_FILENAME
+    if not marker_path.exists() and not marker_path.is_symlink():
+        return
+    if not is_regular_file(marker_path):
+        raise ApplyError(f"{RUN_MARKER_FILENAME}: expected regular file at {marker_path}")
+    raw = read_json_file(marker_path, RUN_MARKER_FILENAME)
+    if not isinstance(raw, dict):
+        return
+    state = raw.get("state")
+    if state not in {"running", "quitting"}:
+        return
+    heartbeat = raw.get("heartbeatAt")
+    if isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)):
+        return
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    age_ms = current_ms - int(heartbeat)
+    if age_ms <= RUN_MARKER_STALE_SECONDS * 1000:
+        raise ApplyError(_running_openbot_error_message(platform))
+
+
+def _existing_tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _placeholders(count: int) -> str:
+    return ", ".join("?" for _ in range(count))
+
+
+def _apply_desired_agent_fields(
+    desired_agent: dict[str, Any],
+    existing_agent: dict[str, Any] | None,
+    agent_id: str,
+    workspace_path: str,
+    now_iso: str,
+) -> dict[str, Any]:
+    record = copy.deepcopy(existing_agent) if existing_agent is not None else {"id": agent_id}
+    record["id"] = agent_id
+    record["name"] = str(desired_agent.get("name", ""))
+    record["title"] = str(desired_agent.get("title", ""))
+    record["description"] = str(desired_agent.get("description", ""))
+    record["avatarSeed"] = str(desired_agent.get("avatarSeed", ""))
+    record["avatarHue"] = desired_agent.get("avatarHue")
+
+    for opt_key in ("avatarColor", "chatColor", "liveVoice", "spokenVoice", "busyMessageMode"):
+        if desired_agent.get(opt_key):
+            record[opt_key] = desired_agent[opt_key]
+        else:
+            record.pop(opt_key, None)
+
+    for nullable_key in ("provider", "model", "reasoningEffort"):
+        if desired_agent.get(nullable_key) is not None:
+            record[nullable_key] = desired_agent[nullable_key]
+        else:
+            record.pop(nullable_key, None)
+
+    record["notifications"] = bool(desired_agent.get("notifications", True))
+    if desired_agent.get("taskLimit") is not None:
+        record["taskLimit"] = desired_agent["taskLimit"]
+    else:
+        record.pop("taskLimit", None)
+
+    prefs = desired_agent.get("preferences")
+    prefs = prefs if isinstance(prefs, dict) else {}
+    if prefs.get("access"):
+        record["access"] = prefs["access"]
+    else:
+        record.pop("access", None)
+    for pref_key in (
+        "computerUse",
+        "allowAutomation",
+        "allowNewChat",
+        "quickAcknowledgement",
+        "fastMode",
+        "backupModels",
+    ):
+        if pref_key in prefs and prefs[pref_key] is not None:
+            record[pref_key] = copy.deepcopy(prefs[pref_key])
+        else:
+            record.pop(pref_key, None)
+
+    if prefs.get("memory") is False:
+        record["memory"] = False
+    else:
+        record.pop("memory", None)
+
+    if prefs.get("ultrafast"):
+        record["ultrafast"] = True
+    else:
+        record.pop("ultrafast", None)
+
+    if prefs.get("hidden"):
+        record["hiddenAt"] = record.get("hiddenAt") or now_iso
+    else:
+        record.pop("hiddenAt", None)
+
+    if "threadId" not in record or (
+        record["threadId"] is not None and not isinstance(record["threadId"], str)
+    ):
+        record["threadId"] = None
+    if not isinstance(record.get("preview"), str):
+        record["preview"] = "No messages yet"
+    if "avatarUrl" not in record or (
+        record["avatarUrl"] is not None and not isinstance(record["avatarUrl"], str)
+    ):
+        record["avatarUrl"] = None
+    record["workspacePath"] = record.get("workspacePath") or workspace_path
+    record["updatedAt"] = now_iso
+    return record
+
+
+def _apply_desired_channel_fields(
+    desired_channel: dict[str, Any],
+    existing_channel: dict[str, Any] | None,
+    channel_id: str,
+    agent_ids: dict[str, str],
+    now_iso: str,
+) -> dict[str, Any]:
+    record = copy.deepcopy(existing_channel) if existing_channel is not None else {"id": channel_id}
+    record["id"] = channel_id
+    record["name"] = str(desired_channel.get("name", ""))
+    record["title"] = str(desired_channel.get("title", ""))
+    record["instructions"] = str(desired_channel.get("instructions", ""))
+    record["members"] = [
+        {"agentId": agent_ids[member_key]}
+        for member_key in desired_channel.get("members", [])
+    ]
+    lead_key = desired_channel.get("lead")
+    record["leadAgentId"] = agent_ids[lead_key] if isinstance(lead_key, str) else None
+    if "isolated" in desired_channel and desired_channel["isolated"] is not None:
+        record["isolated"] = desired_channel["isolated"]
+    else:
+        record.pop("isolated", None)
+    if desired_channel.get("icon"):
+        record["icon"] = desired_channel["icon"]
+    else:
+        record.pop("icon", None)
+    record["archived"] = bool(desired_channel.get("archived", False))
+    existing_created = existing_channel.get("createdAt") if existing_channel is not None else None
+    record["createdAt"] = (
+        existing_created if isinstance(existing_created, str) and existing_created else now_iso
+    )
+    existing_rev = existing_channel.get("revision") if existing_channel is not None else None
+    valid_existing_rev = (
+        isinstance(existing_rev, int) and not isinstance(existing_rev, bool) and existing_rev >= 0
+    )
+    if existing_channel is None or not valid_existing_rev:
+        record["revision"] = 0
+    else:
+        record["revision"] = existing_rev
+        if record != existing_channel:
+            record["revision"] = existing_rev + 1
+    return record
+
+
+def _record_agent_roster_event(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    final_agents: list[dict[str, Any]],
+    now_iso: str,
+) -> int:
+    if "orchestration_events" not in tables:
+        return 0
+    command_id = f"openbot-setup-apply-{uuid.uuid4()}"
+    event_id = str(uuid.uuid4())
+    cursor = conn.execute(
+        """
+        INSERT INTO orchestration_events (
+            event_id, command_id, aggregate_type, aggregate_id,
+            event_type, occurred_at, payload_json
+        ) VALUES (?, ?, 'agents', 'agents', 'agents.replaced', ?, ?)
+        """,
+        (event_id, command_id, now_iso, json.dumps({"agents": final_agents}, ensure_ascii=False)),
+    )
+    sequence = int(cursor.lastrowid or 0)
+    if "orchestration_command_receipts" in tables:
+        conn.execute(
+            """
+            INSERT INTO orchestration_command_receipts (
+                command_id, accepted_at, first_sequence, last_sequence, result_json
+            ) VALUES (?, ?, ?, ?, 'null')
+            """,
+            (command_id, now_iso, sequence, sequence),
+        )
+    old_rows = conn.execute(
+        """
+        SELECT command_id FROM orchestration_events
+        WHERE aggregate_type = 'agents' AND aggregate_id = 'agents'
+          AND sequence < ? AND event_type <> 'agent.model-changed'
+        """,
+        (sequence,),
+    ).fetchall()
+    old_cmd_ids = [str(row[0]) for row in old_rows if row[0] is not None]
+    if old_cmd_ids:
+        conn.execute(
+            """
+            DELETE FROM orchestration_events
+            WHERE aggregate_type = 'agents' AND aggregate_id = 'agents'
+              AND sequence < ? AND event_type <> 'agent.model-changed'
+            """,
+            (sequence,),
+        )
+        if "orchestration_command_receipts" in tables:
+            conn.execute(
+                f"DELETE FROM orchestration_command_receipts WHERE command_id IN ({_placeholders(len(old_cmd_ids))})",
+                old_cmd_ids,
+            )
+    return sequence
+
+
+def _delete_removed_agents(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    removed_ids: list[str],
+) -> None:
+    for agent_id in removed_ids:
+        for table, column in (
+            ("projection_agents", "agent_id"),
+            ("projection_agent_memories", "agent_id"),
+            ("projection_agent_routines", "agent_id"),
+            ("routine_flow_positions", "canvas_agent_id"),
+        ):
+            if table in tables:
+                conn.execute(f"DELETE FROM {table} WHERE {column} = ?", (agent_id,))
+        if "routine_flow_positions" in tables:
+            conn.execute(
+                "DELETE FROM routine_flow_positions WHERE node_key = ?",
+                (f"agent:{agent_id}",),
+            )
+        if "routine_flow_links" in tables:
+            conn.execute(
+                "DELETE FROM routine_flow_links WHERE from_agent_id = ? OR to_agent_id = ?",
+                (agent_id, agent_id),
+            )
+        if "routine_flow_steps" in tables:
+            conn.execute("DELETE FROM routine_flow_steps WHERE agent_id = ?", (agent_id,))
+
+
+def _sync_agent_routines(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    desired_agents: tuple[dict[str, Any], ...],
+    agent_ids: dict[str, str],
+    sequence: int,
+    now_iso: str,
+) -> None:
+    if "projection_agent_routines" not in tables or "projection_routine_triggers" not in tables:
+        return
+    routine_cols = _table_columns(conn, "projection_agent_routines")
+    trigger_cols = _table_columns(conn, "projection_routine_triggers")
+
+    existing_triggers = {
+        str(row[0]): (str(row[1]), str(row[2]))
+        for row in conn.execute(
+            "SELECT routine_id, trigger_id, next_run_at FROM projection_routine_triggers"
+        ).fetchall()
+    }
+    scheduled_by_agent: dict[str, set[str]] = {}
+    for row in conn.execute(
+        """
+        SELECT r.routine_id, r.agent_id
+        FROM projection_agent_routines AS r
+        INNER JOIN projection_routine_triggers AS t ON t.routine_id = r.routine_id
+        """
+    ).fetchall():
+        scheduled_by_agent.setdefault(str(row[1]), set()).add(str(row[0]))
+
+    existing_created: dict[str, str] = {}
+    if "created_at" in routine_cols:
+        for row in conn.execute("SELECT routine_id, created_at FROM projection_agent_routines").fetchall():
+            existing_created[str(row[0])] = str(row[1])
+
+    for desired_agent in desired_agents:
+        agent_id = agent_ids[str(desired_agent["key"])]
+        desired_routines = [
+            *desired_agent.get("routines", []),
+            *desired_agent.get("oneTimeRoutines", []),
+        ]
+        desired_ids = {str(r["key"]) for r in desired_routines}
+        for stale_id in scheduled_by_agent.get(agent_id, set()) - desired_ids:
+            conn.execute("DELETE FROM projection_agent_routines WHERE routine_id = ?", (stale_id,))
+
+        for r in desired_routines:
+            routine_id = str(r["key"])
+            created_at = existing_created.get(routine_id, now_iso)
+            cols = [
+                "routine_id",
+                "agent_id",
+                "name",
+                "instruction",
+                "active",
+                "timezone",
+                "created_at",
+                "updated_at",
+                "limit_policy",
+                "missed_policy",
+                "run_in",
+            ]
+            vals: list[Any] = [
+                routine_id,
+                agent_id,
+                str(r.get("name", "")),
+                str(r.get("instruction", "")),
+                1 if r.get("active", True) else 0,
+                str(r.get("timezone", "UTC")),
+                created_at,
+                now_iso,
+                str(r.get("limitPolicy", "wait")),
+                str(r.get("missedPolicy", "skip")),
+                str(r.get("runIn", "chat")),
+            ]
+            if "last_event_sequence" in routine_cols:
+                cols.append("last_event_sequence")
+                vals.append(sequence)
+            update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
+            assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+            conn.execute(
+                f"""
+                INSERT INTO projection_agent_routines ({", ".join(cols)})
+                VALUES ({_placeholders(len(cols))})
+                ON CONFLICT(routine_id) DO UPDATE SET {assignments}
+                """,
+                vals,
+            )
+
+            trigger_id, next_run_at = existing_triggers.get(
+                routine_id,
+                (str(uuid.uuid4()), now_iso),
+            )
+            t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
+            t_vals: list[Any] = [
+                trigger_id,
+                routine_id,
+                json.dumps(r.get("schedule", {}), ensure_ascii=False),
+                next_run_at,
+            ]
+            if "created_at" in trigger_cols:
+                t_cols.append("created_at")
+                t_vals.append(created_at)
+            if "updated_at" in trigger_cols:
+                t_cols.append("updated_at")
+                t_vals.append(now_iso)
+            if "last_event_sequence" in trigger_cols:
+                t_cols.append("last_event_sequence")
+                t_vals.append(sequence)
+            t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
+            t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
+            conn.execute(
+                f"""
+                INSERT INTO projection_routine_triggers ({", ".join(t_cols)})
+                VALUES ({_placeholders(len(t_cols))})
+                ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
+                """,
+                t_vals,
+            )
+
+
+def _delete_removed_channels(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    removed_ids: list[str],
+) -> None:
+    if "projection_channels" not in tables:
+        return
+    for channel_id in removed_ids:
+        for table in (
+            "projection_channel_assignments",
+            "projection_channel_tasks",
+            "projection_channel_messages",
+            "projection_channel_contexts",
+            "projection_channel_reads",
+            "projection_channel_summaries",
+            "projection_channel_memories",
+            "projection_channel_routines",
+        ):
+            if table in tables:
+                conn.execute(f"DELETE FROM {table} WHERE channel_id = ?", (channel_id,))
+        conn.execute("DELETE FROM projection_channels WHERE channel_id = ?", (channel_id,))
+
+
+def _sync_channels_and_routines(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    desired_channels: tuple[dict[str, Any], ...],
+    agent_ids: dict[str, str],
+    channel_ids: dict[str, str],
+    sequence: int,
+    now_iso: str,
+) -> None:
+    if "projection_channels" not in tables:
+        return
+    existing_channels = {
+        str(row[0]): json.loads(str(row[1]))
+        for row in conn.execute("SELECT channel_id, channel_json FROM projection_channels").fetchall()
+    }
+    kept_channel_ids = set(channel_ids.values())
+    removed_channel_ids = [cid for cid in existing_channels if cid not in kept_channel_ids]
+    _delete_removed_channels(conn, tables, removed_channel_ids)
+
+    for desired_channel in desired_channels:
+        channel_id = channel_ids[str(desired_channel["key"])]
+        existing = existing_channels.get(channel_id)
+        updated = _apply_desired_channel_fields(
+            desired_channel,
+            existing,
+            channel_id,
+            agent_ids,
+            now_iso,
+        )
+        conn.execute(
+            """
+            INSERT INTO projection_channels (channel_id, channel_json)
+            VALUES (?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json
+            """,
+            (channel_id, json.dumps(updated, ensure_ascii=False)),
+        )
+        if "orchestration_events" in tables and existing != updated:
+            command_id = f"openbot-setup-channel-{uuid.uuid4()}"
+            conn.execute(
+                """
+                INSERT INTO orchestration_events (
+                    event_id, command_id, aggregate_type, aggregate_id,
+                    event_type, occurred_at, payload_json
+                ) VALUES (?, ?, 'channel', ?, 'channel.changed', ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    command_id,
+                    channel_id,
+                    now_iso,
+                    json.dumps(
+                        {"channel": updated, "messages": [], "tasks": [], "assignments": []},
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+
+    if (
+        "projection_channel_routines" not in tables
+        or "projection_channel_routine_triggers" not in tables
+    ):
+        return
+
+    routine_cols = _table_columns(conn, "projection_channel_routines")
+    trigger_cols = _table_columns(conn, "projection_channel_routine_triggers")
+    existing_triggers = {
+        str(row[0]): (str(row[1]), str(row[2]))
+        for row in conn.execute(
+            "SELECT routine_id, trigger_id, next_run_at FROM projection_channel_routine_triggers"
+        ).fetchall()
+    }
+    scheduled_by_channel: dict[str, set[str]] = {}
+    for row in conn.execute(
+        """
+        SELECT r.routine_id, r.channel_id
+        FROM projection_channel_routines AS r
+        INNER JOIN projection_channel_routine_triggers AS t ON t.routine_id = r.routine_id
+        """
+    ).fetchall():
+        scheduled_by_channel.setdefault(str(row[1]), set()).add(str(row[0]))
+
+    existing_created: dict[str, str] = {}
+    if "created_at" in routine_cols:
+        for row in conn.execute("SELECT routine_id, created_at FROM projection_channel_routines").fetchall():
+            existing_created[str(row[0])] = str(row[1])
+
+    for desired_channel in desired_channels:
+        channel_id = channel_ids[str(desired_channel["key"])]
+        desired_routines = [
+            *desired_channel.get("routines", []),
+            *desired_channel.get("oneTimeRoutines", []),
+        ]
+        desired_ids = {str(r["key"]) for r in desired_routines}
+        for stale_id in scheduled_by_channel.get(channel_id, set()) - desired_ids:
+            conn.execute(
+                "DELETE FROM projection_channel_routines WHERE routine_id = ?",
+                (stale_id,),
+            )
+
+        for r in desired_routines:
+            routine_id = str(r["key"])
+            created_at = existing_created.get(routine_id, now_iso)
+            cols = [
+                "routine_id",
+                "channel_id",
+                "name",
+                "instruction",
+                "active",
+                "timezone",
+                "created_at",
+                "updated_at",
+                "limit_policy",
+                "missed_policy",
+            ]
+            vals: list[Any] = [
+                routine_id,
+                channel_id,
+                str(r.get("name", "")),
+                str(r.get("instruction", "")),
+                1 if r.get("active", True) else 0,
+                str(r.get("timezone", "UTC")),
+                created_at,
+                now_iso,
+                str(r.get("limitPolicy", "wait")),
+                str(r.get("missedPolicy", "skip")),
+            ]
+            if "last_event_sequence" in routine_cols:
+                cols.append("last_event_sequence")
+                vals.append(sequence)
+            update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
+            assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+            conn.execute(
+                f"""
+                INSERT INTO projection_channel_routines ({", ".join(cols)})
+                VALUES ({_placeholders(len(cols))})
+                ON CONFLICT(routine_id) DO UPDATE SET {assignments}
+                """,
+                vals,
+            )
+
+            trigger_id, next_run_at = existing_triggers.get(
+                routine_id,
+                (str(uuid.uuid4()), now_iso),
+            )
+            t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
+            t_vals: list[Any] = [
+                trigger_id,
+                routine_id,
+                json.dumps(r.get("schedule", {}), ensure_ascii=False),
+                next_run_at,
+            ]
+            if "created_at" in trigger_cols:
+                t_cols.append("created_at")
+                t_vals.append(created_at)
+            if "updated_at" in trigger_cols:
+                t_cols.append("updated_at")
+                t_vals.append(now_iso)
+            if "last_event_sequence" in trigger_cols:
+                t_cols.append("last_event_sequence")
+                t_vals.append(sequence)
+            t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
+            t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
+            conn.execute(
+                f"""
+                INSERT INTO projection_channel_routine_triggers ({", ".join(t_cols)})
+                VALUES ({_placeholders(len(t_cols))})
+                ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
+                """,
+                t_vals,
+            )
+
+
+def _sync_mcp_servers(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    desired_mcp: tuple[dict[str, Any], ...],
+    mcp_ids: dict[str, str],
+    now_iso: str,
+) -> None:
+    if "projection_mcp_servers" not in tables:
+        return
+    mcp_cols = _table_columns(conn, "projection_mcp_servers")
+    existing_ids = {
+        str(row[0])
+        for row in conn.execute("SELECT mcp_server_id FROM projection_mcp_servers").fetchall()
+    }
+    kept_ids = set(mcp_ids.values())
+    for removed_id in existing_ids - kept_ids:
+        conn.execute(
+            "DELETE FROM projection_mcp_servers WHERE mcp_server_id = ?",
+            (removed_id,),
+        )
+    for existing_id in existing_ids & kept_ids:
+        conn.execute(
+            "UPDATE projection_mcp_servers SET name = ? WHERE mcp_server_id = ?",
+            (f"__openbot_setup_tmp_{existing_id}", existing_id),
+        )
+
+    for position, server in enumerate(desired_mcp):
+        name = str(server["name"])
+        server_id = mcp_ids[name]
+        cols = [
+            "mcp_server_id",
+            "name",
+            "transport",
+            "enabled",
+            "command",
+            "args_json",
+            "env_json",
+            "env_passthrough_json",
+            "working_directory",
+            "url",
+            "headers_json",
+            "position",
+        ]
+        vals: list[Any] = [
+            server_id,
+            name,
+            str(server.get("transport", "stdio")),
+            1 if server.get("enabled", True) else 0,
+            str(server.get("command", "")),
+            json.dumps(list(server.get("args", [])), ensure_ascii=False),
+            json.dumps(list(server.get("env", [])), ensure_ascii=False),
+            json.dumps(list(server.get("envPassthrough", [])), ensure_ascii=False),
+            str(server.get("workingDirectory", "")),
+            str(server.get("url", "")),
+            json.dumps(list(server.get("headers", [])), ensure_ascii=False),
+            position,
+        ]
+        if "created_at" in mcp_cols:
+            cols.append("created_at")
+            vals.append(now_iso)
+        if "updated_at" in mcp_cols:
+            cols.append("updated_at")
+            vals.append(now_iso)
+        update_cols = [c for c in cols if c not in {"mcp_server_id", "created_at"}]
+        assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+        conn.execute(
+            f"""
+            INSERT INTO projection_mcp_servers ({", ".join(cols)})
+            VALUES ({_placeholders(len(cols))})
+            ON CONFLICT(mcp_server_id) DO UPDATE SET {assignments}
+            """,
+            vals,
+        )
+
+
+def _sync_routine_flows(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    settings: dict[str, Any],
+    agent_ids: dict[str, str],
+    now_iso: str,
+) -> None:
+    if "routine_flow_links" in tables:
+        conn.execute("DELETE FROM routine_flow_links")
+        for flow in settings.get("routineFlows", []):
+            conn.execute(
+                """
+                INSERT INTO routine_flow_links (
+                    link_id, routine_id, from_agent_id, to_agent_id, instruction, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    str(flow["routineKey"]),
+                    agent_ids[str(flow["fromAgentKey"])],
+                    agent_ids[str(flow["toAgentKey"])],
+                    str(flow.get("instruction", "")),
+                    now_iso,
+                ),
+            )
+    if "routine_flow_positions" in tables:
+        pos_cols = _table_columns(conn, "routine_flow_positions")
+        conn.execute("DELETE FROM routine_flow_positions")
+        for pos in settings.get("routineFlowPositions", []):
+            node_key = str(pos["nodeKey"])
+            if node_key.startswith("agent:"):
+                target_key = node_key[6:]
+                node_key = f"agent:{agent_ids.get(target_key, target_key)}"
+            cols = ["canvas_agent_id", "node_key", "x", "y"]
+            vals: list[Any] = [
+                agent_ids[str(pos["agentKey"])],
+                node_key,
+                float(pos["x"]),
+                float(pos["y"]),
+            ]
+            if "updated_at" in pos_cols:
+                cols.append("updated_at")
+                vals.append(now_iso)
+            conn.execute(
+                f"""
+                INSERT INTO routine_flow_positions ({", ".join(cols)})
+                VALUES ({_placeholders(len(cols))})
+                """,
+                vals,
+            )
+
+
+def _workflow_trigger_kind(node: dict[str, Any]) -> str:
+    fields = node.get("fields")
+    if isinstance(fields, dict):
+        for candidate_key in ("kind", "trigger"):
+            candidate = fields.get(candidate_key)
+            if candidate in {"manual", "schedule", "webhook"}:
+                return str(candidate)
+    if node.get("schedule") is not None:
+        return "schedule"
+    return "manual"
+
+
+def _sync_workflows(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    desired_workflows: tuple[dict[str, Any], ...],
+    agent_ids: dict[str, str],
+    channel_ids: dict[str, str],
+    workflow_ids: dict[str, str],
+    now_iso: str,
+) -> None:
+    if "workflows" not in tables:
+        return
+    wf_cols = _table_columns(conn, "workflows")
+    existing_ids = {
+        str(row[0])
+        for row in conn.execute("SELECT workflow_id FROM workflows").fetchall()
+    }
+    kept_ids = set(workflow_ids.values())
+    for removed_id in existing_ids - kept_ids:
+        conn.execute("DELETE FROM workflows WHERE workflow_id = ?", (removed_id,))
+
+    for wf in desired_workflows:
+        title = str(wf["title"])
+        workflow_id = workflow_ids[title]
+        graph = wf.get("graph", {})
+        strokes_json = json.dumps(list(graph.get("strokes", [])), ensure_ascii=False)
+        cols = ["workflow_id", "title", "strokes_json", "updated_at"]
+        vals: list[Any] = [workflow_id, title, strokes_json, now_iso]
+        if "created_at" in wf_cols:
+            cols.append("created_at")
+            vals.append(now_iso)
+        update_parts = [
+            "title = excluded.title",
+            "strokes_json = excluded.strokes_json",
+            "updated_at = excluded.updated_at",
+        ]
+        if "graph_revision" in wf_cols:
+            update_parts.append("graph_revision = workflows.graph_revision + 1")
+        conn.execute(
+            f"""
+            INSERT INTO workflows ({", ".join(cols)})
+            VALUES ({_placeholders(len(cols))})
+            ON CONFLICT(workflow_id) DO UPDATE SET {", ".join(update_parts)}
+            """,
+            vals,
+        )
+
+        if "workflow_edges" in tables:
+            conn.execute("DELETE FROM workflow_edges WHERE workflow_id = ?", (workflow_id,))
+        if "workflow_triggers" in tables:
+            conn.execute("DELETE FROM workflow_triggers WHERE workflow_id = ?", (workflow_id,))
+        if "workflow_nodes" in tables:
+            conn.execute("DELETE FROM workflow_nodes WHERE workflow_id = ?", (workflow_id,))
+            for position, node in enumerate(graph.get("nodes", [])):
+                fields = copy.deepcopy(node.get("fields", {}))
+                if isinstance(fields.get("agentId"), str) and fields["agentId"] in agent_ids:
+                    fields["agentId"] = agent_ids[fields["agentId"]]
+                if isinstance(fields.get("channelId"), str) and fields["channelId"] in channel_ids:
+                    fields["channelId"] = channel_ids[fields["channelId"]]
+                node_agent_id = (
+                    fields["agentId"]
+                    if isinstance(fields.get("agentId"), str) and fields["agentId"]
+                    else None
+                )
+                size = node.get("size") or {}
+                schedule_json = (
+                    json.dumps(node["schedule"], ensure_ascii=False)
+                    if node.get("kind") == "trigger" and node.get("schedule") is not None
+                    else None
+                )
+                conn.execute(
+                    """
+                    INSERT INTO workflow_nodes (
+                        workflow_id, node_id, position, kind, agent_id,
+                        x, y, width, height, font, locked, fields_json, schedule_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        workflow_id,
+                        str(node["id"]),
+                        position,
+                        str(node["kind"]),
+                        node_agent_id,
+                        float(node["at"]["x"]),
+                        float(node["at"]["y"]),
+                        float(size["width"]) if size.get("width") is not None else None,
+                        float(size["height"]) if size.get("height") is not None else None,
+                        float(size["font"]) if size.get("font") is not None else None,
+                        1 if node.get("locked") else 0,
+                        json.dumps(fields, ensure_ascii=False),
+                        schedule_json,
+                    ),
+                )
+                if node.get("kind") == "trigger" and "workflow_triggers" in tables:
+                    trig_kind = _workflow_trigger_kind(node)
+                    trig_tz = (
+                        str(fields["timezone"])
+                        if isinstance(fields.get("timezone"), str)
+                        else None
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_triggers (
+                            workflow_id, node_id, kind, timezone, schedule_json, next_due_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+                        """,
+                        (
+                            workflow_id,
+                            str(node["id"]),
+                            trig_kind,
+                            trig_tz,
+                            schedule_json if trig_kind == "schedule" else None,
+                            now_iso,
+                        ),
+                    )
+        if "workflow_edges" in tables:
+            for position, edge in enumerate(graph.get("edges", [])):
+                conn.execute(
+                    """
+                    INSERT INTO workflow_edges (
+                        workflow_id, edge_id, position, from_node_id, to_node_id, port_type, branch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        workflow_id,
+                        str(edge["id"]),
+                        position,
+                        str(edge["from"]),
+                        str(edge["to"]),
+                        str(edge["type"]),
+                        str(edge["branch"]) if edge.get("branch") is not None else None,
+                    ),
+                )
+
+
+def apply_database_changes(
+    db_path: Path,
+    desired: DesiredState,
+    plan: Plan,
+    *,
+    agents_root: Path | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    if not is_regular_file(db_path):
+        raise ApplyError(f"OpenBot database not found or not a regular file: {db_path}")
+
+    existing_agent_ids = dict(plan.agent_ids)
+    agent_ids = {
+        str(agent["key"]): existing_agent_ids.get(str(agent["key"])) or f"agent-{uuid.uuid4()}"
+        for agent in desired.agents
+    }
+    existing_channel_ids = dict(plan.channel_ids)
+    channel_ids = {
+        str(channel["key"]): existing_channel_ids.get(str(channel["key"])) or str(uuid.uuid4())
+        for channel in desired.channels
+    }
+    existing_mcp_ids = dict(plan.mcp_ids)
+    mcp_ids = {
+        str(server["name"]): existing_mcp_ids.get(str(server["name"])) or f"mcp-{uuid.uuid4()}"
+        for server in desired.mcp
+    }
+    existing_workflow_ids = dict(plan.workflow_ids)
+    workflow_ids = {
+        str(wf["title"]): existing_workflow_ids.get(str(wf["title"])) or str(uuid.uuid4())
+        for wf in desired.workflows
+    }
+
+    now_iso = _utc_now_iso()
+    base_agents_root = agents_root or (Path.home() / "OpenBot" / "Agents")
+
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    except sqlite3.Error as exc:
+        raise ApplyError(f"failed to open OpenBot database at {db_path}: {exc}") from exc
+
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        tables = _existing_tables(conn)
+        if "projection_agents" not in tables:
+            raise ApplyError("OpenBot database is missing projection_agents table")
+
+        existing_agents = {
+            str(row[0]): json.loads(str(row[1]))
+            for row in conn.execute("SELECT agent_id, agent_json FROM projection_agents").fetchall()
+        }
+        final_agents: list[dict[str, Any]] = []
+        created_workspaces: list[Path] = []
+        for desired_agent in desired.agents:
+            agent_id = agent_ids[str(desired_agent["key"])]
+            existing = existing_agents.get(agent_id)
+            ws_dir = base_agents_root / agent_id
+            record = _apply_desired_agent_fields(
+                desired_agent,
+                existing,
+                agent_id,
+                str(ws_dir),
+                now_iso,
+            )
+            final_agents.append(record)
+            if existing is None:
+                created_workspaces.append(Path(str(record["workspacePath"])))
+
+        kept_agent_ids = {record["id"] for record in final_agents}
+        removed_agent_ids = [aid for aid in existing_agents if aid not in kept_agent_ids]
+
+        sequence = _record_agent_roster_event(conn, tables, final_agents, now_iso)
+        _delete_removed_agents(conn, tables, removed_agent_ids)
+
+        agent_cols = _table_columns(conn, "projection_agents")
+        for index, record in enumerate(final_agents):
+            cols = ["agent_id", "thread_id", "model", "updated_at", "sort_order", "agent_json"]
+            vals: list[Any] = [
+                record["id"],
+                record.get("threadId"),
+                str(record.get("model") or ""),
+                now_iso,
+                index,
+                json.dumps(record, ensure_ascii=False),
+            ]
+            if "last_event_sequence" in agent_cols:
+                cols.append("last_event_sequence")
+                vals.append(sequence)
+            update_cols = [c for c in cols if c != "agent_id"]
+            assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+            conn.execute(
+                f"""
+                INSERT INTO projection_agents ({", ".join(cols)})
+                VALUES ({_placeholders(len(cols))})
+                ON CONFLICT(agent_id) DO UPDATE SET {assignments}
+                """,
+                vals,
+            )
+
+        _sync_agent_routines(conn, tables, desired.agents, agent_ids, sequence, now_iso)
+        _sync_channels_and_routines(
+            conn,
+            tables,
+            desired.channels,
+            agent_ids,
+            channel_ids,
+            sequence,
+            now_iso,
+        )
+        _sync_mcp_servers(conn, tables, desired.mcp, mcp_ids, now_iso)
+        _sync_routine_flows(conn, tables, desired.settings, agent_ids, now_iso)
+        _sync_workflows(
+            conn,
+            tables,
+            desired.workflows,
+            agent_ids,
+            channel_ids,
+            workflow_ids,
+            now_iso,
+        )
+
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise ApplyError(f"failed applying database changes at {db_path}: {exc}") from exc
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    for ws_dir in created_workspaces:
+        ws_dir.mkdir(parents=True, exist_ok=True)
+
+    return agent_ids, channel_ids, mcp_ids, workflow_ids
