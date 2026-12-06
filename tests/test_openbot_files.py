@@ -11,19 +11,21 @@ from openbot_setup.constants import (
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
     DEFAULT_SERVER_PREFERENCES,
+    MCP_ACCESS_FILENAME,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PINS_FILENAME,
     SKILL_OWNERSHIP_MARKER,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
-from openbot_setup.errors import VaultError
+from openbot_setup.errors import ExportError, VaultError
 from openbot_setup.openbot_files import (
     discover_agent_skills,
     read_approval_automation,
     read_custom_agents,
     read_custom_providers,
     read_files_snapshot,
+    read_mcp_access,
     read_plain_agent_api_keys,
     read_server_preferences,
     read_sidebar_layout,
@@ -289,3 +291,77 @@ class OpenBotFilesTests(unittest.TestCase):
             with self.assertRaises(VaultError):
                 read_custom_agents(data_dir, wrong_storage)
             self.assertEqual(read_plain_agent_api_keys(data_dir), {"agent-1": {"PLAIN_UNMIGRATED": "plain-val"}})
+
+    def test_read_mcp_access_missing_valid_and_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            self.assertEqual(read_mcp_access(data_dir), {})
+
+            access_path = data_dir / MCP_ACCESS_FILENAME
+            access_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 4,
+                        "servers": {
+                            "mcp-all": {"agents": None, "everyone": "use", "roles": {}},
+                            "mcp-none": {"agents": [], "everyone": "none", "roles": {"r1": "manage"}},
+                            "mcp-some": {
+                                "agents": ["agent-1", "agent-2"],
+                                "everyone": "manage",
+                                "roles": {"r2": "use"},
+                            },
+                        },
+                        "memberServersLimited": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_mcp_access(data_dir),
+                {
+                    "mcp-all": None,
+                    "mcp-none": frozenset(),
+                    "mcp-some": frozenset({"agent-1", "agent-2"}),
+                },
+            )
+            snap = read_files_snapshot(data_dir, SafeStorageResolver("pw"))
+            self.assertEqual(snap.mcp_server_agents["mcp-some"], frozenset({"agent-1", "agent-2"}))
+
+            invalid_payloads = [
+                {"version": 2, "revision": 0, "servers": {}},
+                {"version": True, "revision": 0, "servers": {}},
+                {"version": 1, "revision": -1, "servers": {}},
+                {"version": 1, "revision": True, "servers": {}},
+                {"version": 1, "revision": 0, "servers": []},
+                {"version": 1, "revision": 0, "servers": {"mcp-1": {"agents": None, "everyone": "use"}}},
+                {
+                    "version": 1,
+                    "revision": 0,
+                    "servers": {"mcp-1": {"agents": None, "everyone": "use", "roles": {}, "extra": 1}},
+                },
+                {
+                    "version": 1,
+                    "revision": 0,
+                    "servers": {"mcp-1": {"agents": None, "everyone": "admin", "roles": {}}},
+                },
+                {
+                    "version": 1,
+                    "revision": 0,
+                    "servers": {"mcp-1": {"agents": None, "everyone": "use", "roles": {"r1": "bad"}}},
+                },
+                {
+                    "version": 1,
+                    "revision": 0,
+                    "servers": {"mcp-1": {"agents": "agent-1", "everyone": "use", "roles": {}}},
+                },
+                {
+                    "version": 1,
+                    "revision": 0,
+                    "servers": {"mcp-1": {"agents": [""], "everyone": "use", "roles": {}}},
+                },
+            ]
+            for payload in invalid_payloads:
+                access_path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ExportError):
+                    read_mcp_access(data_dir)

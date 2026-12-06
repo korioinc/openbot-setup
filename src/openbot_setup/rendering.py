@@ -69,6 +69,29 @@ def _format_change_lines(change: FieldChange, action: str) -> list[str]:
                 after_val = _format_value(after_map[slug], sensitive=False)
                 lines.append(f"      ~ skills.{slug}: {before_val} -> {after_val}")
         return lines
+    if (
+        change.field == "mcpServers"
+        and (change.before is None or isinstance(change.before, list))
+        and (change.after is None or isinstance(change.after, list))
+    ):
+        before_set = {str(item) for item in (change.before or [])}
+        after_set = {str(item) for item in (change.after or [])}
+        if action == "create":
+            if not after_set:
+                return ["      + mcpServers: []"]
+            return [
+                f"      + mcpServers: {json.dumps(name, ensure_ascii=False)}"
+                for name in sorted(after_set)
+            ]
+        lines = [
+            f"      + mcpServers: {json.dumps(name, ensure_ascii=False)}"
+            for name in sorted(after_set - before_set)
+        ]
+        lines.extend(
+            f"      - mcpServers: {json.dumps(name, ensure_ascii=False)}"
+            for name in sorted(before_set - after_set)
+        )
+        return lines
     after = _format_value(change.after, sensitive=change.sensitive)
     if action == "create":
         return [f"      + {change.field}: {after}"]

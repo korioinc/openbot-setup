@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,11 @@ from .constants import (
     DEFAULT_APPROVAL_AUTOMATION,
     DEFAULT_SERVER_PREFERENCES,
     MANAGED_SKILL_FOLDERS,
+    MCP_ACCESS_AGENT_LIMIT,
+    MCP_ACCESS_FILENAME,
+    MCP_ACCESS_LEVELS,
+    MCP_ACCESS_ROLE_LIMIT,
+    MCP_ACCESS_SERVER_LIMIT,
     OWNER_KEY,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
@@ -47,6 +52,7 @@ class OpenBotFilesSnapshot:
     vault_contacts: tuple[dict[str, Any], ...]
     vault_api_keys: tuple[dict[str, Any], ...]
     plain_agent_api_keys: dict[str, dict[str, str]]
+    mcp_server_agents: dict[str, frozenset[str] | None] = field(default_factory=dict)
 
 
 def _read_optional_json_object(path: Path, label: str) -> dict[str, Any] | None:
@@ -599,6 +605,70 @@ def discover_agent_skills(workspace_path: str | None) -> list[str]:
     return sorted(discovered)
 
 
+def read_mcp_access(data_dir: Path) -> dict[str, frozenset[str] | None]:
+    parsed = _read_optional_json_object(
+        data_dir / MCP_ACCESS_FILENAME,
+        "mcp access",
+    )
+    if parsed is None:
+        return {}
+    version = parsed.get("version")
+    revision = parsed.get("revision")
+    raw_servers = parsed.get("servers")
+    if (
+        not _is_int(version)
+        or version != 1
+        or not _is_int(revision)
+        or revision < 0
+        or not isinstance(raw_servers, dict)
+        or len(raw_servers) > MCP_ACCESS_SERVER_LIMIT
+    ):
+        raise ExportError(f"mcp access: unexpected schema in {MCP_ACCESS_FILENAME}")
+
+    result: dict[str, frozenset[str] | None] = {}
+    for server_id, entry in raw_servers.items():
+        if not isinstance(server_id, str) or not server_id:
+            raise ExportError(f"mcp access: invalid server id in {MCP_ACCESS_FILENAME}")
+        if not isinstance(entry, dict) or set(entry.keys()) != {"agents", "everyone", "roles"}:
+            raise ExportError(
+                f"mcp access: unexpected entry schema for {server_id!r} in {MCP_ACCESS_FILENAME}"
+            )
+        everyone = entry["everyone"]
+        if not isinstance(everyone, str) or everyone not in MCP_ACCESS_LEVELS:
+            raise ExportError(
+                f"mcp access: invalid everyone level for {server_id!r} in {MCP_ACCESS_FILENAME}"
+            )
+        roles = entry["roles"]
+        if not isinstance(roles, dict) or len(roles) > MCP_ACCESS_ROLE_LIMIT:
+            raise ExportError(
+                f"mcp access: invalid roles map for {server_id!r} in {MCP_ACCESS_FILENAME}"
+            )
+        for role_id, level in roles.items():
+            if (
+                not isinstance(role_id, str)
+                or not role_id
+                or not isinstance(level, str)
+                or level not in MCP_ACCESS_LEVELS
+            ):
+                raise ExportError(
+                    f"mcp access: invalid role entry for {server_id!r} in {MCP_ACCESS_FILENAME}"
+                )
+        raw_agents = entry["agents"]
+        if raw_agents is None:
+            result[server_id] = None
+            continue
+        if (
+            not isinstance(raw_agents, list)
+            or len(raw_agents) > MCP_ACCESS_AGENT_LIMIT
+            or any(not isinstance(agent_id, str) or not agent_id for agent_id in raw_agents)
+        ):
+            raise ExportError(
+                f"mcp access: invalid agents list for {server_id!r} in {MCP_ACCESS_FILENAME}"
+            )
+        result[server_id] = frozenset(raw_agents)
+    return result
+
+
 def read_files_snapshot(
     data_dir: Path,
     storage: SafeStorageResolver,
@@ -614,6 +684,7 @@ def read_files_snapshot(
     custom_agents = read_custom_agents(data_dir, storage)
     vault_record = read_vault_record(data_dir, storage)
     plain_agent_api_keys = read_plain_agent_api_keys(data_dir)
+    mcp_server_agents = read_mcp_access(data_dir)
     return OpenBotFilesSnapshot(
         server_preferences=server_preferences,
         default_auto_approve=default_auto_approve,
@@ -630,4 +701,5 @@ def read_files_snapshot(
         vault_contacts=tuple(vault_record["contacts"]),
         vault_api_keys=tuple(vault_record["apiKeys"]),
         plain_agent_api_keys=plain_agent_api_keys,
+        mcp_server_agents=mcp_server_agents,
     )

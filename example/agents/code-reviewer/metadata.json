@@ -13,6 +13,7 @@
     "codebase-memory",
     "pr-review-checklist"
   ],
+  "mcpServers": [],
   "files": null,
   "routines": [
     {

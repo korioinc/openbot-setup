@@ -179,6 +179,13 @@ def normalize_agent_for_plan(
         normalized["taskLimit"] = agent["taskLimit"]
     if managed_skill_digests:
         normalized["skills"] = dict(sorted(managed_skill_digests.items()))
+    normalized["mcpServers"] = sorted(
+        {
+            unicodedata.normalize("NFC", str(name))
+            for name in agent.get("mcpServers", [])
+            if isinstance(name, str) and name
+        }
+    )
     if instructions:
         normalized["instructions"] = instructions
     normalized["routines"] = routines
@@ -233,6 +240,7 @@ def normalize_mcp_for_plan(server: dict[str, Any], position: int) -> dict[str, A
         "workingDirectory": str(server.get("workingDirectory", "")),
         "url": str(server.get("url", "")),
         "headers": copy.deepcopy(list(server.get("headers", []))),
+        "allowAllAgents": bool(server.get("allowAllAgents", False)),
         "position": position,
     }
 
@@ -568,6 +576,13 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                     )
                 seen_agent_skills.add(ref)
                 referenced_managed_slugs.add(ref)
+        if "mcpServers" in agent:
+            seen_agent_mcps: set[str] = set()
+            for m_idx, raw_mcp_name in enumerate(_require_list(agent["mcpServers"], f"{label}.mcpServers")):
+                mcp_name = _require_nonempty_nfc_str(raw_mcp_name, f"{label}.mcpServers[{m_idx}]")
+                if mcp_name in seen_agent_mcps:
+                    raise PlanError(f"{label}.mcpServers[{m_idx}]: duplicate MCP server {mcp_name!r}")
+                seen_agent_mcps.add(mcp_name)
         _validate_routines(
             agent.get("routines", []),
             f"{label}.routines",
@@ -642,6 +657,7 @@ def load_desired_state(config_dir: Path) -> DesiredState:
     )
     mcp: list[dict[str, Any]] = []
     mcp_names_folded: set[str] = set()
+    mcp_allow_all_by_name: dict[str, bool] = {}
     for index, raw_server in enumerate(raw_mcp):
         label = f"mcp.json[{index}]"
         server = _require_dict(raw_server, label)
@@ -663,7 +679,22 @@ def load_desired_state(config_dir: Path) -> DesiredState:
         _require_str(server.get("workingDirectory", ""), f"{label}.workingDirectory")
         _require_str(server.get("url", ""), f"{label}.url")
         _require_list(server.get("headers", []), f"{label}.headers")
+        if "allowAllAgents" in server:
+            _require_bool(server["allowAllAgents"], f"{label}.allowAllAgents")
+        mcp_allow_all_by_name[name] = bool(server.get("allowAllAgents", False))
         mcp.append(copy.deepcopy(server))
+
+    for agent in agents:
+        key = str(agent["key"])
+        for mcp_name in agent.get("mcpServers", []):
+            if mcp_name not in mcp_allow_all_by_name:
+                raise PlanError(
+                    f"agents/{key}/{AGENT_METADATA_FILENAME}.mcpServers: unknown MCP server {mcp_name!r}"
+                )
+            if mcp_allow_all_by_name[mcp_name]:
+                raise PlanError(
+                    f"agents/{key}/{AGENT_METADATA_FILENAME}.mcpServers: {mcp_name!r} cannot be listed because mcp.json sets allowAllAgents=true"
+                )
 
     raw_workflows = _require_list(
         _read_plan_json(resolved_dir / "workflows.json", "workflows.json"),

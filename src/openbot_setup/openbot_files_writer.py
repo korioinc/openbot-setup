@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,9 @@ from .constants import (
     APPROVAL_AUTOMATION_FILES,
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_MCP_ACCESS_EVERYONE,
+    MCP_ACCESS_FILENAME,
+    MCP_ACCESS_LEVELS,
     OWNER_KEY,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
@@ -473,10 +477,108 @@ def _write_vault(
     )
 
 
+def _write_mcp_access(
+    data_dir: Path,
+    desired: DesiredState,
+    agent_ids: dict[str, str],
+    mcp_ids: dict[str, str],
+) -> None:
+    path = data_dir / MCP_ACCESS_FILENAME
+    existing = _read_existing_dict(path, MCP_ACCESS_FILENAME)
+    prev_revision = 0
+    prev_servers: dict[str, Any] = {}
+    member_servers_limited = False
+    existing_valid = False
+    if (
+        existing is not None
+        and not isinstance(existing.get("version"), bool)
+        and existing.get("version") == 1
+    ):
+        raw_rev = existing.get("revision")
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0:
+            prev_revision = raw_rev
+            raw_servers = existing.get("servers")
+            if isinstance(raw_servers, dict):
+                prev_servers = raw_servers
+                existing_valid = set(existing.keys()) <= {
+                    "version",
+                    "revision",
+                    "servers",
+                    "memberServersLimited",
+                }
+        member_servers_limited = existing.get("memberServersLimited") is True
+
+    agents_by_mcp_name: dict[str, list[str]] = {}
+    for agent in sorted(desired.agents, key=lambda item: str(item["key"])):
+        agent_id = agent_ids[str(agent["key"])]
+        for raw_name in agent.get("mcpServers", []):
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            nfc_name = unicodedata.normalize("NFC", raw_name)
+            agent_list = agents_by_mcp_name.setdefault(nfc_name, [])
+            if agent_id not in agent_list:
+                agent_list.append(agent_id)
+
+    servers_out: dict[str, dict[str, Any]] = {}
+    for server in desired.mcp:
+        nfc_name = unicodedata.normalize("NFC", str(server["name"]))
+        server_id = mcp_ids[nfc_name]
+        prev_entry = prev_servers.get(server_id)
+        everyone = DEFAULT_MCP_ACCESS_EVERYONE
+        roles: dict[str, str] = {}
+        if isinstance(prev_entry, dict):
+            raw_everyone = prev_entry.get("everyone")
+            if isinstance(raw_everyone, str) and raw_everyone in MCP_ACCESS_LEVELS:
+                everyone = raw_everyone
+            raw_roles = prev_entry.get("roles")
+            if isinstance(raw_roles, dict):
+                roles = {
+                    str(role_id): str(level)
+                    for role_id, level in raw_roles.items()
+                    if isinstance(role_id, str)
+                    and role_id
+                    and isinstance(level, str)
+                    and level in MCP_ACCESS_LEVELS
+                }
+
+        allow_all = bool(server.get("allowAllAgents", False))
+        agents_val: list[str] | None = (
+            None if allow_all else list(agents_by_mcp_name.get(nfc_name, []))
+        )
+        if agents_val is None and everyone == DEFAULT_MCP_ACCESS_EVERYONE and not roles:
+            continue
+        servers_out[server_id] = {
+            "agents": agents_val,
+            "everyone": everyone,
+            "roles": roles,
+        }
+
+    if existing is None and not servers_out:
+        return
+
+    if (
+        existing_valid
+        and existing is not None
+        and existing.get("servers") == servers_out
+        and (existing.get("memberServersLimited") is True) == member_servers_limited
+    ):
+        return
+
+    payload: dict[str, Any] = {
+        "version": 1,
+        "revision": prev_revision + 1,
+        "servers": servers_out,
+    }
+    if member_servers_limited:
+        payload["memberServersLimited"] = True
+    _write_json_if_changed(path, payload, mode=0o600)
+
+
 def apply_files_changes(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    mcp_ids: dict[str, str],
     storage: SafeStorageResolver,
 ) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -488,3 +590,4 @@ def apply_files_changes(
     _write_custom_providers(data_dir, desired, storage)
     _write_custom_agents(data_dir, desired, storage)
     _write_vault(data_dir, desired, agent_ids, storage)
+    _write_mcp_access(data_dir, desired, agent_ids, mcp_ids)

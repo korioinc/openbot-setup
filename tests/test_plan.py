@@ -14,8 +14,10 @@ from openbot_setup.bindings import binding_path
 from openbot_setup.constants import OPENBOT_DB_FILENAME
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
+from openbot_setup.local_state import load_desired_state
 from openbot_setup.planning import plan_openbot
-from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
+from openbot_setup.rendering import render_plan
+from test_export import CLI_BIN, PROJECT_ROOT, _encrypt_host_secret, _seed_full_openbot_dir
 
 
 class PlanTests(unittest.TestCase):
@@ -269,3 +271,90 @@ class PlanTests(unittest.TestCase):
             )
             self.assertEqual(res_env.returncode, 0, res_env.stderr)
             self.assertNotIn("\033[", res_env.stdout)
+
+    def test_mcp_access_validation_defaults_rendering_and_example(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        self.assertEqual(
+            [(m["name"], m.get("allowAllAgents")) for m in example_desired.mcp],
+            [("codebase-memory-mcp", False), ("cua-driver", False)],
+        )
+        example_agents = {a["key"]: a["mcpServers"] for a in example_desired.agents}
+        self.assertEqual(
+            example_agents,
+            {
+                "backend-engineer": ["codebase-memory-mcp"],
+                "code-reviewer": [],
+                "release-manager": [],
+            },
+        )
+
+        password = "plan-mcp-validation-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            mcp_path = cfg_dir / "mcp.json"
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            original_mcp = mcp_path.read_text(encoding="utf-8")
+            original_meta_a = meta_a_path.read_text(encoding="utf-8")
+
+            mcp_omitted = json.loads(original_mcp)
+            mcp_omitted[0].pop("allowAllAgents", None)
+            mcp_path.write_text(json.dumps(mcp_omitted, indent=2) + "\n", encoding="utf-8")
+            meta_omitted = json.loads(original_meta_a)
+            meta_omitted.pop("mcpServers", None)
+            meta_a_path.write_text(json.dumps(meta_omitted, indent=2) + "\n", encoding="utf-8")
+
+            plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key) for op in plan.operations],
+                [("mcp", "custom-mcp")],
+            )
+            self.assertIn("~ allowAllAgents: true -> false", render_plan(plan))
+
+            meta_assigned = json.loads(original_meta_a)
+            meta_assigned["mcpServers"] = ["custom-mcp"]
+            meta_a_path.write_text(json.dumps(meta_assigned, indent=2) + "\n", encoding="utf-8")
+            rendered = render_plan(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            )
+            self.assertIn('+ mcpServers: "custom-mcp"', rendered)
+            self.assertNotIn("sha256:", rendered)
+
+            with self.assertRaises(PlanError):
+                mcp_true = json.loads(original_mcp)
+                mcp_true[0]["allowAllAgents"] = True
+                mcp_path.write_text(json.dumps(mcp_true, indent=2) + "\n", encoding="utf-8")
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            mcp_path.write_text(original_mcp, encoding="utf-8")
+            for bad_mcps in (
+                ["missing-mcp"],
+                ["custom-mcp", "custom-mcp"],
+                ["e\u0301"],
+                "custom-mcp",
+                [""],
+            ):
+                bad_meta = json.loads(original_meta_a)
+                bad_meta["mcpServers"] = bad_mcps
+                meta_a_path.write_text(json.dumps(bad_meta, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError):
+                    load_desired_state(cfg_dir)
+
+            meta_a_path.write_text(original_meta_a, encoding="utf-8")
+            for bad_flag in ("true", 1, None):
+                bad_mcp = json.loads(original_mcp)
+                bad_mcp[0]["allowAllAgents"] = bad_flag
+                mcp_path.write_text(json.dumps(bad_mcp, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError):
+                    load_desired_state(cfg_dir)

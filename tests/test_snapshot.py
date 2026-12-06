@@ -24,6 +24,7 @@ def _empty_files_snapshot(
     sidebar_sections: tuple[dict[str, Any], ...] = (),
     sidebar_agent_assignments: dict[str, str] | None = None,
     sidebar_agent_order: tuple[str, ...] = (),
+    mcp_server_agents: dict[str, frozenset[str] | None] | None = None,
 ) -> OpenBotFilesSnapshot:
     return OpenBotFilesSnapshot(
         server_preferences=dict(DEFAULT_SERVER_PREFERENCES),
@@ -41,6 +42,7 @@ def _empty_files_snapshot(
         vault_contacts=(),
         vault_api_keys=(),
         plain_agent_api_keys={},
+        mcp_server_agents=mcp_server_agents or {},
     )
 
 
@@ -373,3 +375,70 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                 if _to_kebab_key(str(raw_agent["name"])):
                     self.assertNotIn(raw_id, channel["members"])
                     self.assertNotEqual(raw_id, channel["lead"])
+
+    def test_mcp_access_export_mapping_and_stale_agent_filtering(self) -> None:
+        def _mcp_row(name: str, enabled: bool = True) -> dict[str, Any]:
+            return {
+                "id": "",
+                "name": name,
+                "transport": "stdio",
+                "enabled": enabled,
+                "command": name,
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "",
+                "headers": [],
+            }
+
+        db = OpenBotDatabaseSnapshot(
+            schema_version=73,
+            agents=(
+                {"id": "agent-1", "name": "One"},
+                {"id": "agent-2", "name": "Two"},
+                {"id": "agent-3", "name": "Three"},
+            ),
+            agent_routines={},
+            channels=(),
+            channel_routines={},
+            mcp_servers=(
+                _mcp_row("mcp-missing"),
+                _mcp_row("mcp-null"),
+                _mcp_row("mcp-empty"),
+                _mcp_row("mcp-partial", enabled=False),
+                _mcp_row("mcp-explicit-all"),
+            ),
+            mcp_server_ids=("id-missing", "id-null", "id-empty", "id-partial", "id-all"),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        files = _empty_files_snapshot(
+            mcp_server_agents={
+                "id-null": None,
+                "id-empty": frozenset(),
+                "id-partial": frozenset({"agent-2", "agent-stale"}),
+                "id-all": frozenset({"agent-1", "agent-2", "agent-3"}),
+            }
+        )
+        snap = build_export_snapshot(db, files)
+        self.assertEqual(
+            [(m["name"], m["allowAllAgents"]) for m in snap.mcp],
+            [
+                ("mcp-missing", True),
+                ("mcp-null", True),
+                ("mcp-empty", False),
+                ("mcp-partial", False),
+                ("mcp-explicit-all", False),
+            ],
+        )
+        by_key = {a["key"]: a["mcpServers"] for a in snap.agents}
+        self.assertEqual(
+            by_key,
+            {
+                "one": ["mcp-explicit-all"],
+                "two": ["mcp-explicit-all", "mcp-partial"],
+                "three": ["mcp-explicit-all"],
+            },
+        )

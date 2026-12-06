@@ -26,6 +26,12 @@ CUSTOM_AGENTS_FILENAME = "custom-agents.json"
 SIDEBAR_LAYOUT_FILENAME = "openbot-sidebar-layout-v1.json"
 SIDEBAR_PINS_FILENAME = "openbot-sidebar-pins-v1.json"
 AGENT_NOTIFICATION_LEVELS_FILENAME = "openbot-agent-notification-levels-v1.json"
+MCP_ACCESS_FILENAME = "openbot-mcp-access-v1.json"
+MCP_ACCESS_LEVELS = frozenset({"none", "use", "manage"})
+DEFAULT_MCP_ACCESS_EVERYONE = "use"
+MCP_ACCESS_SERVER_LIMIT = 1000
+MCP_ACCESS_AGENT_LIMIT = 1000
+MCP_ACCESS_ROLE_LIMIT = 100
 APPROVAL_AUTOMATION_FILES = (
     "openbot-approval-automation-v3.json",
     "openbot-approval-automation-v2.json",

@@ -116,7 +116,7 @@ Managed files in the repository directory (see [example/](example/) for a sample
 
 - `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md`
 - `channels.json`
-- `mcp.json`
+- `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
 - `server.json`
 - `settings.json`
 - `vault.json`

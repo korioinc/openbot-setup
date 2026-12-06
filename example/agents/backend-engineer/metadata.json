@@ -13,6 +13,9 @@
     "api-design-check",
     "codebase-memory"
   ],
+  "mcpServers": [
+    "codebase-memory-mcp"
+  ],
   "files": null,
   "routines": [
     {

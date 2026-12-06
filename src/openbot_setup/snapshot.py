@@ -208,6 +208,41 @@ def _agent_preferences(
     return prefs
 
 
+def _mcp_server_pairs(db: OpenBotDatabaseSnapshot) -> list[tuple[str, dict[str, Any]]]:
+    if len(db.mcp_server_ids) == len(db.mcp_servers):
+        return list(zip(db.mcp_server_ids, db.mcp_servers, strict=True))
+    return [(str(server.get("name", "")), server) for server in db.mcp_servers]
+
+
+def _build_mcp(
+    db: OpenBotDatabaseSnapshot,
+    files: OpenBotFilesSnapshot,
+) -> list[dict[str, Any]]:
+    servers: list[dict[str, Any]] = []
+    for server_id, server in _mcp_server_pairs(db):
+        copied = copy.deepcopy(server)
+        allowed = files.mcp_server_agents.get(server_id, None)
+        copied["allowAllAgents"] = allowed is None
+        servers.append(copied)
+    return servers
+
+
+def _agent_mcp_servers(
+    agent_id: str,
+    db: OpenBotDatabaseSnapshot,
+    files: OpenBotFilesSnapshot,
+) -> list[str]:
+    names: list[str] = []
+    for server_id, server in _mcp_server_pairs(db):
+        allowed = files.mcp_server_agents.get(server_id, None)
+        if allowed is None or agent_id not in allowed:
+            continue
+        name = unicodedata.normalize("NFC", str(server.get("name", "")))
+        if name:
+            names.append(name)
+    return sorted(names)
+
+
 def _build_agents(
     db: OpenBotDatabaseSnapshot,
     files: OpenBotFilesSnapshot,
@@ -291,6 +326,7 @@ def _build_agents(
         if "taskLimit" in agent and agent["taskLimit"] is not None:
             entry["taskLimit"] = agent["taskLimit"]
         entry["skills"] = skills
+        entry["mcpServers"] = _agent_mcp_servers(agent_id, db, files)
         entry["files"] = None
         entry["routines"] = recurring_routines
         if one_time_routines:
@@ -607,7 +643,7 @@ def build_export_snapshot(
         include_empty_channel_ids=include_empty_channel_ids,
         error_cls=error_cls,
     )
-    mcp = [copy.deepcopy(server) for server in db.mcp_servers]
+    mcp = _build_mcp(db, files)
     workflows = _build_workflows(db, agent_keys, channel_keys)
     settings = _build_settings(db, files, agent_keys, routine_keys)
     server = copy.deepcopy(files.server_preferences)

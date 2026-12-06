@@ -8,6 +8,7 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,11 +22,14 @@ from openbot_setup.bindings import binding_path, load_bindings
 from openbot_setup.constants import (
     DEFAULT_SERVER_PREFERENCES,
     MAX_AGENT_INSTRUCTIONS_CHARS,
+    MCP_ACCESS_FILENAME,
+    MCP_ACCESS_LEVELS,
     OPENBOT_DB_FILENAME,
     RUN_MARKER_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
 )
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
+from openbot_setup.export import export_openbot
 from openbot_setup.openbot_db_writer import check_openbot_not_running
 from openbot_setup.planning import plan_openbot
 from openbot_setup.safe_storage import encrypt_obk1_base64
@@ -522,6 +526,7 @@ class ApplyTests(unittest.TestCase):
                         "reasoningEffort": "high",
                         "notifications": True,
                         "skills": [],
+                        "mcpServers": ["tools-mcp"],
                         "files": None,
                         "routines": [
                             {
@@ -583,6 +588,7 @@ class ApplyTests(unittest.TestCase):
                             "workingDirectory": "",
                             "url": "",
                             "headers": [],
+                            "allowAllAgents": False,
                         }
                     ],
                     indent=2,
@@ -670,6 +676,27 @@ class ApplyTests(unittest.TestCase):
             )
             assert_valid_openbot_db_records(self, data_dir / OPENBOT_DB_FILENAME)
             self.assertTrue(binding_path(cfg_dir).is_file())
+            access_path = data_dir / MCP_ACCESS_FILENAME
+            self.assertTrue(access_path.is_file())
+            self.assertEqual(stat.S_IMODE(access_path.stat().st_mode), 0o600)
+            access_payload = json.loads(access_path.read_text(encoding="utf-8"))
+            plan_after = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir)
+            applied_agent_id = dict(plan_after.agent_ids)["sample-agent"]
+            applied_mcp_id = dict(plan_after.mcp_ids)["tools-mcp"]
+            self.assertEqual(
+                access_payload,
+                {
+                    "version": 1,
+                    "revision": 1,
+                    "servers": {
+                        applied_mcp_id: {
+                            "agents": [applied_agent_id],
+                            "everyone": "use",
+                            "roles": {},
+                        }
+                    },
+                },
+            )
             exp = self._run_cli(
                 ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir)],
                 cwd=root,
@@ -1060,3 +1087,355 @@ class ApplyTests(unittest.TestCase):
             (cfg_dir / "agents.json").write_text("[]\n", encoding="utf-8")
             with self.assertRaises(PlanError):
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+    def _assert_valid_openbot_mcp_access_file(self, data_dir: Path) -> dict[str, Any]:
+        access_path = data_dir / MCP_ACCESS_FILENAME
+        self.assertTrue(access_path.is_file())
+        self.assertEqual(stat.S_IMODE(access_path.stat().st_mode), 0o600)
+        parsed = json.loads(access_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed, dict)
+        self.assertTrue(set(parsed.keys()).issubset({"version", "revision", "servers", "memberServersLimited"}))
+        self.assertEqual(parsed.get("version"), 1)
+        self.assertNotIsInstance(parsed.get("version"), bool)
+        revision = parsed.get("revision")
+        self.assertIsInstance(revision, int)
+        self.assertNotIsInstance(revision, bool)
+        self.assertGreaterEqual(revision, 0)
+        if "memberServersLimited" in parsed:
+            self.assertIs(parsed["memberServersLimited"], True)
+        servers = parsed.get("servers")
+        self.assertIsInstance(servers, dict)
+        self.assertLessEqual(len(servers), 1000)
+        for sid, entry in servers.items():
+            self.assertIsInstance(sid, str)
+            self.assertTrue(sid)
+            self.assertIsInstance(entry, dict)
+            self.assertEqual(set(entry.keys()), {"agents", "everyone", "roles"})
+            self.assertIn(entry["everyone"], MCP_ACCESS_LEVELS)
+            roles = entry["roles"]
+            self.assertIsInstance(roles, dict)
+            self.assertLessEqual(len(roles), 100)
+            for rid, level in roles.items():
+                self.assertIsInstance(rid, str)
+                self.assertTrue(rid)
+                self.assertIn(level, MCP_ACCESS_LEVELS)
+            agents = entry["agents"]
+            if agents is not None:
+                self.assertIsInstance(agents, list)
+                self.assertLessEqual(len(agents), 1000)
+                self.assertEqual(len(agents), len(set(agents)))
+                for aid in agents:
+                    self.assertIsInstance(aid, str)
+                    self.assertTrue(aid)
+        return parsed
+
+    def test_mcp_access_lifecycle_defaults_preservation_and_cleanup(self) -> None:
+        password = "mcp-access-lifecycle-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            mcp_path = cfg_dir / "mcp.json"
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_b_path = cfg_dir / "agents" / "agent-b" / "metadata.json"
+            access_path = data_dir / MCP_ACCESS_FILENAME
+
+            self.assertFalse(access_path.exists())
+            mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+            self.assertTrue(mcp[0]["allowAllAgents"])
+            self.assertEqual(json.loads(meta_a_path.read_text(encoding="utf-8"))["mcpServers"], [])
+            self.assertEqual(json.loads(meta_b_path.read_text(encoding="utf-8"))["mcpServers"], [])
+
+            mcp[0]["allowAllAgents"] = False
+            mcp_path.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            payload1 = self._assert_valid_openbot_mcp_access_file(data_dir)
+            self.assertEqual(payload1["revision"], 1)
+            self.assertEqual(
+                payload1["servers"],
+                {"mcp-1": {"agents": [], "everyone": "use", "roles": {}}},
+            )
+
+            settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+            settings["sidebarSections"] = [{"name": "Updated", "agentKeys": ["agent-a", "agent-b"]}]
+            (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertEqual(json.loads(access_path.read_text(encoding="utf-8"))["revision"], 1)
+
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+            meta_a["mcpServers"] = ["custom-mcp"]
+            meta_b["mcpServers"] = ["custom-mcp", "disabled-mcp"]
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            meta_b_path.write_text(json.dumps(meta_b, indent=2) + "\n", encoding="utf-8")
+            mcp.append(
+                {
+                    "id": "",
+                    "name": "disabled-mcp",
+                    "transport": "stdio",
+                    "enabled": False,
+                    "command": "disabled-mcp",
+                    "args": [],
+                    "env": [],
+                    "envPassthrough": [],
+                    "workingDirectory": "",
+                    "url": "",
+                    "headers": [],
+                    "allowAllAgents": False,
+                }
+            )
+            mcp_path.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
+
+            access_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 5,
+                        "servers": {
+                            "mcp-1": {
+                                "agents": ["agent-a", "agent-stale"],
+                                "everyone": "manage",
+                                "roles": {"role-admin": "manage"},
+                            },
+                            "mcp-stale": {"agents": [], "everyone": "none", "roles": {}},
+                        },
+                        "memberServersLimited": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            payload2 = self._assert_valid_openbot_mcp_access_file(data_dir)
+            self.assertEqual(payload2["revision"], 6)
+            self.assertTrue(payload2["memberServersLimited"])
+            self.assertNotIn("mcp-stale", payload2["servers"])
+            mcp_ids = dict(plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).mcp_ids)
+            disabled_id = mcp_ids["disabled-mcp"]
+            self.assertEqual(
+                payload2["servers"]["mcp-1"],
+                {
+                    "agents": ["agent-a", "agent-b"],
+                    "everyone": "manage",
+                    "roles": {"role-admin": "manage"},
+                },
+            )
+            self.assertEqual(
+                payload2["servers"][disabled_id],
+                {"agents": ["agent-b"], "everyone": "use", "roles": {}},
+            )
+
+            mcp[0]["allowAllAgents"] = True
+            mcp.pop()
+            mcp_path.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
+            meta_a["mcpServers"] = []
+            meta_b["mcpServers"] = []
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            meta_b_path.write_text(json.dumps(meta_b, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            payload3 = self._assert_valid_openbot_mcp_access_file(data_dir)
+            self.assertEqual(payload3["revision"], 7)
+            self.assertEqual(
+                payload3["servers"],
+                {"mcp-1": {"agents": None, "everyone": "manage", "roles": {"role-admin": "manage"}}},
+            )
+
+            access_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 7,
+                        "servers": {"mcp-1": {"agents": None, "everyone": "use", "roles": {}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mcp[0]["allowAllAgents"] = False
+            mcp_path.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
+            shutil.rmtree(cfg_dir / "agents" / "agent-a")
+            shutil.rmtree(cfg_dir / "agents" / "agent-b")
+            (cfg_dir / "channels.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+            settings["sidebarSections"] = []
+            settings["routineFlows"] = []
+            settings["routineFlowPositions"] = []
+            (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            (cfg_dir / "vault.json").write_text(
+                json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            payload4 = self._assert_valid_openbot_mcp_access_file(data_dir)
+            self.assertEqual(
+                payload4["servers"],
+                {"mcp-1": {"agents": [], "everyone": "use", "roles": {}}},
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+    def test_mcp_access_property_roundtrip_and_openbot_contract(self) -> None:
+        rng = random.Random(20261206)
+        password = "mcp-prop-vault-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-prop-mcp"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            base_agent = json.loads((cfg_dir / "agents" / "agent-b" / "metadata.json").read_text(encoding="utf-8"))
+            (cfg_dir / "channels.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+            settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+            settings["sidebarSections"] = []
+            settings["routineFlows"] = []
+            settings["routineFlowPositions"] = []
+            (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            (cfg_dir / "vault.json").write_text(
+                json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            all_agent_keys = ["alpha", "beta", "gamma", "delta"]
+            all_mcp_names = ["mcp-alpha", "mcp-beta", "mcp-gamma", "mcp-delta"]
+
+            for step in range(32):
+                agents_root = cfg_dir / "agents"
+                for existing_dir in list(agents_root.iterdir()):
+                    if existing_dir.is_dir():
+                        shutil.rmtree(existing_dir)
+
+                n_agents = rng.randint(0, 4)
+                active_agents = sorted(rng.sample(all_agent_keys, n_agents))
+                n_mcps = rng.randint(0, 4)
+                active_mcps = sorted(rng.sample(all_mcp_names, n_mcps))
+
+                mcp_entries: list[dict[str, Any]] = []
+                allow_all_map: dict[str, bool] = {}
+                for m_name in active_mcps:
+                    allow_all = rng.choice([True, False])
+                    allow_all_map[m_name] = allow_all
+                    mcp_entries.append(
+                        {
+                            "id": "",
+                            "name": m_name,
+                            "transport": "stdio",
+                            "enabled": rng.choice([True, False]),
+                            "command": m_name,
+                            "args": [],
+                            "env": [],
+                            "envPassthrough": [],
+                            "workingDirectory": "",
+                            "url": "",
+                            "headers": [],
+                            "allowAllAgents": allow_all,
+                        }
+                    )
+
+                expected_agent_mcps: dict[str, list[str]] = {}
+                for a_key in active_agents:
+                    assigned = sorted(
+                        m_name
+                        for m_name in active_mcps
+                        if not allow_all_map[m_name] and rng.random() < 0.5
+                    )
+                    agent_name = f"Agent {a_key} {step}"
+                    expected_agent_mcps[agent_name] = assigned
+                    agent_meta = copy.deepcopy(base_agent)
+                    agent_meta["name"] = agent_name
+                    agent_meta["routines"] = []
+                    agent_meta["preferences"] = {"autoApprove": True}
+                    agent_meta["mcpServers"] = assigned
+                    a_dir = agents_root / a_key
+                    a_dir.mkdir(parents=True, exist_ok=True)
+                    (a_dir / "metadata.json").write_text(json.dumps(agent_meta, indent=2) + "\n", encoding="utf-8")
+
+                (cfg_dir / "mcp.json").write_text(json.dumps(mcp_entries, indent=2) + "\n", encoding="utf-8")
+
+                if step % 4 == 0 and (data_dir / MCP_ACCESS_FILENAME).is_file():
+                    raw_access = json.loads((data_dir / MCP_ACCESS_FILENAME).read_text(encoding="utf-8"))
+                    raw_access["memberServersLimited"] = rng.choice([True, False])
+                    if not raw_access["memberServersLimited"]:
+                        raw_access.pop("memberServersLimited", None)
+                    raw_access["servers"]["stale-server"] = {"agents": ["stale-agent"], "everyone": "none", "roles": {"r1": "use"}}
+                    (data_dir / MCP_ACCESS_FILENAME).write_text(json.dumps(raw_access), encoding="utf-8")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                if (data_dir / MCP_ACCESS_FILENAME).exists():
+                    access_doc = self._assert_valid_openbot_mcp_access_file(data_dir)
+                    self.assertNotIn("stale-server", access_doc["servers"])
+                    for entry in access_doc["servers"].values():
+                        if entry["agents"] is not None:
+                            self.assertNotIn("stale-agent", entry["agents"])
+
+                post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post.operations, (), f"step={step}: {post.operations}")
+                self.assertEqual(post.local_fingerprint, post.remote_fingerprint)
+
+                roundtrip_dir = root / f"roundtrip-{step}"
+                roundtrip_dir.mkdir()
+                export_openbot(output_dir=roundtrip_dir, openbot_data_dir=data_dir, vault_key=password)
+                rt_mcp = json.loads((roundtrip_dir / "mcp.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [(m["name"], m["allowAllAgents"]) for m in rt_mcp],
+                    [(m["name"], m["allowAllAgents"]) for m in mcp_entries],
+                )
+                rt_agent_mcps: dict[str, list[str]] = {}
+                for p in (roundtrip_dir / "agents").iterdir():
+                    if p.is_dir():
+                        meta = json.loads((p / "metadata.json").read_text(encoding="utf-8"))
+                        rt_agent_mcps[meta["name"]] = meta["mcpServers"]
+                self.assertEqual(rt_agent_mcps, expected_agent_mcps)
