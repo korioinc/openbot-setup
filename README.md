@@ -5,63 +5,205 @@ Declarative configuration management for OpenBot. Export local OpenBot agents, c
 ## Requirements
 
 - Python 3.10 or later
-- No third-party runtime Python dependencies
+- No third-party Python runtime dependencies
+- Platform crypto backend:
+  - **macOS**: Uses system CommonCrypto (`/usr/lib/libSystem.B.dylib`) and macOS Keychain (`/usr/bin/security`).
+  - **Linux**: Uses OpenSSL `libcrypto` (`libcrypto.so.3`, `libcrypto.so.1.1`, or `libcrypto.so`, required for `obk1` AES-256-GCM; falls back to the `openssl` CLI for `v10`/`v11` CBC). Ensure `libssl` / `openssl` is installed in minimal container images.
 
 ## Installation
 
-### Homebrew
+### macOS
+
+#### Homebrew (recommended)
+
+Install from [`korioinc/homebrew-tap`](https://github.com/korioinc/homebrew-tap):
 
 ```bash
 brew install korioinc/tap/openbot-setup
 ```
 
-### Python package
-
-Install from source:
+Upgrade to a newer release:
 
 ```bash
-python3 -m pip install .
-openbot-setup --help
+brew update
+brew upgrade openbot-setup
 ```
 
-Or run directly from a local checkout:
+#### Alternative (uv, pipx, or source checkout)
+
+If you prefer not to use Homebrew, you can install directly from GitHub with `uv` or `pipx`, or run `bin/openbot-setup` from a local checkout (see the Linux instructions below).
+
+### Linux
+
+`openbot-setup` has no third-party Python dependencies (`dependencies = []`), so installing directly via `uv` or `pipx` is lighter than setting up Homebrew on Linux.
+
+#### Option 1: Install globally with `uv` or `pipx` (recommended)
+
+Using `uv`:
 
 ```bash
-bin/openbot-setup --help
-PYTHONPATH=src python3 -m openbot_setup --help
+uv tool install git+https://github.com/korioinc/openbot-setup.git
+# Upgrade later:
+uv tool upgrade openbot-setup
 ```
+
+Using `pipx`:
+
+```bash
+pipx install git+https://github.com/korioinc/openbot-setup.git
+# Upgrade later:
+pipx upgrade openbot-setup
+```
+
+To pin a specific release tag (for example, `0.1.0`):
+
+```bash
+uv tool install git+https://github.com/korioinc/openbot-setup.git@0.1.0
+```
+
+> **Note (PEP 668):** Modern Ubuntu and Debian distributions block global `pip install` into the system Python. If neither `uv` nor `pipx` is installed, create a dedicated virtual environment and symlink the executable into `~/.local/bin`:
+>
+> ```bash
+> python3 -m venv ~/.local/share/openbot-setup-venv
+> ~/.local/share/openbot-setup-venv/bin/pip install git+https://github.com/korioinc/openbot-setup.git
+> mkdir -p ~/.local/bin
+> ln -sf ~/.local/share/openbot-setup-venv/bin/openbot-setup ~/.local/bin/openbot-setup
+> ```
+
+#### Option 2: Direct `git clone` without a package manager (minimal / air-gapped environments)
+
+[`bin/openbot-setup`](bin/openbot-setup) imports directly from `src/`, so no build step is needed beyond Python 3.10+:
+
+```bash
+git clone https://github.com/korioinc/openbot-setup.git ~/.local/share/openbot-setup
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/openbot-setup/bin/openbot-setup ~/.local/bin/openbot-setup
+```
+
+Make sure `~/.local/bin` is on your `PATH`. To update later:
+
+```bash
+git -C ~/.local/share/openbot-setup pull --ff-only
+```
+
+#### Option 3: Homebrew on Linux (Linuxbrew)
+
+If Homebrew is already installed on your Linux machine:
+
+```bash
+brew install korioinc/tap/openbot-setup
+```
+
+#### Linux runtime notes
+
+- **OpenBot data directory**: Resolved in order from `OPENBOT_DATA_DIR`, `$XDG_CONFIG_HOME/OpenBot`, and `~/.config/OpenBot` (or `--openbot-dir DIR`).
+- **Vault key handling**:
+  - **Headless servers (`obk1`)**: Uses `secret-storage.key` inside the OpenBot data directory; if absent during `apply`, it is created with `0600` permissions.
+  - **Desktop Linux (`v11`)**: Queries `secret-tool` (GNOME Keyring) or `kwallet-query` (KWallet). If a keyring is unavailable, pass `--vault-key` or set `OPENBOT_VAULT_KEY`.
+  - **Legacy `v10` payloads**: Uses the Linux basic password (`peanuts`) by default unless overridden with `--vault-key` or `OPENBOT_VAULT_KEY`.
 
 ## Usage
 
-By default, `export`, `plan`, and `apply` use the current working directory for configuration files and resolve the OpenBot data directory from `OPENBOT_DATA_DIR` or the platform's default OpenBot location. See [example/](example/) for a sample layout.
+By default, `export`, `plan`, and `apply` read and write configuration files in the **current working directory** and locate the OpenBot data directory from `OPENBOT_DATA_DIR` or the platform default:
 
-### Export
+- **macOS**: `~/Library/Application Support/OpenBot`
+- **Linux**: `$XDG_CONFIG_HOME/OpenBot` or `~/.config/OpenBot`
+- **Windows**: `%APPDATA%\OpenBot`
+
+### Configuration layout
+
+Managed files in the repository directory (see [example/](example/) for a sample layout):
+
+- `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md`
+- `channels.json`
+- `mcp.json`
+- `server.json`
+- `settings.json`
+- `vault.json`
+- `workflows.json`
+- `skills/`
+- `.cache/bindings.json` (tracks local-key-to-OpenBot-ID bindings for your OpenBot data directory)
+
+> **Security note:** Exported `vault.json`, `settings.json` (custom provider/agent secrets), and `mcp.json` (headers/env values) contain decrypted plaintext secrets. Review before committing to a repository.
+
+### Version and help
+
+```bash
+openbot-setup --version
+openbot-setup --help
+openbot-setup <command> --help
+```
+
+### `export`
+
+Export OpenBot SQLite state, settings, server preferences, skills, and decrypted vault keys into JSON files in the target directory. `export` is read-only against the OpenBot data directory and reports `(updated)` or `(already current)`.
 
 ```bash
 openbot-setup export
 openbot-setup export --output ./config --openbot-dir /path/to/OpenBot --vault-key <key>
 ```
 
-### Plan
+Options:
+
+- `--output DIR`: Target directory for exported files (defaults to the current working directory).
+- `--openbot-dir DIR`: Override the OpenBot data directory.
+- `--vault-key KEY`: Override the Safe Storage keyring password.
+
+### `plan`
+
+Preview a read-only diff between your local configuration files and local OpenBot state without modifying either side. Changes are shown with `+` (add), `~` (change), and `-` (destroy), with sensitive fields redacted as `sha256:...` digests. Prints `No changes.` when in sync.
 
 ```bash
 openbot-setup plan
 openbot-setup plan --dir ./config --openbot-dir /path/to/OpenBot --no-color
 ```
 
-### Apply
+Options:
+
+- `--dir DIR`: Directory containing exported configuration files (defaults to the current working directory).
+- `--openbot-dir DIR`: Override the OpenBot data directory.
+- `--vault-key KEY`: Override the Safe Storage keyring password.
+- `--no-color`, `-no-color`: Disable ANSI colors in output.
+
+### `apply`
+
+Display the plan and apply declarative changes to local OpenBot state. Unless `--auto-approve` is passed, you must type `yes` to confirm before any writes occur.
+
+> **Important:** OpenBot must not be running during `apply`. If an active `openbot-run-marker-v1.json` is detected, `apply` aborts without making changes.
+>
+> On Linux, stop OpenBot first if it runs as a service or background process:
+>
+> ```bash
+> systemctl --user stop openbot   # or: sudo systemctl stop openbot / pkill -TERM -x openbot
+> ```
 
 ```bash
 openbot-setup apply
+openbot-setup apply --dir ./config --openbot-dir /path/to/OpenBot
 openbot-setup apply --dir ./config --openbot-dir /path/to/OpenBot --auto-approve
 ```
 
-Common flags:
+Options:
 
-- `--openbot-dir DIR`: Override the OpenBot data directory (`OPENBOT_DATA_DIR`).
-- `--vault-key KEY`: Override the Safe Storage keyring password (`OPENBOT_VAULT_KEY`); `obk1` uses `secret-storage.key`.
-- `--auto-approve` / `-auto-approve`: Skip interactive approval during `apply`.
-- `--no-color` / `-no-color`: Disable ANSI colors in `plan` and `apply` output.
+- `--dir DIR`: Directory containing exported configuration files (defaults to the current working directory).
+- `--openbot-dir DIR`: Override the OpenBot data directory.
+- `--vault-key KEY`: Override the Safe Storage keyring password.
+- `--auto-approve`, `-auto-approve`: Skip the interactive `yes` approval prompt.
+- `--no-color`, `-no-color`: Disable ANSI colors in output.
+
+### Environment variables
+
+- `OPENBOT_DATA_DIR`: Default OpenBot data directory when `--openbot-dir` is omitted.
+- `OPENBOT_VAULT_KEY`: Default Safe Storage password when `--vault-key` is omitted.
+- `XDG_CONFIG_HOME`: Base config directory on Linux when `OPENBOT_DATA_DIR` is not set.
+- `NO_COLOR`, `CI`, `TERM=dumb`: Disable automatic ANSI colors when set (`NO_COLOR` non-empty, `CI` truthy, `TERM=dumb`).
+
+### Exit codes
+
+- `0`: Command succeeded (including `plan` with or without changes).
+- `1`: Operational failure (cancelled `apply`, vault decryption failure, active OpenBot run marker, validation/plan/apply/export error, or filesystem error).
+- `2`: Invalid CLI usage or arguments.
+- `130`: Interrupted (`Ctrl-C`).
 
 ## Releasing
 
