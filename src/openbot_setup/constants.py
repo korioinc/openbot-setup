@@ -25,6 +25,16 @@ CUSTOM_PROVIDERS_FILENAME = "openbot-custom-providers-v1.json"
 CUSTOM_AGENTS_FILENAME = "custom-agents.json"
 SIDEBAR_LAYOUT_FILENAME = "openbot-sidebar-layout-v1.json"
 SIDEBAR_PINS_FILENAME = "openbot-sidebar-pins-v1.json"
+SIDEBAR_PEOPLE_SECTION_ID = "people"
+SIDEBAR_UNASSIGNED_SECTION_ID = "unassigned"
+SIDEBAR_SECTIONS_LIMIT = 100
+SIDEBAR_SECTION_NAME_LIMIT = 40
+SIDEBAR_IDENTIFIER_LIMIT = 128
+SIDEBAR_MAX_FOLDER_DEPTH = 3
+UUID_V4_PATTERN = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 AGENT_NOTIFICATION_LEVELS_FILENAME = "openbot-agent-notification-levels-v1.json"
 MCP_ACCESS_FILENAME = "openbot-mcp-access-v1.json"
 MCP_ACCESS_LEVELS = frozenset({"none", "use", "manage"})

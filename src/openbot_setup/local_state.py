@@ -19,6 +19,9 @@ from .constants import (
     MAX_CHANNELS,
     MAX_WORKFLOWS,
     RESERVED_MCP_SERVER_NAMES,
+    SIDEBAR_MAX_FOLDER_DEPTH,
+    SIDEBAR_SECTIONS_LIMIT,
+    SIDEBAR_SECTION_NAME_LIMIT,
     SKILL_CACHED_PREFIX,
 )
 from .domain import DesiredState, is_valid_agent_key
@@ -336,6 +339,18 @@ def normalize_custom_agent(agent: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_sidebar_section(section: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {
+        "name": unicodedata.normalize("NFC", str(section["name"])),
+    }
+    parent = section.get("parent")
+    if isinstance(parent, str) and parent:
+        normalized["parent"] = unicodedata.normalize("NFC", parent)
+    normalized["agentKeys"] = sorted({str(k) for k in section.get("agentKeys", [])})
+    normalized["channelKeys"] = sorted({str(k) for k in section.get("channelKeys", [])})
+    return normalized
+
+
 def normalize_settings_for_plan(settings: dict[str, Any]) -> dict[str, Any]:
     providers = [
         normalize_custom_provider(p)
@@ -347,14 +362,14 @@ def normalize_settings_for_plan(settings: dict[str, Any]) -> dict[str, Any]:
         for a in settings.get("customAgents", [])
         if isinstance(a, dict)
     ]
-    sections = [
-        {
-            "name": unicodedata.normalize("NFC", str(section["name"])),
-            "agentKeys": [str(k) for k in section.get("agentKeys", [])],
-        }
-        for section in settings.get("sidebarSections", [])
-        if isinstance(section, dict)
-    ]
+    sections = sorted(
+        (
+            _normalize_sidebar_section(section)
+            for section in settings.get("sidebarSections", [])
+            if isinstance(section, dict)
+        ),
+        key=lambda section: str(section["name"]),
+    )
     flows = sorted(
         (
             {
@@ -770,18 +785,90 @@ def load_desired_state(config_dir: Path) -> DesiredState:
         _require_list(ca.get("envNames", []), f"{label}.envNames")
         _require_dict(ca.get("env", {}), f"{label}.env")
 
-    section_names: set[str] = set()
-    for index, raw_section in enumerate(_require_list(settings.get("sidebarSections", []), "settings.json.sidebarSections")):
+    raw_sections = _require_list(
+        settings.get("sidebarSections", []),
+        "settings.json.sidebarSections",
+    )
+    if len(raw_sections) > SIDEBAR_SECTIONS_LIMIT:
+        raise PlanError(
+            f"settings.json.sidebarSections: exceeds maximum of {SIDEBAR_SECTIONS_LIMIT} sections"
+        )
+    section_names_folded: set[str] = set()
+    section_names_exact: set[str] = set()
+    parent_by_name: dict[str, str] = {}
+    assigned_agent_keys: set[str] = set()
+    assigned_channel_keys: set[str] = set()
+    for index, raw_section in enumerate(raw_sections):
         label = f"settings.json.sidebarSections[{index}]"
         section = _require_dict(raw_section, label)
         sec_name = _require_nonempty_nfc_str(section.get("name"), f"{label}.name")
-        if sec_name in section_names:
+        if sec_name != sec_name.strip():
+            raise PlanError(
+                f"{label}.name: section name must not have leading or trailing whitespace"
+            )
+        if len(sec_name) > SIDEBAR_SECTION_NAME_LIMIT:
+            raise PlanError(
+                f"{label}.name: exceeds maximum length of {SIDEBAR_SECTION_NAME_LIMIT} characters"
+            )
+        folded = sec_name.casefold()
+        if folded in section_names_folded:
             raise PlanError(f"settings.json.sidebarSections: duplicate name {sec_name!r}")
-        section_names.add(sec_name)
-        for ak_idx, raw_ak in enumerate(_require_list(section.get("agentKeys", []), f"{label}.agentKeys")):
+        section_names_folded.add(folded)
+        section_names_exact.add(sec_name)
+        if "parent" in section and section["parent"] is not None:
+            parent_by_name[sec_name] = _require_nonempty_nfc_str(
+                section["parent"],
+                f"{label}.parent",
+            )
+        for ak_idx, raw_ak in enumerate(
+            _require_list(section.get("agentKeys", []), f"{label}.agentKeys")
+        ):
             ak = _require_str(raw_ak, f"{label}.agentKeys[{ak_idx}]")
             if ak not in agent_key_set:
                 raise PlanError(f"{label}.agentKeys[{ak_idx}]: unknown agent key {ak!r}")
+            if ak in assigned_agent_keys:
+                raise PlanError(
+                    f"{label}.agentKeys[{ak_idx}]: duplicate agent key {ak!r} in sidebarSections"
+                )
+            assigned_agent_keys.add(ak)
+        for ck_idx, raw_ck in enumerate(
+            _require_list(section.get("channelKeys", []), f"{label}.channelKeys")
+        ):
+            ck = _require_str(raw_ck, f"{label}.channelKeys[{ck_idx}]")
+            if ck not in channel_key_set:
+                raise PlanError(f"{label}.channelKeys[{ck_idx}]: unknown channel key {ck!r}")
+            if ck in assigned_channel_keys:
+                raise PlanError(
+                    f"{label}.channelKeys[{ck_idx}]: duplicate channel key {ck!r} in sidebarSections"
+                )
+            assigned_channel_keys.add(ck)
+
+    for sec_name, parent_name in parent_by_name.items():
+        if parent_name not in section_names_exact:
+            raise PlanError(
+                f"settings.json.sidebarSections: unknown parent {parent_name!r} for {sec_name!r}"
+            )
+        if parent_name == sec_name:
+            raise PlanError(
+                f"settings.json.sidebarSections: section {sec_name!r} cannot be its own parent"
+            )
+
+    for sec_name in parent_by_name:
+        visited = {sec_name}
+        depth = 0
+        cur: str | None = parent_by_name.get(sec_name)
+        while cur is not None:
+            if cur in visited:
+                raise PlanError(
+                    f"settings.json.sidebarSections: cycle involving {sec_name!r}"
+                )
+            visited.add(cur)
+            depth += 1
+            if depth >= SIDEBAR_MAX_FOLDER_DEPTH:
+                raise PlanError(
+                    f"settings.json.sidebarSections: folder {sec_name!r} exceeds maximum nesting depth of {SIDEBAR_MAX_FOLDER_DEPTH}"
+                )
+            cur = parent_by_name.get(cur)
 
     for index, raw_flow in enumerate(_require_list(settings.get("routineFlows", []), "settings.json.routineFlows")):
         label = f"settings.json.routineFlows[{index}]"

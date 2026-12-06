@@ -20,6 +20,7 @@ from openbot_setup.constants import (
 )
 from openbot_setup.errors import ExportError, VaultError
 from openbot_setup.openbot_files import (
+    SidebarLayoutSnapshot,
     discover_agent_skills,
     read_approval_automation,
     read_custom_agents,
@@ -31,6 +32,9 @@ from openbot_setup.openbot_files import (
     read_sidebar_layout,
     read_sidebar_pins,
     read_vault_record,
+    resolve_sidebar_folder_parents,
+    sidebar_folder_tree_order,
+    validate_sidebar_layout_payload,
 )
 from openbot_setup.safe_storage import SafeStorageResolver
 
@@ -150,6 +154,39 @@ class OpenBotFilesTests(unittest.TestCase):
             )
             self.assertEqual(read_sidebar_pins(data_dir), frozenset({"a2"}))
 
+            sec_id = "11111111-1111-4111-8111-111111111111"
+            child_id = "22222222-2222-4222-8222-222222222222"
+            (data_dir / SIDEBAR_LAYOUT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "revision": 1,
+                        "sections": [
+                            {"id": sec_id, "name": "Dev"},
+                            {"id": child_id, "name": "Backend", "parentId": sec_id},
+                        ],
+                        "order": ["people", "unassigned", sec_id, child_id],
+                        "agentAssignments": {"a2": sec_id, "ch1": child_id},
+                        "agentOrder": ["a2", "ch1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            layout = read_sidebar_layout(data_dir)
+            self.assertEqual(
+                layout,
+                SidebarLayoutSnapshot(
+                    sections=(
+                        {"id": sec_id, "name": "Dev"},
+                        {"id": child_id, "name": "Backend", "parentId": sec_id},
+                    ),
+                    section_order=("people", "unassigned", sec_id, child_id),
+                    assignments={"a2": sec_id, "ch1": child_id},
+                    agent_order=("a2", "ch1"),
+                    issues=(),
+                ),
+            )
+
             (data_dir / SIDEBAR_LAYOUT_FILENAME).write_text(
                 json.dumps(
                     {
@@ -163,10 +200,12 @@ class OpenBotFilesTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            sections, assignments, order = read_sidebar_layout(data_dir)
-            self.assertEqual(sections, [{"id": "sec-1", "name": "Dev"}])
-            self.assertEqual(assignments, {"a2": "sec-1"})
-            self.assertEqual(order, ["a2"])
+            legacy_layout = read_sidebar_layout(data_dir)
+            self.assertEqual(legacy_layout.sections, ({"id": "sec-1", "name": "Dev"},))
+            self.assertEqual(legacy_layout.section_order, ("sec-1",))
+            self.assertEqual(legacy_layout.assignments, {"a2": "sec-1"})
+            self.assertEqual(legacy_layout.agent_order, ("a2",))
+            self.assertEqual(legacy_layout.issues, ("order", "section_ids"))
 
     def test_discover_agent_skills_filters_managed_and_non_skill_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,3 +408,62 @@ class OpenBotFilesTests(unittest.TestCase):
                 access_path.write_text(json.dumps(payload), encoding="utf-8")
                 with self.assertRaises(ExportError):
                     read_mcp_access(data_dir)
+
+    def test_sidebar_layout_validation_and_folder_tree_helpers(self) -> None:
+        s1 = "11111111-1111-4111-8111-111111111111"
+        s2 = "22222222-2222-4222-8222-222222222222"
+        s3 = "33333333-3333-4333-8333-333333333333"
+        s4 = "44444444-4444-4444-8444-444444444444"
+
+        sections = [
+            {"id": s1, "name": "L0"},
+            {"id": s2, "name": "L1", "parentId": s1},
+            {"id": s3, "name": "L2", "parentId": s2},
+            {"id": s4, "name": "L3", "parentId": s3},
+        ]
+        clamped = resolve_sidebar_folder_parents(sections, ["people", "unassigned", s1, s2, s3, s4])
+        self.assertEqual(clamped, {s2: s1, s3: s2, s4: s2})
+
+        cyc_sections = [
+            {"id": s1, "name": "A", "parentId": s2},
+            {"id": s2, "name": "B", "parentId": s1},
+            {"id": s3, "name": "C", "parentId": s3},
+            {"id": s4, "name": "D", "parentId": "99999999-9999-4999-8999-999999999999"},
+        ]
+        resolved_cyc = resolve_sidebar_folder_parents(cyc_sections, ["people", "unassigned", s1, s2, s3, s4])
+        self.assertEqual(resolved_cyc, {s1: s2})
+
+        tree_order = sidebar_folder_tree_order(["people", s1, "unassigned", s3, s2], {s2: s1, s3: s2})
+        self.assertEqual(tree_order, ["people", s1, s2, s3, "unassigned"])
+
+        valid_payload = {
+            "version": 2,
+            "revision": 3,
+            "sections": sections[:3],
+            "order": ["people", "unassigned", s1, s2, s3],
+            "agentAssignments": {"agent-1": s1, "ch-1": s3},
+            "agentOrder": ["agent-1", "ch-1"],
+        }
+        self.assertEqual(validate_sidebar_layout_payload(valid_payload), ())
+
+        non_tree_order = {**valid_payload, "order": ["people", "unassigned", s1, s3, s2]}
+        self.assertEqual(validate_sidebar_layout_payload(non_tree_order), ("order",))
+
+        too_deep_payload = {
+            "version": 2,
+            "revision": 1,
+            "sections": sections,
+            "order": ["people", "unassigned", s1, s2, s3, s4],
+            "agentAssignments": {},
+            "agentOrder": [],
+        }
+        self.assertEqual(validate_sidebar_layout_payload(too_deep_payload), ("parent_ids",))
+
+        too_deep_non_tree = {
+            **too_deep_payload,
+            "order": ["people", "unassigned", s1, s2, s4, s3],
+        }
+        self.assertEqual(validate_sidebar_layout_payload(too_deep_non_tree), ("parent_ids",))
+
+        bad_version = {**valid_payload, "version": 1}
+        self.assertEqual(validate_sidebar_layout_payload(bad_version), ("version",))

@@ -692,11 +692,21 @@ def build_plan(
 
     current_settings = normalize_settings_for_plan(current_snap.settings)
     desired_settings = normalize_settings_for_plan(desired.settings)
-    settings_changes = _dict_changes(
-        current_settings,
-        desired_settings,
-        sensitive_fields=frozenset({"customProviders", "customAgents"}),
+    settings_changes = list(
+        _dict_changes(
+            current_settings,
+            desired_settings,
+            sensitive_fields=frozenset({"customProviders", "customAgents"}),
+        )
     )
+    if files.sidebar_layout_issues:
+        settings_changes.append(
+            FieldChange(
+                field="sidebarLayout",
+                before=f"invalid ({','.join(files.sidebar_layout_issues)})",
+                after="valid",
+            )
+        )
     if settings_changes:
         operations.append(
             Operation(
@@ -706,7 +716,7 @@ def build_plan(
                 key="settings",
                 name="settings",
                 remote_id="settings",
-                changes=settings_changes,
+                changes=tuple(settings_changes),
                 desired=desired.settings,
             )
         )
@@ -905,7 +915,14 @@ def build_plan(
             ),
             key=lambda item: str(item["title"]),
         ),
-        "settings": current_settings,
+        "settings": {
+            **current_settings,
+            **(
+                {"_sidebarLayoutRepair": list(files.sidebar_layout_issues)}
+                if files.sidebar_layout_issues
+                else {}
+            ),
+        },
         "server": current_server,
         "vault": {
             **current_vault,

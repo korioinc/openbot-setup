@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,15 +25,31 @@ from .constants import (
     MCP_ACCESS_SERVER_LIMIT,
     OWNER_KEY,
     SERVER_PREFERENCE_FILES,
+    SIDEBAR_IDENTIFIER_LIMIT,
     SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_MAX_FOLDER_DEPTH,
+    SIDEBAR_PEOPLE_SECTION_ID,
     SIDEBAR_PINS_FILENAME,
+    SIDEBAR_SECTIONS_LIMIT,
+    SIDEBAR_SECTION_NAME_LIMIT,
+    SIDEBAR_UNASSIGNED_SECTION_ID,
     SKILL_OWNERSHIP_MARKER,
+    UUID_V4_PATTERN,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
 from .errors import ExportError, VaultError
 from .filesystem import is_regular_directory, is_regular_file, read_json_file
 from .safe_storage import SafeStorageResolver
+
+
+@dataclass(frozen=True)
+class SidebarLayoutSnapshot:
+    sections: tuple[dict[str, Any], ...]
+    section_order: tuple[str, ...]
+    assignments: dict[str, str]
+    agent_order: tuple[str, ...]
+    issues: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +70,8 @@ class OpenBotFilesSnapshot:
     vault_api_keys: tuple[dict[str, Any], ...]
     plain_agent_api_keys: dict[str, dict[str, str]]
     mcp_server_agents: dict[str, frozenset[str] | None] = field(default_factory=dict)
+    sidebar_section_order: tuple[str, ...] = ()
+    sidebar_layout_issues: tuple[str, ...] = ()
 
 
 def _read_optional_json_object(path: Path, label: str) -> dict[str, Any] | None:
@@ -360,38 +379,256 @@ def read_sidebar_pins(data_dir: Path) -> frozenset[str]:
     return frozenset(pinned)
 
 
-def read_sidebar_layout(
-    data_dir: Path,
-) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+def is_uuid_v4(value: Any) -> bool:
+    return isinstance(value, str) and bool(UUID_V4_PATTERN.match(value))
+
+
+def sidebar_folder_ancestors(parents: dict[str, str], section_id: str) -> list[str]:
+    chain: list[str] = []
+    parent_id = parents.get(section_id)
+    while parent_id is not None:
+        if parent_id in chain or parent_id == section_id:
+            break
+        chain.insert(0, parent_id)
+        parent_id = parents.get(parent_id)
+    return chain
+
+
+def sidebar_folder_tree_order(
+    order: Sequence[str],
+    parents: dict[str, str],
+) -> list[str]:
+    present = set(order)
+    children: dict[str | None, list[str]] = {}
+    for section_id in order:
+        parent_id = parents.get(section_id)
+        key = parent_id if (parent_id is not None and parent_id in present) else None
+        children.setdefault(key, []).append(section_id)
+
+    result: list[str] = []
+    visited: set[str] = set()
+
+    def _visit(section_id: str) -> None:
+        if section_id in visited:
+            return
+        visited.add(section_id)
+        result.append(section_id)
+        for child_id in children.get(section_id, ()):
+            _visit(child_id)
+
+    for section_id in children.get(None, ()):
+        _visit(section_id)
+    for section_id in order:
+        _visit(section_id)
+    return result
+
+
+def resolve_sidebar_folder_parents(
+    sections: Sequence[dict[str, Any]],
+    section_order: Sequence[str],
+) -> dict[str, str]:
+    known: dict[str, dict[str, Any]] = {}
+    for section in sections:
+        sec_id = section.get("id")
+        if isinstance(sec_id, str) and sec_id and sec_id not in known:
+            known[sec_id] = section
+
+    rank = {section_id: idx for idx, section_id in enumerate(section_order)}
+    fallback_rank = len(rank) + len(known)
+    ordered_sections = sorted(
+        known.values(),
+        key=lambda sec: rank.get(str(sec["id"]), fallback_rank),
+    )
+
+    parents: dict[str, str] = {}
+    for section in ordered_sections:
+        sec_id = str(section["id"])
+        parent_id = section.get("parentId")
+        if not isinstance(parent_id, str) or parent_id == sec_id or parent_id not in known:
+            continue
+        ancestor: str | None = parent_id
+        while ancestor is not None and ancestor != sec_id:
+            ancestor = parents.get(ancestor)
+        if ancestor is None:
+            parents[sec_id] = parent_id
+
+    tree_order_input = [sid for sid in section_order if sid in known]
+    for sid in known:
+        if sid not in rank:
+            tree_order_input.append(sid)
+
+    for sec_id in sidebar_folder_tree_order(tree_order_input, parents):
+        chain = sidebar_folder_ancestors(parents, sec_id)
+        if len(chain) >= SIDEBAR_MAX_FOLDER_DEPTH:
+            parents[sec_id] = chain[1]
+
+    return parents
+
+
+def validate_sidebar_layout_payload(parsed: dict[str, Any]) -> tuple[str, ...]:
+    issues: set[str] = set()
+    version = parsed.get("version")
+    if isinstance(version, bool) or version != 2:
+        issues.add("version")
+
+    revision = parsed.get("revision")
+    if not _is_int(revision) or revision < 0:
+        issues.add("revision")
+
+    raw_sections = parsed.get("sections")
+    valid_ids: set[str] = set()
+    valid_section_dicts: list[dict[str, Any]] = []
+    if not isinstance(raw_sections, list) or len(raw_sections) > SIDEBAR_SECTIONS_LIMIT:
+        issues.add("sections")
+    else:
+        seen_names: set[str] = set()
+        for entry in raw_sections:
+            if not isinstance(entry, dict):
+                issues.add("sections")
+                continue
+            sid = entry.get("id")
+            name = entry.get("name")
+            if not isinstance(sid, str) or not sid:
+                issues.add("sections")
+                continue
+            if not is_uuid_v4(sid):
+                issues.add("section_ids")
+            if (
+                not isinstance(name, str)
+                or not name
+                or name != name.strip()
+                or len(name) > SIDEBAR_SECTION_NAME_LIMIT
+            ):
+                issues.add("sections")
+            if sid in valid_ids:
+                issues.add("sections")
+                continue
+            valid_ids.add(sid)
+            if isinstance(name, str) and name:
+                folded = name.casefold()
+                if folded in seen_names:
+                    issues.add("sections")
+                seen_names.add(folded)
+            if "parentId" in entry and not isinstance(entry["parentId"], str):
+                issues.add("sections")
+            sec_copy: dict[str, Any] = {"id": sid, "name": name if isinstance(name, str) else ""}
+            if isinstance(entry.get("parentId"), str):
+                sec_copy["parentId"] = entry["parentId"]
+            valid_section_dicts.append(sec_copy)
+
+    raw_order = parsed.get("order")
+    expected_order = {SIDEBAR_PEOPLE_SECTION_ID, SIDEBAR_UNASSIGNED_SECTION_ID, *valid_ids}
+    if (
+        not isinstance(raw_order, list)
+        or len(raw_order) != len(expected_order)
+        or any(not isinstance(item, str) for item in raw_order)
+        or set(raw_order) != expected_order
+    ):
+        issues.add("order")
+
+    if isinstance(raw_sections, list):
+        order_strings = (
+            [item for item in raw_order if isinstance(item, str)]
+            if isinstance(raw_order, list)
+            else []
+        )
+        resolved_parents = resolve_sidebar_folder_parents(valid_section_dicts, order_strings)
+        for sec in valid_section_dicts:
+            if "parentId" in sec and resolved_parents.get(sec["id"]) != sec["parentId"]:
+                issues.add("parent_ids")
+        if "order" not in issues and isinstance(raw_order, list):
+            if raw_order != sidebar_folder_tree_order(raw_order, resolved_parents):
+                issues.add("order")
+
+    raw_assignments = parsed.get("agentAssignments")
+    if not isinstance(raw_assignments, dict) or any(
+        not isinstance(chat_id, str)
+        or len(chat_id) == 0
+        or len(chat_id) > SIDEBAR_IDENTIFIER_LIMIT
+        or not isinstance(section_id, str)
+        or section_id not in valid_ids
+        for chat_id, section_id in raw_assignments.items()
+    ):
+        issues.add("agent_assignments")
+
+    raw_agent_order = parsed.get("agentOrder")
+    if (
+        not isinstance(raw_agent_order, list)
+        or any(
+            not isinstance(chat_id, str)
+            or len(chat_id) == 0
+            or len(chat_id) > SIDEBAR_IDENTIFIER_LIMIT
+            for chat_id in raw_agent_order
+        )
+        or len(set(raw_agent_order)) != len(raw_agent_order)
+    ):
+        issues.add("agent_order")
+
+    return tuple(sorted(issues))
+
+
+def read_sidebar_layout(data_dir: Path) -> SidebarLayoutSnapshot:
     parsed = _read_optional_json_object(
         data_dir / SIDEBAR_LAYOUT_FILENAME,
         "sidebar layout",
     )
-    if parsed is None or parsed.get("version") not in (1, 2):
-        return [], {}, []
+    if parsed is None:
+        return SidebarLayoutSnapshot(
+            sections=(),
+            section_order=(),
+            assignments={},
+            agent_order=(),
+            issues=(),
+        )
+    issues = validate_sidebar_layout_payload(parsed)
+    version = parsed.get("version")
+    if isinstance(version, bool) or version not in (1, 2):
+        return SidebarLayoutSnapshot(
+            sections=(),
+            section_order=(),
+            assignments={},
+            agent_order=(),
+            issues=issues,
+        )
     raw_sections = parsed.get("sections")
+    raw_order = parsed.get("order")
     raw_assignments = parsed.get("agentAssignments")
-    raw_order = parsed.get("agentOrder")
-    sections = (
-        [dict(item) for item in raw_sections if isinstance(item, dict)]
-        if isinstance(raw_sections, list)
-        else []
+    raw_agent_order = parsed.get("agentOrder")
+    sections: list[dict[str, Any]] = []
+    if isinstance(raw_sections, list):
+        for item in raw_sections:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            if "parentId" in entry and not isinstance(entry["parentId"], str):
+                entry.pop("parentId")
+            sections.append(entry)
+    section_order = (
+        tuple(item for item in raw_order if isinstance(item, str))
+        if isinstance(raw_order, list)
+        else ()
     )
     assignments = (
         {
             str(k): str(v)
             for k, v in raw_assignments.items()
-            if isinstance(v, str)
+            if isinstance(k, str) and isinstance(v, str)
         }
         if isinstance(raw_assignments, dict)
         else {}
     )
-    order = (
-        [item for item in raw_order if isinstance(item, str)]
-        if isinstance(raw_order, list)
-        else []
+    agent_order = (
+        tuple(item for item in raw_agent_order if isinstance(item, str))
+        if isinstance(raw_agent_order, list)
+        else ()
     )
-    return sections, assignments, order
+    return SidebarLayoutSnapshot(
+        sections=tuple(sections),
+        section_order=section_order,
+        assignments=assignments,
+        agent_order=agent_order,
+        issues=issues,
+    )
 
 
 def read_custom_providers(
@@ -682,7 +919,7 @@ def read_files_snapshot(
     default_auto_approve, auto_approve_overrides = read_approval_automation(data_dir)
     pinned_agent_ids = read_sidebar_pins(data_dir)
     _, agent_notification_levels = _read_notification_levels_file(data_dir)
-    sections, assignments, order = read_sidebar_layout(data_dir)
+    layout = read_sidebar_layout(data_dir)
     custom_providers = read_custom_providers(data_dir, storage)
     custom_agents = read_custom_agents(data_dir, storage)
     vault_record = read_vault_record(data_dir, storage)
@@ -694,9 +931,9 @@ def read_files_snapshot(
         auto_approve_overrides=auto_approve_overrides,
         pinned_agent_ids=pinned_agent_ids,
         agent_notification_levels=agent_notification_levels,
-        sidebar_sections=tuple(sections),
-        sidebar_agent_assignments=assignments,
-        sidebar_agent_order=tuple(order),
+        sidebar_sections=layout.sections,
+        sidebar_agent_assignments=layout.assignments,
+        sidebar_agent_order=layout.agent_order,
         custom_providers=tuple(custom_providers),
         custom_agents=tuple(custom_agents),
         vault_logins=tuple(vault_record["logins"]),
@@ -705,4 +942,6 @@ def read_files_snapshot(
         vault_api_keys=tuple(vault_record["apiKeys"]),
         plain_agent_api_keys=plain_agent_api_keys,
         mcp_server_agents=mcp_server_agents,
+        sidebar_section_order=layout.section_order,
+        sidebar_layout_issues=layout.issues,
     )

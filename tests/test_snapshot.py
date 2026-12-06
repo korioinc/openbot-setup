@@ -22,8 +22,10 @@ from openbot_setup.snapshot import (
 def _empty_files_snapshot(
     *,
     sidebar_sections: tuple[dict[str, Any], ...] = (),
+    sidebar_section_order: tuple[str, ...] = (),
     sidebar_agent_assignments: dict[str, str] | None = None,
     sidebar_agent_order: tuple[str, ...] = (),
+    sidebar_layout_issues: tuple[str, ...] = (),
     mcp_server_agents: dict[str, frozenset[str] | None] | None = None,
 ) -> OpenBotFilesSnapshot:
     return OpenBotFilesSnapshot(
@@ -43,6 +45,8 @@ def _empty_files_snapshot(
         vault_api_keys=(),
         plain_agent_api_keys={},
         mcp_server_agents=mcp_server_agents or {},
+        sidebar_section_order=sidebar_section_order,
+        sidebar_layout_issues=sidebar_layout_issues,
     )
 
 
@@ -174,7 +178,7 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             self.assertEqual(snap.channels[1]["lead"], "beta-runner")
             self.assertEqual(
                 snap.settings["sidebarSections"],
-                [{"name": "Ops", "agentKeys": ["beta-runner", "alpha-planner"]}],
+                [{"name": "Ops", "agentKeys": ["alpha-planner", "beta-runner"], "channelKeys": []}],
             )
             self.assertEqual(
                 snap.settings["routineFlows"],
@@ -528,3 +532,75 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         )
         wf_bindings = {b.key: b.remote_id for b in snap.bindings if b.resource_type == "workflow"}
         self.assertEqual(wf_bindings, {"Alpha WF": "wf-a", "Zeta WF": "wf-z"})
+
+    def test_snapshot_sidebar_nested_folders_channel_keys_and_order_independence(self) -> None:
+        sec_root = "11111111-1111-4111-8111-111111111111"
+        sec_child = "22222222-2222-4222-8222-222222222222"
+        sec_grand = "33333333-3333-4333-8333-333333333333"
+        sec_too_deep = "44444444-4444-4444-8444-444444444444"
+        db = OpenBotDatabaseSnapshot(
+            schema_version=73,
+            agents=(
+                {"id": "agent-z", "name": "Zeta"},
+                {"id": "agent-a", "name": "Alpha"},
+            ),
+            agent_routines={},
+            channels=(
+                {
+                    "id": "ch-z",
+                    "name": "z-room",
+                    "members": [{"agentId": "agent-a"}],
+                    "leadAgentId": None,
+                },
+                {
+                    "id": "ch-a",
+                    "name": "a-room",
+                    "members": [{"agentId": "agent-z"}],
+                    "leadAgentId": None,
+                },
+            ),
+            channel_routines={},
+            mcp_servers=(),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        base_sections = (
+            {"id": sec_too_deep, "name": "Level3", "parentId": sec_grand},
+            {"id": sec_root, "name": "Root"},
+            {"id": sec_child, "name": "Child", "parentId": sec_root},
+            {"id": sec_grand, "name": "Grand", "parentId": sec_child},
+        )
+        assignments = {
+            "agent-z": sec_root,
+            "agent-a": sec_root,
+            "ch-z": sec_child,
+            "ch-a": sec_child,
+            "orphan-chat": sec_grand,
+        }
+        snap1 = build_export_snapshot(
+            db,
+            _empty_files_snapshot(
+                sidebar_sections=base_sections,
+                sidebar_section_order=("people", "unassigned", sec_root, sec_child, sec_grand, sec_too_deep),
+                sidebar_agent_assignments=assignments,
+                sidebar_agent_order=("agent-z", "ch-z", "agent-a", "ch-a"),
+            ),
+        )
+        snap2 = build_export_snapshot(
+            db,
+            _empty_files_snapshot(
+                sidebar_sections=tuple(reversed(base_sections)),
+                sidebar_section_order=(sec_root, sec_child, sec_grand, sec_too_deep, "unassigned", "people"),
+                sidebar_agent_assignments=assignments,
+                sidebar_agent_order=("ch-a", "agent-a", "ch-z", "agent-z"),
+            ),
+        )
+        expected = [
+            {"name": "Child", "parent": "Root", "agentKeys": [], "channelKeys": ["ch-a", "ch-z"]},
+            {"name": "Grand", "parent": "Child", "agentKeys": [], "channelKeys": []},
+            {"name": "Level3", "parent": "Child", "agentKeys": [], "channelKeys": []},
+            {"name": "Root", "agentKeys": ["alpha", "zeta"], "channelKeys": []},
+        ]
+        self.assertEqual(snap1.settings["sidebarSections"], expected)
+        self.assertEqual(snap2.settings["sidebarSections"], expected)

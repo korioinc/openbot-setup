@@ -21,14 +21,23 @@ from .constants import (
     OWNER_KEY,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PEOPLE_SECTION_ID,
     SIDEBAR_PINS_FILENAME,
+    SIDEBAR_UNASSIGNED_SECTION_ID,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
 from .domain import DesiredState
 from .filesystem import is_regular_directory, is_regular_file, read_json_file, write_bytes_atomic
 from .local_state import normalize_custom_agent, normalize_custom_provider
-from .openbot_files import read_custom_agents, read_custom_providers, read_vault_record
+from .openbot_files import (
+    is_uuid_v4,
+    read_custom_agents,
+    read_custom_providers,
+    read_vault_record,
+    sidebar_folder_tree_order,
+    validate_sidebar_layout_payload,
+)
 from .safe_storage import SafeStorageResolver
 
 
@@ -219,38 +228,125 @@ def _write_sidebar_layout(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    channel_ids: dict[str, str],
 ) -> None:
     path = data_dir / SIDEBAR_LAYOUT_FILENAME
     existing = _read_existing_dict(path, SIDEBAR_LAYOUT_FILENAME)
-    existing_section_ids: dict[str, str] = {}
+    existing_valid = existing is not None and not validate_sidebar_layout_payload(existing)
     prev_revision = 0
-    if existing and existing.get("version") in (1, 2):
+    if existing is not None:
         raw_rev = existing.get("revision")
-        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0:
             prev_revision = raw_rev
-        for sec in existing.get("sections", []):
-            if isinstance(sec, dict) and isinstance(sec.get("name"), str) and isinstance(sec.get("id"), str):
-                existing_section_ids[sec["name"]] = sec["id"]
+
+    existing_section_ids_by_folded_name: dict[str, str] = {}
+    if existing is not None and isinstance(existing.get("sections"), list):
+        for sec in existing["sections"]:
+            if not isinstance(sec, dict):
+                continue
+            raw_id = sec.get("id")
+            raw_name = sec.get("name")
+            if is_uuid_v4(raw_id) and isinstance(raw_name, str) and raw_name:
+                folded = unicodedata.normalize("NFC", raw_name).casefold()
+                existing_section_ids_by_folded_name.setdefault(folded, raw_id)
+
+    desired_sections = sorted(
+        (
+            sec
+            for sec in desired.settings.get("sidebarSections", [])
+            if isinstance(sec, dict)
+        ),
+        key=lambda sec: unicodedata.normalize("NFC", str(sec["name"])),
+    )
+
+    section_id_by_name: dict[str, str] = {}
+    used_section_ids: set[str] = set()
+    for raw_section in desired_sections:
+        sec_name = unicodedata.normalize("NFC", str(raw_section["name"]))
+        candidate_id = existing_section_ids_by_folded_name.get(sec_name.casefold())
+        if candidate_id is None or candidate_id in used_section_ids:
+            candidate_id = str(uuid.uuid4())
+            while candidate_id in used_section_ids:
+                candidate_id = str(uuid.uuid4())
+        used_section_ids.add(candidate_id)
+        section_id_by_name[sec_name] = candidate_id
 
     sections_out: list[dict[str, str]] = []
-    order_out: list[str] = []
+    parent_by_id: dict[str, str] = {}
     assignments_out: dict[str, str] = {}
-    agent_order_out: list[str] = []
-    for raw_section in desired.settings.get("sidebarSections", []):
-        sec_name = str(raw_section["name"])
-        sec_id = existing_section_ids.get(sec_name) or f"section-{uuid.uuid4()}"
-        sections_out.append({"id": sec_id, "name": sec_name})
-        order_out.append(sec_id)
+    for raw_section in desired_sections:
+        sec_name = unicodedata.normalize("NFC", str(raw_section["name"]))
+        sec_id = section_id_by_name[sec_name]
+        entry: dict[str, str] = {"id": sec_id, "name": sec_name}
+        raw_parent = raw_section.get("parent")
+        if isinstance(raw_parent, str) and raw_parent:
+            parent_name = unicodedata.normalize("NFC", raw_parent)
+            parent_id = section_id_by_name[parent_name]
+            entry["parentId"] = parent_id
+            parent_by_id[sec_id] = parent_id
+        sections_out.append(entry)
         for ak in raw_section.get("agentKeys", []):
-            aid = agent_ids[str(ak)]
-            if aid not in assignments_out:
-                assignments_out[aid] = sec_id
-                agent_order_out.append(aid)
+            assignments_out[agent_ids[str(ak)]] = sec_id
+        for ck in raw_section.get("channelKeys", []):
+            assignments_out[channel_ids[str(ck)]] = sec_id
+
+    expected_order_ids = {
+        SIDEBAR_PEOPLE_SECTION_ID,
+        SIDEBAR_UNASSIGNED_SECTION_ID,
+        *section_id_by_name.values(),
+    }
+    surviving_order: list[str] = []
+    seen_order: set[str] = set()
+    if existing is not None and isinstance(existing.get("order"), list):
+        for raw_id in existing["order"]:
+            if (
+                isinstance(raw_id, str)
+                and raw_id in expected_order_ids
+                and raw_id not in seen_order
+            ):
+                seen_order.add(raw_id)
+                surviving_order.append(raw_id)
+
+    missing_builtins = [
+        builtin_id
+        for builtin_id in (SIDEBAR_PEOPLE_SECTION_ID, SIDEBAR_UNASSIGNED_SECTION_ID)
+        if builtin_id not in seen_order
+    ]
+    new_section_ids = [
+        sec["id"]
+        for sec in sections_out
+        if sec["id"] not in seen_order
+    ]
+    order_out = sidebar_folder_tree_order(
+        [*missing_builtins, *surviving_order, *new_section_ids],
+        parent_by_id,
+    )
+
+    valid_chat_ids = set(agent_ids.values()) | set(channel_ids.values())
+    agent_order_out: list[str] = []
+    seen_chat_ids: set[str] = set()
+    if existing is not None and isinstance(existing.get("agentOrder"), list):
+        for raw_chat_id in existing["agentOrder"]:
+            if (
+                isinstance(raw_chat_id, str)
+                and raw_chat_id in valid_chat_ids
+                and raw_chat_id not in seen_chat_ids
+            ):
+                seen_chat_ids.add(raw_chat_id)
+                agent_order_out.append(raw_chat_id)
+
+    if existing is None and not sections_out:
+        return
 
     if (
-        existing
-        and existing.get("version") == 2
-        and existing.get("sections") == sections_out
+        existing_valid
+        and existing is not None
+        and {
+            sec["id"]: sec
+            for sec in existing["sections"]
+            if isinstance(sec, dict) and isinstance(sec.get("id"), str)
+        }
+        == {sec["id"]: sec for sec in sections_out}
         and existing.get("order") == order_out
         and existing.get("agentAssignments") == assignments_out
         and existing.get("agentOrder") == agent_order_out
@@ -267,6 +363,7 @@ def _write_sidebar_layout(
             "agentAssignments": assignments_out,
             "agentOrder": agent_order_out,
         },
+        mode=0o600,
     )
 
 
@@ -584,6 +681,7 @@ def apply_files_changes(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    channel_ids: dict[str, str],
     mcp_ids: dict[str, str],
     storage: SafeStorageResolver,
 ) -> None:
@@ -592,7 +690,7 @@ def apply_files_changes(
     _write_notification_levels(data_dir, desired, agent_ids)
     _write_approval_automation(data_dir, desired, agent_ids)
     _write_sidebar_pins(data_dir, desired, agent_ids)
-    _write_sidebar_layout(data_dir, desired, agent_ids)
+    _write_sidebar_layout(data_dir, desired, agent_ids, channel_ids)
     _write_custom_providers(data_dir, desired, storage)
     _write_custom_agents(data_dir, desired, storage)
     _write_vault(data_dir, desired, agent_ids, storage)

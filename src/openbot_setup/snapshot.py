@@ -19,7 +19,7 @@ from .constants import (
 from .domain import ResourceBinding, is_valid_agent_key
 from .errors import ExportError, OpenBotSetupError
 from .openbot_db import OpenBotDatabaseSnapshot
-from .openbot_files import OpenBotFilesSnapshot
+from .openbot_files import OpenBotFilesSnapshot, resolve_sidebar_folder_parents
 from .instructions import read_workspace_instructions
 from .skills import discover_workspace_skill_dirs, skill_tree_manifest
 
@@ -515,29 +515,43 @@ def _build_settings(
     db: OpenBotDatabaseSnapshot,
     files: OpenBotFilesSnapshot,
     agent_keys: dict[str, str],
+    channel_keys: dict[str, str],
     routine_keys: set[str],
 ) -> dict[str, Any]:
-    order = [
-        *files.sidebar_agent_order,
-        *[
-            aid
-            for aid in files.sidebar_agent_assignments
-            if aid not in files.sidebar_agent_order
-        ],
-    ]
-    sidebar_sections = [
-        {
-            "name": section["name"],
-            "agentKeys": [
-                agent_keys[aid]
-                for aid in order
-                if aid in agent_keys
-                and files.sidebar_agent_assignments.get(aid) == section.get("id")
-            ],
-        }
-        for section in files.sidebar_sections
-        if isinstance(section.get("name"), str)
-    ]
+    section_name_by_id: dict[str, str] = {}
+    for section in files.sidebar_sections:
+        sec_id = section.get("id")
+        sec_name = section.get("name")
+        if (
+            isinstance(sec_id, str)
+            and sec_id
+            and sec_id not in section_name_by_id
+            and isinstance(sec_name, str)
+        ):
+            section_name_by_id[sec_id] = unicodedata.normalize("NFC", sec_name)
+
+    parent_by_section_id = resolve_sidebar_folder_parents(
+        files.sidebar_sections,
+        files.sidebar_section_order,
+    )
+    agents_by_section: dict[str, list[str]] = {}
+    channels_by_section: dict[str, list[str]] = {}
+    for chat_id, sec_id in files.sidebar_agent_assignments.items():
+        if chat_id in agent_keys:
+            agents_by_section.setdefault(sec_id, []).append(agent_keys[chat_id])
+        elif chat_id in channel_keys:
+            channels_by_section.setdefault(sec_id, []).append(channel_keys[chat_id])
+
+    sidebar_sections: list[dict[str, Any]] = []
+    for sec_id, sec_name in section_name_by_id.items():
+        entry: dict[str, Any] = {"name": sec_name}
+        parent_id = parent_by_section_id.get(sec_id)
+        if parent_id is not None and parent_id in section_name_by_id:
+            entry["parent"] = section_name_by_id[parent_id]
+        entry["agentKeys"] = sorted(set(agents_by_section.get(sec_id, ())))
+        entry["channelKeys"] = sorted(set(channels_by_section.get(sec_id, ())))
+        sidebar_sections.append(entry)
+    sidebar_sections.sort(key=lambda item: str(item["name"]))
 
     routine_flows = sorted(
         (
@@ -683,7 +697,7 @@ def build_export_snapshot(
     )
     mcp = _build_mcp(db, files)
     workflows, ordered_workflow_ids = _build_workflows(db, agent_keys, channel_keys)
-    settings = _build_settings(db, files, agent_keys, routine_keys)
+    settings = _build_settings(db, files, agent_keys, channel_keys, routine_keys)
     server = copy.deepcopy(files.server_preferences)
     vault = _build_vault_snapshot(files, agent_keys)
     bindings = _snapshot_bindings(

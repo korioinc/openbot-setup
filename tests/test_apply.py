@@ -27,12 +27,26 @@ from openbot_setup.constants import (
     OPENBOT_DB_FILENAME,
     RUN_MARKER_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
+    SIDEBAR_IDENTIFIER_LIMIT,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_MAX_FOLDER_DEPTH,
+    SIDEBAR_PEOPLE_SECTION_ID,
+    SIDEBAR_SECTIONS_LIMIT,
+    SIDEBAR_SECTION_NAME_LIMIT,
+    SIDEBAR_UNASSIGNED_SECTION_ID,
     VAULT_FILENAME,
 )
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.openbot_db_writer import check_openbot_not_running
-from openbot_setup.openbot_files import read_vault_record
+from openbot_setup.openbot_files import (
+    is_uuid_v4,
+    read_vault_record,
+    resolve_sidebar_folder_parents,
+    sidebar_folder_ancestors,
+    sidebar_folder_tree_order,
+    validate_sidebar_layout_payload,
+)
 from openbot_setup.planning import plan_openbot
 from openbot_setup.safe_storage import SafeStorageResolver, encrypt_obk1_base64
 from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
@@ -2010,3 +2024,381 @@ class ApplyTests(unittest.TestCase):
                 self.assertEqual([c["key"] for c in fresh_channels], sorted(c["key"] for c in fresh_channels))
                 fresh_post = plan_openbot(config_dir=roundtrip_dir, openbot_data_dir=data_dir, vault_key=password)
                 self.assertEqual(fresh_post.operations, (), f"fresh step={step}: {fresh_post.operations}")
+
+    def _assert_valid_openbot_sidebar_layout_file(self, data_dir: Path) -> dict[str, Any]:
+        layout_path = data_dir / SIDEBAR_LAYOUT_FILENAME
+        self.assertTrue(layout_path.is_file())
+        self.assertEqual(stat.S_IMODE(layout_path.stat().st_mode), 0o600)
+        parsed = json.loads(layout_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(validate_sidebar_layout_payload(parsed), ())
+        self.assertEqual(parsed.get("version"), 2)
+        self.assertNotIsInstance(parsed.get("version"), bool)
+        revision = parsed.get("revision")
+        self.assertIsInstance(revision, int)
+        self.assertNotIsInstance(revision, bool)
+        self.assertGreaterEqual(revision, 0)
+
+        sections = parsed["sections"]
+        self.assertLessEqual(len(sections), SIDEBAR_SECTIONS_LIMIT)
+        seen_ids: set[str] = set()
+        seen_names: set[str] = set()
+        for sec in sections:
+            sid = sec["id"]
+            name = sec["name"]
+            self.assertTrue(is_uuid_v4(sid), f"invalid section UUID v4: {sid!r}")
+            self.assertNotIn(sid, seen_ids)
+            seen_ids.add(sid)
+            self.assertEqual(name, name.strip())
+            self.assertTrue(name)
+            self.assertLessEqual(len(name), SIDEBAR_SECTION_NAME_LIMIT)
+            self.assertNotIn(name.casefold(), seen_names)
+            seen_names.add(name.casefold())
+            if "parentId" in sec:
+                self.assertIsInstance(sec["parentId"], str)
+
+        order = parsed["order"]
+        self.assertEqual(
+            set(order),
+            {SIDEBAR_PEOPLE_SECTION_ID, SIDEBAR_UNASSIGNED_SECTION_ID, *seen_ids},
+        )
+        self.assertEqual(len(order), len(set(order)))
+        resolved_parents = resolve_sidebar_folder_parents(sections, order)
+        for sec in sections:
+            if "parentId" in sec:
+                self.assertEqual(resolved_parents.get(sec["id"]), sec["parentId"])
+            self.assertLess(
+                len(sidebar_folder_ancestors(resolved_parents, sec["id"])),
+                SIDEBAR_MAX_FOLDER_DEPTH,
+            )
+        self.assertEqual(order, sidebar_folder_tree_order(order, resolved_parents))
+
+        assignments = parsed["agentAssignments"]
+        for chat_id, sec_id in assignments.items():
+            self.assertTrue(chat_id)
+            self.assertLessEqual(len(chat_id), SIDEBAR_IDENTIFIER_LIMIT)
+            self.assertIn(sec_id, seen_ids)
+
+        agent_order = parsed["agentOrder"]
+        self.assertEqual(len(agent_order), len(set(agent_order)))
+        for chat_id in agent_order:
+            self.assertTrue(chat_id)
+            self.assertLessEqual(len(chat_id), SIDEBAR_IDENTIFIER_LIMIT)
+        return parsed
+
+    def test_sidebar_layout_lifecycle_nested_channels_repair_and_order_preservation(self) -> None:
+        password = "sidebar-lifecycle-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            layout_path = data_dir / SIDEBAR_LAYOUT_FILENAME
+            settings_path = cfg_dir / "settings.json"
+
+            layout_path.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "revision": 3,
+                        "sections": [{"id": "section-legacy", "name": "Core"}],
+                        "order": ["section-legacy"],
+                        "agentAssignments": {"agent-a": "section-legacy"},
+                        "agentOrder": ["agent-a"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repair_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual([(op.resource_type, op.key) for op in repair_plan.operations], [("settings", "settings")])
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            repaired = self._assert_valid_openbot_sidebar_layout_file(data_dir)
+            self.assertEqual(repaired["revision"], 4)
+            core_id = repaired["sections"][0]["id"]
+            self.assertNotEqual(core_id, "section-legacy")
+            self.assertEqual(repaired["order"], ["people", "unassigned", core_id])
+            self.assertEqual(repaired["agentAssignments"], {"agent-a": core_id})
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            settings["sidebarSections"] = [
+                {"name": "Level2", "parent": "Level1", "agentKeys": ["agent-b"], "channelKeys": ["ch-1"]},
+                {"name": "Level1", "parent": "Level0", "agentKeys": [], "channelKeys": []},
+                {"name": "Level0", "agentKeys": ["agent-a"], "channelKeys": []},
+            ]
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            nested = self._assert_valid_openbot_sidebar_layout_file(data_dir)
+            sec_by_name = {sec["name"]: sec for sec in nested["sections"]}
+            self.assertNotIn("parentId", sec_by_name["Level0"])
+            self.assertEqual(sec_by_name["Level1"]["parentId"], sec_by_name["Level0"]["id"])
+            self.assertEqual(sec_by_name["Level2"]["parentId"], sec_by_name["Level1"]["id"])
+            self.assertEqual(
+                nested["order"],
+                ["people", "unassigned", sec_by_name["Level0"]["id"], sec_by_name["Level1"]["id"], sec_by_name["Level2"]["id"]],
+            )
+            self.assertEqual(
+                nested["agentAssignments"],
+                {
+                    "agent-a": sec_by_name["Level0"]["id"],
+                    "agent-b": sec_by_name["Level2"]["id"],
+                    "ch-1": sec_by_name["Level2"]["id"],
+                },
+            )
+
+            custom_order = [
+                "unassigned",
+                sec_by_name["Level0"]["id"],
+                sec_by_name["Level1"]["id"],
+                sec_by_name["Level2"]["id"],
+                "people",
+            ]
+            custom_agent_order = ["ch-1", "agent-b", "agent-a"]
+            nested_reordered = {
+                **nested,
+                "order": custom_order,
+                "agentOrder": custom_agent_order,
+            }
+            layout_path.write_text(json.dumps(nested_reordered), encoding="utf-8")
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["title"] = "Updated Title"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            after_unrelated = self._assert_valid_openbot_sidebar_layout_file(data_dir)
+            self.assertEqual(after_unrelated["revision"], nested["revision"])
+            self.assertEqual(after_unrelated["order"], custom_order)
+            self.assertEqual(after_unrelated["agentOrder"], custom_agent_order)
+
+            settings["sidebarSections"] = [
+                {"name": "Level2", "agentKeys": ["agent-b"], "channelKeys": ["ch-1"]},
+                {"name": "Level0", "agentKeys": ["agent-a"], "channelKeys": []},
+            ]
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            reparented = self._assert_valid_openbot_sidebar_layout_file(data_dir)
+            rep_by_name = {sec["name"]: sec for sec in reparented["sections"]}
+            self.assertEqual(set(rep_by_name), {"Level0", "Level2"})
+            self.assertNotIn("parentId", rep_by_name["Level2"])
+            self.assertEqual(
+                reparented["order"],
+                ["unassigned", rep_by_name["Level0"]["id"], rep_by_name["Level2"]["id"], "people"],
+            )
+            self.assertEqual(reparented["agentOrder"], custom_agent_order)
+
+            rt_dir = root / "rt-cfg"
+            rt_dir.mkdir()
+            export_openbot(output_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password)
+            rt_settings = json.loads((rt_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                rt_settings["sidebarSections"],
+                [
+                    {"name": "Level0", "agentKeys": ["agent-a"], "channelKeys": []},
+                    {"name": "Level2", "agentKeys": ["agent-b"], "channelKeys": ["ch-1"]},
+                ],
+            )
+
+            fresh_data = root / "fresh-openbot-data"
+            fresh_data.mkdir()
+            create_empty_v73_db(fresh_data / OPENBOT_DB_FILENAME)
+            fresh_cfg = root / "fresh-cfg"
+            shutil.copytree(cfg_dir, fresh_cfg, ignore=shutil.ignore_patterns(".cache"))
+            fresh_settings = json.loads((fresh_cfg / "settings.json").read_text(encoding="utf-8"))
+            fresh_settings["sidebarSections"] = []
+            (fresh_cfg / "settings.json").write_text(json.dumps(fresh_settings, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=fresh_cfg,
+                openbot_data_dir=fresh_data,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertFalse((fresh_data / SIDEBAR_LAYOUT_FILENAME).exists())
+
+    def test_sidebar_layout_property_nested_channels_and_ui_order_convergence(self) -> None:
+        rng = random.Random(20261209)
+        password = "sidebar-prop-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-prop-sidebar"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            base_agent = json.loads((cfg_dir / "agents" / "agent-b" / "metadata.json").read_text(encoding="utf-8"))
+            all_agents = ["alpha", "beta", "gamma", "delta"]
+            all_channels = ["ch-alpha", "ch-beta", "ch-gamma"]
+
+            for step in range(30):
+                agents_root = cfg_dir / "agents"
+                for d in list(agents_root.iterdir()):
+                    if d.is_dir():
+                        shutil.rmtree(d)
+
+                active_agents = sorted(rng.sample(all_agents, rng.randint(1, len(all_agents))))
+                for ak in active_agents:
+                    agent_dir = agents_root / ak
+                    agent_dir.mkdir()
+                    entry = copy.deepcopy(base_agent)
+                    entry["name"] = f"Agent {ak}"
+                    entry["routines"] = []
+                    entry["oneTimeRoutines"] = []
+                    entry["preferences"] = {"autoApprove": True}
+                    (agent_dir / "metadata.json").write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+
+                active_channels = sorted(rng.sample(all_channels, rng.randint(0, len(all_channels))))
+                channels_payload = [
+                    {
+                        "key": ck,
+                        "name": ck,
+                        "title": "",
+                        "instructions": "",
+                        "members": [active_agents[0]],
+                        "lead": active_agents[0],
+                        "image": None,
+                        "archived": False,
+                        "routines": [],
+                    }
+                    for ck in active_channels
+                ]
+                (cfg_dir / "channels.json").write_text(json.dumps(channels_payload, indent=2) + "\n", encoding="utf-8")
+                (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+                (cfg_dir / "vault.json").write_text(
+                    json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+                n_sections = rng.randint(1, 8)
+                sec_names = [f"Folder-{step}-{i}" for i in range(n_sections)]
+                depths: dict[str, int] = {}
+                sections_spec: list[dict[str, Any]] = []
+                for idx, sname in enumerate(sec_names):
+                    eligible_parents = [prev for prev in sec_names[:idx] if depths[prev] < SIDEBAR_MAX_FOLDER_DEPTH - 1]
+                    parent_name = rng.choice(eligible_parents) if eligible_parents and rng.random() < 0.6 else None
+                    depths[sname] = 0 if parent_name is None else depths[parent_name] + 1
+                    spec: dict[str, Any] = {"name": sname, "agentKeys": [], "channelKeys": []}
+                    if parent_name is not None:
+                        spec["parent"] = parent_name
+                    sections_spec.append(spec)
+
+                for ak in active_agents:
+                    if rng.random() < 0.8:
+                        rng.choice(sections_spec)["agentKeys"].append(ak)
+                for ck in active_channels:
+                    if rng.random() < 0.8:
+                        rng.choice(sections_spec)["channelKeys"].append(ck)
+                for spec in sections_spec:
+                    rng.shuffle(spec["agentKeys"])
+                    rng.shuffle(spec["channelKeys"])
+                rng.shuffle(sections_spec)
+
+                settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+                settings["sidebarSections"] = sections_spec
+                settings["routineFlows"] = []
+                settings["routineFlowPositions"] = []
+                (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                stored_layout = self._assert_valid_openbot_sidebar_layout_file(data_dir)
+
+                plan_after = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(plan_after.operations, (), f"step={step}: {plan_after.operations}")
+
+                shuffled_order = list(stored_layout["order"])
+                rng.shuffle(shuffled_order)
+                parents_map = resolve_sidebar_folder_parents(stored_layout["sections"], shuffled_order)
+                valid_reordered_order = sidebar_folder_tree_order(shuffled_order, parents_map)
+                all_chat_ids = list(dict(plan_after.agent_ids).values()) + list(dict(plan_after.channel_ids).values())
+                reordered_agents = rng.sample(all_chat_ids, rng.randint(0, len(all_chat_ids)))
+                (data_dir / SIDEBAR_LAYOUT_FILENAME).write_text(
+                    json.dumps(
+                        {
+                            **stored_layout,
+                            "order": valid_reordered_order,
+                            "agentOrder": reordered_agents,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(data_dir / SIDEBAR_LAYOUT_FILENAME, 0o600)
+
+                plan_after_ui_drag = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(plan_after_ui_drag.operations, (), f"step={step} after ui drag")
+
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                bound_settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+                expected_canonical = sorted(
+                    (
+                        {
+                            "name": s["name"],
+                            **({"parent": s["parent"]} if "parent" in s else {}),
+                            "agentKeys": sorted(s["agentKeys"]),
+                            "channelKeys": sorted(s["channelKeys"]),
+                        }
+                        for s in sections_spec
+                    ),
+                    key=lambda s: s["name"],
+                )
+                self.assertEqual(bound_settings["sidebarSections"], expected_canonical)
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+
+                rt_dir = root / f"rt-sidebar-{step}"
+                rt_dir.mkdir()
+                export_openbot(output_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(
+                    plan_openbot(config_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )

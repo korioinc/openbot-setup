@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openbot_setup.bindings import binding_path
-from openbot_setup.constants import OPENBOT_DB_FILENAME, VAULT_FILENAME
+from openbot_setup.constants import OPENBOT_DB_FILENAME, SIDEBAR_LAYOUT_FILENAME, VAULT_FILENAME
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
 from openbot_setup.local_state import load_desired_state
@@ -418,3 +418,145 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(op.changes[0].after, [])
             rendered = render_plan(plan)
             self.assertIn('~ unscopedApiKeys: ["SHARED_API_KEY"] -> []', rendered)
+
+    def test_sidebar_sections_validation_order_independence_repair_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        self.assertEqual(
+            example_desired.settings["sidebarSections"],
+            [
+                {
+                    "name": "Channels",
+                    "parent": "Engineering",
+                    "agentKeys": [],
+                    "channelKeys": ["code-review", "engineering"],
+                },
+                {
+                    "name": "Engineering",
+                    "agentKeys": ["backend-engineer", "code-reviewer"],
+                    "channelKeys": [],
+                },
+            ],
+        )
+
+        password = "plan-sidebar-sections-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            settings_path = cfg_dir / "settings.json"
+            original_settings_text = settings_path.read_text(encoding="utf-8")
+            layout_path = data_dir / SIDEBAR_LAYOUT_FILENAME
+            original_layout_text = layout_path.read_text(encoding="utf-8")
+
+            no_chan_settings = json.loads(original_settings_text)
+            no_chan_settings["sidebarSections"] = [
+                {"name": "Core", "parent": None, "agentKeys": ["agent-a"]},
+            ]
+            settings_path.write_text(json.dumps(no_chan_settings, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            sec_core = "11111111-1111-4111-8111-111111111111"
+            sec_child = "22222222-2222-4222-8222-222222222222"
+            layout_path.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "revision": 4,
+                        "sections": [
+                            {"id": sec_core, "name": "Core"},
+                            {"id": sec_child, "name": "Rooms", "parentId": sec_core},
+                        ],
+                        "order": ["unassigned", sec_core, sec_child, "people"],
+                        "agentAssignments": {"agent-a": sec_core, "ch-1": sec_child},
+                        "agentOrder": ["ch-1", "agent-a"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            shuffled_settings = json.loads(original_settings_text)
+            shuffled_settings["sidebarSections"] = [
+                {"name": "Core", "agentKeys": ["agent-a"], "channelKeys": []},
+                {"name": "Rooms", "parent": "Core", "agentKeys": [], "channelKeys": ["ch-1"]},
+            ]
+            settings_path.write_text(json.dumps(shuffled_settings, indent=2) + "\n", encoding="utf-8")
+            shuffled_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(shuffled_plan.operations, ())
+            self.assertEqual(shuffled_plan.local_fingerprint, shuffled_plan.remote_fingerprint)
+
+            diff_settings = json.loads(original_settings_text)
+            diff_settings["sidebarSections"] = [
+                {"name": "Beta", "parent": "Core", "agentKeys": ["agent-b"], "channelKeys": []},
+                {"name": "Core", "agentKeys": [], "channelKeys": ["ch-1"]},
+            ]
+            settings_path.write_text(json.dumps(diff_settings, indent=2) + "\n", encoding="utf-8")
+            diff_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            diff_rendered = render_plan(diff_plan)
+            self.assertIn('+ sidebarSections."Beta":', diff_rendered)
+            self.assertIn('- sidebarSections."Rooms":', diff_rendered)
+            self.assertIn('~ sidebarSections."Core".agentKeys: ["agent-a"] -> []', diff_rendered)
+            self.assertIn('~ sidebarSections."Core".channelKeys: [] -> ["ch-1"]', diff_rendered)
+            self.assertNotIn("sha256:", diff_rendered)
+
+            settings_path.write_text(original_settings_text, encoding="utf-8")
+            layout_path.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "revision": 1,
+                        "sections": [{"id": "section-legacy", "name": "Core"}],
+                        "order": ["section-legacy"],
+                        "agentAssignments": {"agent-a": "section-legacy"},
+                        "agentOrder": ["agent-a"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repair_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertNotEqual(repair_plan.local_fingerprint, repair_plan.remote_fingerprint)
+            self.assertEqual(
+                [(op.resource_type, op.key) for op in repair_plan.operations],
+                [("settings", "settings")],
+            )
+            repair_rendered = render_plan(repair_plan)
+            self.assertIn('~ sidebarLayout: "invalid (order,section_ids)" -> "valid"', repair_rendered)
+
+            layout_path.write_text(original_layout_text, encoding="utf-8")
+            invalid_sections_cases = [
+                [{"name": "Bad", "agentKeys": [], "channelKeys": ["missing-ch"]}],
+                [{"name": "Bad", "agentKeys": ["agent-a", "agent-a"]}],
+                [{"name": "A", "agentKeys": ["agent-a"]}, {"name": "B", "agentKeys": ["agent-a"]}],
+                [{"name": "Bad", "channelKeys": ["ch-1", "ch-1"]}],
+                [{"name": "A", "channelKeys": ["ch-1"]}, {"name": "B", "channelKeys": ["ch-1"]}],
+                [{"name": "Child", "parent": "Missing"}],
+                [{"name": "Self", "parent": "Self"}],
+                [{"name": "A", "parent": "B"}, {"name": "B", "parent": "A"}],
+                [
+                    {"name": "L0"},
+                    {"name": "L1", "parent": "L0"},
+                    {"name": "L2", "parent": "L1"},
+                    {"name": "L3", "parent": "L2"},
+                ],
+                [{"name": " LeadingSpace"}],
+                [{"name": "x" * 41}],
+                [{"name": "Core"}, {"name": "core"}],
+                [{"name": f"Sec-{i}"} for i in range(101)],
+            ]
+            for bad_sections in invalid_sections_cases:
+                bad_settings = json.loads(original_settings_text)
+                bad_settings["sidebarSections"] = bad_sections
+                settings_path.write_text(json.dumps(bad_settings, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"failed to reject {bad_sections!r}"):
+                    load_desired_state(cfg_dir)

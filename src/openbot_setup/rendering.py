@@ -92,6 +92,45 @@ def _format_change_lines(change: FieldChange, action: str) -> list[str]:
             for name in sorted(before_set - after_set)
         )
         return lines
+    if (
+        change.field == "sidebarSections"
+        and (change.before is None or isinstance(change.before, list))
+        and (change.after is None or isinstance(change.after, list))
+    ):
+        before_map = {
+            str(item["name"]): item
+            for item in (change.before or [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        after_map = {
+            str(item["name"]): item
+            for item in (change.after or [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        lines = []
+        for sec_name in sorted(set(before_map) | set(after_map)):
+            sec_label = json.dumps(sec_name, ensure_ascii=False)
+            in_before = sec_name in before_map
+            in_after = sec_name in after_map
+            if not in_before:
+                after_val = _format_value(after_map[sec_name], sensitive=False)
+                lines.append(f"      + sidebarSections.{sec_label}: {after_val}")
+            elif not in_after:
+                before_val = _format_value(before_map[sec_name], sensitive=False)
+                lines.append(f"      - sidebarSections.{sec_label}: {before_val}")
+            elif before_map[sec_name] != after_map[sec_name]:
+                b_item = before_map[sec_name]
+                a_item = after_map[sec_name]
+                for sub in ("parent", "agentKeys", "channelKeys"):
+                    b_sub = b_item.get(sub)
+                    a_sub = a_item.get(sub)
+                    if (sub in b_item) != (sub in a_item) or b_sub != a_sub:
+                        before_val = _format_value(b_sub, sensitive=False)
+                        after_val = _format_value(a_sub, sensitive=False)
+                        lines.append(
+                            f"      ~ sidebarSections.{sec_label}.{sub}: {before_val} -> {after_val}"
+                        )
+        return lines
     after = _format_value(change.after, sensitive=change.sensitive)
     if action == "create":
         return [f"      + {change.field}: {after}"]

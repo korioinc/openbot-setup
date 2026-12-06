@@ -41,7 +41,25 @@
     }
   ],
   "customAgents": [],
-  "sidebarSections": [],
+  "sidebarSections": [
+    {
+      "name": "Channels",
+      "parent": "Engineering",
+      "agentKeys": [],
+      "channelKeys": [
+        "code-review",
+        "engineering"
+      ]
+    },
+    {
+      "name": "Engineering",
+      "agentKeys": [
+        "backend-engineer",
+        "code-reviewer"
+      ],
+      "channelKeys": []
+    }
+  ],
   "routineFlows": [],
   "cleared": []
 }

@@ -142,9 +142,9 @@ def _seed_full_openbot_dir(data_dir: Path, encrypt_fn: Callable[[str], str]) -> 
             {
                 "version": 2,
                 "revision": 1,
-                "sections": [{"id": "s1", "name": "Core"}],
-                "order": ["s1"],
-                "agentAssignments": {"agent-a": "s1"},
+                "sections": [{"id": "11111111-1111-4111-8111-111111111111", "name": "Core"}],
+                "order": ["people", "unassigned", "11111111-1111-4111-8111-111111111111"],
+                "agentAssignments": {"agent-a": "11111111-1111-4111-8111-111111111111"},
                 "agentOrder": ["agent-a"],
             }
         ),
@@ -224,7 +224,10 @@ class ExportCliTests(unittest.TestCase):
         settings = json.loads((out_dir / "settings.json").read_text(encoding="utf-8"))
         self.assertNotIn("mcpServers", settings)
         self.assertNotIn("workflows", settings)
-        self.assertEqual(settings["sidebarSections"], [{"name": "Core", "agentKeys": ["agent-a"]}])
+        self.assertEqual(
+            settings["sidebarSections"],
+            [{"name": "Core", "agentKeys": ["agent-a"], "channelKeys": []}],
+        )
         self.assertEqual(settings["customProviders"][0]["needsApiKey"], True)
         self.assertEqual(settings["customProviders"][0]["apiKey"], "provider-api-key")
         self.assertEqual(settings["customProviders"][0]["headers"], [])

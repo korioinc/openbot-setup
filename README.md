@@ -118,7 +118,7 @@ Managed files in the repository directory (see [example/](example/) for a sample
 - `channels.json`
 - `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
 - `server.json`
-- `settings.json`
+- `settings.json` (`sidebarSections` supports nested folders via `parent` plus `agentKeys` and `channelKeys`)
 - `vault.json`
 - `workflows.json`
 - `skills/`

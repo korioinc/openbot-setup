@@ -229,7 +229,7 @@ def apply_openbot(
         plan,
         agents_root=agents_root,
     )
-    apply_files_changes(resolved_data_dir, desired, agent_ids, mcp_ids, storage)
+    apply_files_changes(resolved_data_dir, desired, agent_ids, channel_ids, mcp_ids, storage)
 
     db_after = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     workspace_by_id = {
