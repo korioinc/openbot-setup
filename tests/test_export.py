@@ -196,10 +196,8 @@ class ExportCliTests(unittest.TestCase):
         self.assertFalse((agents_dir / "agent-a" / AGENT_INSTRUCTIONS_FILENAME).exists())
         self.assertFalse((agents_dir / "agent-b" / AGENT_INSTRUCTIONS_FILENAME).exists())
         self.assertNotIn("memories", agent_a)
-        self.assertEqual(agent_a["skills"], [".cache/agent-a/skills/sample-skill"])
-        self.assertTrue(
-            (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "sample-skill" / "SKILL.md").is_file()
-        )
+        self.assertEqual(agent_a["skills"], [])
+        self.assertFalse((out_dir / "skills" / ".cache").exists())
         self.assertEqual(agent_a["preferences"]["apiKeyNames"], ["AGENT_A_KEY"])
         self.assertTrue(agent_a["preferences"]["pinned"])
 
@@ -381,7 +379,7 @@ class ExportCliTests(unittest.TestCase):
             self.assertIn("belongs to OpenBot directory", res.stderr)
             self.assertFalse((out_dir / AGENTS_DIRNAME).exists())
 
-    def test_export_uses_plain_slug_for_shared_skills_and_caches_unshared_only(self) -> None:
+    def test_export_includes_shared_skills_and_ignores_unshared_and_locked_skills(self) -> None:
         password = "skills-export-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -389,14 +387,28 @@ class ExportCliTests(unittest.TestCase):
             data_dir.mkdir()
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
-            ws_shared = data_dir / "workspaces" / "agent-a" / ".agents" / "skills" / "shared-tool"
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_shared = ws_a / ".agents" / "skills" / "shared-tool"
             ws_shared.mkdir(parents=True)
             (ws_shared / "SKILL.md").write_text("# workspace copy\n", encoding="utf-8")
+
+            ws_locked = ws_a / ".agents" / "skills" / "x-research"
+            ws_locked.mkdir(parents=True)
+            (ws_locked / "SKILL.md").write_text("# openbot installed\n", encoding="utf-8")
+            (ws_a / ".openbot").mkdir(parents=True)
+            (ws_a / ".openbot" / "skills-lock.json").write_text(
+                json.dumps({"version": 1, "skills": {"id-x": {"slug": "x-research"}}}),
+                encoding="utf-8",
+            )
 
             out_dir = root / "repo-export"
             shared_skill = out_dir / "skills" / "category-a" / "shared-tool"
             shared_skill.mkdir(parents=True)
             (shared_skill / "SKILL.md").write_text("# library copy\n", encoding="utf-8")
+
+            locked_named_shared = out_dir / "skills" / "category-a" / "x-research"
+            locked_named_shared.mkdir(parents=True)
+            (locked_named_shared / "SKILL.md").write_text("# shared x-research\n", encoding="utf-8")
 
             res = self._run_cli(
                 ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
@@ -408,19 +420,27 @@ class ExportCliTests(unittest.TestCase):
             agent_a = json.loads(
                 (out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
             )
-            self.assertEqual(
-                agent_a["skills"],
-                ["shared-tool", ".cache/agent-a/skills/sample-skill"],
-            )
+            self.assertEqual(agent_a["skills"], ["shared-tool"])
             self.assertEqual(
                 (shared_skill / "SKILL.md").read_text(encoding="utf-8"),
                 "# library copy\n",
             )
-            self.assertFalse(
-                (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "shared-tool").exists()
+            self.assertFalse((out_dir / "skills" / ".cache").exists())
+
+            shared_copy = out_dir / "skills" / "category-a" / "shared-tool" / "SKILL.md"
+            (ws_shared / "SKILL.md").write_text(
+                shared_copy.read_text(encoding="utf-8"),
+                encoding="utf-8",
             )
-            self.assertTrue(
-                (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "sample-skill" / "SKILL.md").is_file()
+            ws_shared_claude = ws_a / ".claude" / "skills" / "shared-tool"
+            ws_shared_claude.mkdir(parents=True)
+            (ws_shared_claude / "SKILL.md").write_text(
+                shared_copy.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
             )
 
     def test_export_writes_optional_agents_md_and_removes_when_deleted_or_emptied(self) -> None:

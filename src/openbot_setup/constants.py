@@ -65,8 +65,9 @@ MANAGED_SKILL_FOLDERS = (
 )
 SKILL_OWNERSHIP_MARKER = ".openbot-managed.json"
 SKILLS_DIRNAME = "skills"
-SKILLS_CACHE_DIRNAME = ".cache"
-SKILL_CACHED_PREFIX = ".cache/"
+OPENBOT_METADATA_DIRNAME = ".openbot"
+SKILLS_LOCK_FILENAME = "skills-lock.json"
+SKILLS_DISABLED_DIRNAME = "skills-disabled"
 
 SAFE_STORAGE_SERVICE = "OpenBot Safe Storage"
 SAFE_STORAGE_ACCOUNT = "OpenBot"

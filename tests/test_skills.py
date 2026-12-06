@@ -12,16 +12,23 @@ from pathlib import Path
 
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import load_binding_state
-from openbot_setup.constants import (
-    OPENBOT_DB_FILENAME,
-    SKILL_OWNERSHIP_MARKER,
-)
-from openbot_setup.errors import ExportError, PlanError
+from openbot_setup.constants import SKILL_OWNERSHIP_MARKER
+from openbot_setup.errors import ApplyError, ExportError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
-from openbot_setup.rendering import render_plan
-from openbot_setup.skills import index_shared_skills
+from openbot_setup.skills import (
+    discover_workspace_skill_dirs,
+    index_shared_skills,
+    sync_agent_workspace_skills,
+)
 from test_export import _encrypt_host_secret, _seed_full_openbot_dir
+
+
+def _write_skill(root: Path, slug: str, content: str) -> Path:
+    skill_dir = root / slug
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+    return skill_dir
 
 
 class SkillsLifecycleTests(unittest.TestCase):
@@ -63,14 +70,44 @@ class SkillsLifecycleTests(unittest.TestCase):
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_a = data_dir / "workspaces" / "agent-a"
-            builtin_dir = ws_a / ".agents" / "skills" / "openbot-data"
-            builtin_dir.mkdir(parents=True)
-            (builtin_dir / SKILL_OWNERSHIP_MARKER).write_text('{"managed":true}\n', encoding="utf-8")
-            (builtin_dir / "SKILL.md").write_text("# builtin\n", encoding="utf-8")
+            for folder in (".agents/skills", ".claude/skills"):
+                builtin_dir = ws_a / folder / "openbot-data"
+                builtin_dir.mkdir(parents=True, exist_ok=True)
+                (builtin_dir / SKILL_OWNERSHIP_MARKER).write_text('{"managed":true}\n', encoding="utf-8")
+                (builtin_dir / "SKILL.md").write_text("# builtin\n", encoding="utf-8")
+                for slug in ("x-research", "pack-main", "pack-sub"):
+                    _write_skill(ws_a / folder, slug, f"# {slug} openbot\n")
+            _write_skill(ws_a / ".claude" / "skills", "sample-skill", "# sample-skill\n")
+
+            lock_file = ws_a / ".openbot" / "skills-lock.json"
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_bytes = (
+                json.dumps(
+                    {
+                        "version": 1,
+                        "skills": {
+                            "id-x": {"skillId": "id-x", "slug": "x-research"},
+                            "id-pack": {
+                                "skillId": "id-pack",
+                                "slug": "pack-main",
+                                "folders": ["pack-sub"],
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
+            lock_file.write_bytes(lock_bytes)
 
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse((cfg_dir / "skills" / ".cache").exists())
+
+            meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(agent_a["skills"], [])
 
             lib_skill = cfg_dir / "skills" / "category-a" / "shared-tool"
             (lib_skill / "scripts").mkdir(parents=True)
@@ -80,9 +117,7 @@ class SkillsLifecycleTests(unittest.TestCase):
             if os.name == "posix":
                 os.chmod(script_path, 0o755)
 
-            meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
-            agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-            agent_a["skills"].insert(0, "shared-tool")
+            agent_a["skills"] = ["shared-tool"]
             meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
 
             p1 = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
@@ -130,13 +165,27 @@ class SkillsLifecycleTests(unittest.TestCase):
                 (ws_a / ".claude" / "skills" / "shared-tool" / "SKILL.md").read_text(encoding="utf-8"),
                 "# shared-tool v2\n",
             )
+
+            for folder in (".agents/skills", ".claude/skills"):
+                (ws_a / folder / "x-research" / "SKILL.md").write_text("# customized x-research\n", encoding="utf-8")
+            (ws_a / ".agents" / "skills" / "sample-skill" / "SKILL.md").write_text(
+                "# customized sample-skill\n",
+                encoding="utf-8",
+            )
             self.assertEqual(
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                 (),
             )
 
+            disabled_shared = ws_a / ".openbot" / "skills-disabled" / "shared-tool"
+            disabled_shared.mkdir(parents=True)
+            (disabled_shared / "SKILL.md").write_text("# disabled managed\n", encoding="utf-8")
+            disabled_x = ws_a / ".openbot" / "skills-disabled" / "x-research"
+            disabled_x.mkdir(parents=True)
+            (disabled_x / "SKILL.md").write_text("# disabled openbot\n", encoding="utf-8")
+
             agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-            agent_a["skills"] = [".cache/agent-a/skills/sample-skill"]
+            agent_a["skills"] = []
             meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
             (lib_skill / "scripts" / "check.sh").unlink()
             (lib_skill / "scripts").rmdir()
@@ -156,7 +205,11 @@ class SkillsLifecycleTests(unittest.TestCase):
             )
             self.assertFalse((ws_a / ".agents" / "skills" / "shared-tool").exists())
             self.assertFalse((ws_a / ".claude" / "skills" / "shared-tool").exists())
-            self.assertTrue((ws_a / ".agents" / "skills" / "sample-skill" / "SKILL.md").is_file())
+            self.assertFalse(disabled_shared.exists())
+            self.assertTrue(disabled_x.is_dir())
+            self.assertEqual(lock_file.read_bytes(), lock_bytes)
+            for slug in ("openbot-data", "x-research", "pack-main", "pack-sub", "sample-skill"):
+                self.assertTrue((ws_a / ".agents" / "skills" / slug / "SKILL.md").is_file())
             self.assertTrue((ws_a / ".agents" / "skills" / "openbot-data" / SKILL_OWNERSHIP_MARKER).is_file())
             self.assertEqual(
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
@@ -165,122 +218,195 @@ class SkillsLifecycleTests(unittest.TestCase):
             _, managed_after = load_binding_state(cfg_dir, data_dir)
             self.assertEqual(managed_after, {})
 
-    def test_missing_local_cache_converges_and_missing_library_or_builtin_collision_fail(self) -> None:
-        password = "skills-errors-pw"
+    def test_skill_reference_validation_rejects_legacy_cache_missing_and_malformed_refs(self) -> None:
+        password = "skills-validate-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
-
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
 
-            cache_dir = cfg_dir / "skills" / ".cache"
-            for p in sorted(cache_dir.rglob("*"), reverse=True):
-                p.unlink() if p.is_file() else p.rmdir()
-            cache_dir.rmdir()
-            self.assertEqual(
-                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
-                (),
-            )
+            dup_skill = _write_skill(cfg_dir / "skills" / "category-a", "dup-skill", "# dup\n")
+            _ = dup_skill
+            meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            base_agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
+
+            nfd_slug = unicodedata.normalize("NFD", "café")
+            invalid_lists = [
+                [".cache/agent-a/skills/sample-skill"],
+                ["nonexistent-skill"],
+                ["dup-skill", "dup-skill"],
+                [nfd_slug],
+                ["category/sub"],
+                ["category\\sub"],
+                ["."],
+                [".."],
+                [""],
+            ]
+            for bad_skills in invalid_lists:
+                bad_agent = json.loads(json.dumps(base_agent_a))
+                bad_agent["skills"] = bad_skills
+                meta_file.write_text(json.dumps(bad_agent, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=repr(bad_skills)):
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+    def test_builtin_and_skills_lock_collisions_fail_in_plan_and_sync(self) -> None:
+        password = "skills-collision-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            builtin_claude = _write_skill(ws_a / ".claude" / "skills", "openbot-data", "# builtin\n")
+            (builtin_claude / SKILL_OWNERSHIP_MARKER).write_text("{}\n", encoding="utf-8")
+            lib_builtin = _write_skill(cfg_dir / "skills" / "category-b", "openbot-data", "# user override\n")
 
             meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            base_agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
+
+            builtin_agent = json.loads(json.dumps(base_agent_a))
+            builtin_agent["skills"] = ["openbot-data"]
+            meta_file.write_text(json.dumps(builtin_agent, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(PlanError) as builtin_plan_ctx:
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertIn("OpenBot-managed skill", str(builtin_plan_ctx.exception))
+
+            with self.assertRaises(ApplyError) as builtin_apply_ctx:
+                sync_agent_workspace_skills(ws_a, {"openbot-data": lib_builtin}, set())
+            self.assertIn("OpenBot-managed skill", str(builtin_apply_ctx.exception))
+            self.assertFalse((ws_a / ".agents" / "skills" / "openbot-data").exists())
+
+            (ws_a / ".openbot").mkdir(parents=True, exist_ok=True)
+            (ws_a / ".openbot" / "skills-lock.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "skills": {
+                            "id-x": {"slug": "X-Research"},
+                            "id-pack": {"slug": "pack-main", "folders": ["pack-sub"]},
+                            "id-disabled": {"slug": "disabled-locked"},
+                            "id-nfd": {"slug": unicodedata.normalize("NFD", "café")},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _write_skill(ws_a / ".agents" / "skills", "x-research", "# installed\n")
+
+            collision_cases = [
+                ("x-research", _write_skill(cfg_dir / "skills" / "cat", "x-research", "# shared x\n")),
+                ("pack-sub", _write_skill(cfg_dir / "skills" / "cat", "pack-sub", "# shared sub\n")),
+                ("disabled-locked", _write_skill(cfg_dir / "skills" / "cat", "disabled-locked", "# shared dis\n")),
+                (
+                    unicodedata.normalize("NFC", "café"),
+                    _write_skill(
+                        cfg_dir / "skills" / "cat",
+                        unicodedata.normalize("NFC", "café"),
+                        "# shared cafe\n",
+                    ),
+                ),
+            ]
+            for slug, source_dir in collision_cases:
+                agent_payload = json.loads(json.dumps(base_agent_a))
+                agent_payload["skills"] = [slug]
+                meta_file.write_text(json.dumps(agent_payload, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=slug) as lock_plan_ctx:
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertIn("OpenBot-installed skill", str(lock_plan_ctx.exception))
+
+                with self.assertRaises(ApplyError, msg=slug) as lock_apply_ctx:
+                    sync_agent_workspace_skills(ws_a, {slug: source_dir}, set())
+                self.assertIn("OpenBot-installed skill", str(lock_apply_ctx.exception))
+                self.assertFalse((ws_a / ".claude" / "skills" / slug).exists())
+
+            extra_shared = _write_skill(cfg_dir / "skills" / "cat", "clean-extra", "# clean\n")
+            with self.assertRaises(ApplyError):
+                sync_agent_workspace_skills(
+                    ws_a,
+                    {"clean-extra": extra_shared, "x-research": collision_cases[0][1]},
+                    set(),
+                )
+            self.assertFalse((ws_a / ".agents" / "skills" / "clean-extra").exists())
+            self.assertFalse((ws_a / ".claude" / "skills" / "clean-extra").exists())
+
+    def test_corrupt_or_symlink_skills_lock_fails_across_plan_apply_and_export(self) -> None:
+        password = "skills-lock-err-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            shared_tool = _write_skill(cfg_dir / "skills" / "cat", "shared-tool", "# shared\n")
+            meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
             agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-            agent_a["skills"] = ["nonexistent-skill"]
+            agent_a["skills"] = ["shared-tool"]
             meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
+
+            outside = root / "outside-lock.json"
+            outside.write_text('{"version":1,"skills":{}}', encoding="utf-8")
+            outside_dir = root / "outside-meta"
+            outside_dir.mkdir()
+
+            meta_dir = ws_a / ".openbot"
+            meta_dir.symlink_to(outside_dir)
             with self.assertRaises(PlanError):
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            with self.assertRaises(ApplyError):
+                sync_agent_workspace_skills(ws_a, {"shared-tool": shared_tool}, set())
+            with self.assertRaises(ExportError):
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
 
-            ws_a = data_dir / "workspaces" / "agent-a"
-            builtin = ws_a / ".agents" / "skills" / "openbot-data"
-            builtin.mkdir(parents=True)
-            (builtin / SKILL_OWNERSHIP_MARKER).write_text("{}\n", encoding="utf-8")
-            (builtin / "SKILL.md").write_text("# builtin\n", encoding="utf-8")
-            lib_dup = cfg_dir / "skills" / "category-b" / "openbot-data"
-            lib_dup.mkdir(parents=True)
-            (lib_dup / "SKILL.md").write_text("# user override\n", encoding="utf-8")
-            agent_a["skills"] = ["openbot-data"]
-            meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
-            with self.assertRaises(PlanError) as collision_ctx:
+            meta_dir.unlink()
+            meta_dir.mkdir()
+            lock_file = meta_dir / "skills-lock.json"
+            lock_file.symlink_to(outside)
+            with self.assertRaises(PlanError):
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertIn("OpenBot-managed skill", str(collision_ctx.exception))
+            with self.assertRaises(ApplyError):
+                sync_agent_workspace_skills(ws_a, {"shared-tool": shared_tool}, set())
+            with self.assertRaises(ExportError):
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
 
-    def test_cached_skill_removal_deletes_workspace_and_prunes_lockfile(self) -> None:
-        password = "cached-remove-pw"
+            lock_file.unlink()
+            for bad_content in ("{not json", '{"version":1}', '{"version":1,"skills":[]}'):
+                lock_file.write_text(bad_content, encoding="utf-8")
+                with self.assertRaises(PlanError, msg=bad_content):
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                with self.assertRaises(ApplyError, msg=bad_content):
+                    sync_agent_workspace_skills(ws_a, {"shared-tool": shared_tool}, set())
+                with self.assertRaises(ExportError, msg=bad_content):
+                    export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+    def test_previously_managed_skill_adopted_by_skills_lock_is_not_deleted(self) -> None:
+        password = "skills-adopted-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "openbot-data"
             data_dir.mkdir()
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
-
-            ws_a = data_dir / "workspaces" / "agent-a"
-            for slug in ("sample-skill", "legacy-skill", "pack-main", "pack-main-sub"):
-                for folder in (".agents/skills", ".claude/skills"):
-                    d = ws_a / folder / slug
-                    d.mkdir(parents=True, exist_ok=True)
-                    (d / "SKILL.md").write_text(f"# {slug}\n", encoding="utf-8")
-
-            for folder in (".agents/skills", ".claude/skills"):
-                builtin = ws_a / folder / "openbot-data"
-                builtin.mkdir(parents=True, exist_ok=True)
-                (builtin / SKILL_OWNERSHIP_MARKER).write_text('{"managed":true}\n', encoding="utf-8")
-                (builtin / "SKILL.md").write_text("# builtin\n", encoding="utf-8")
-
-            disabled_legacy = ws_a / ".openbot" / "skills-disabled" / "legacy-skill"
-            disabled_legacy.mkdir(parents=True, exist_ok=True)
-            (disabled_legacy / "SKILL.md").write_text("# disabled legacy\n", encoding="utf-8")
-
-            lock_file = ws_a / ".openbot" / "skills-lock.json"
-            lock_payload = {
-                "version": 1,
-                "skills": {
-                    "id-sample": {"skillId": "id-sample", "slug": "sample-skill"},
-                    "id-legacy": {"skillId": "id-legacy", "slug": "legacy-skill"},
-                    "id-pack": {
-                        "skillId": "id-pack",
-                        "slug": "pack-main",
-                        "folders": ["pack-main-sub"],
-                    },
-                },
-            }
-            lock_file.write_text(json.dumps(lock_payload, indent=2) + "\n", encoding="utf-8")
-
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
 
-            for folder in (".agents/skills", ".claude/skills"):
-                (ws_a / folder / "sample-skill" / "SKILL.md").write_text(
-                    "# locally customized sample-skill\n",
-                    encoding="utf-8",
-                )
-            self.assertEqual(
-                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
-                (),
-            )
-
+            _write_skill(cfg_dir / "skills" / "cat", "adopted-tool", "# adopted\n")
             meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
             agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-            agent_a["skills"] = [
-                ref
-                for ref in agent_a["skills"]
-                if ref
-                not in {
-                    ".cache/agent-a/skills/legacy-skill",
-                    ".cache/agent-a/skills/pack-main-sub",
-                }
-            ]
+            agent_a["skills"] = ["adopted-tool"]
             meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
-
-            p1 = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertEqual(len(p1.operations), 1)
-            rendered = render_plan(p1, color=False)
-            self.assertIn('      - skills.legacy-skill: "cached"', rendered)
-            self.assertIn('      - skills.pack-main-sub: "cached"', rendered)
-            self.assertNotIn("skills.sample-skill", rendered)
-            self.assertNotIn("skills.pack-main:", rendered)
 
             apply_openbot(
                 config_dir=cfg_dir,
@@ -292,70 +418,70 @@ class SkillsLifecycleTests(unittest.TestCase):
                 error_stream=io.StringIO(),
             )
 
-            for folder in (".agents/skills", ".claude/skills"):
-                self.assertFalse((ws_a / folder / "legacy-skill").exists())
-                self.assertFalse((ws_a / folder / "pack-main-sub").exists())
-                self.assertTrue((ws_a / folder / "sample-skill" / "SKILL.md").is_file())
-                self.assertTrue((ws_a / folder / "pack-main" / "SKILL.md").is_file())
-                self.assertTrue((ws_a / folder / "openbot-data" / SKILL_OWNERSHIP_MARKER).is_file())
+            ws_a = data_dir / "workspaces" / "agent-a"
+            meta_dir = ws_a / ".openbot"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = meta_dir / "skills-lock.json"
+            lock_bytes = json.dumps({"version": 1, "skills": {"id-1": {"slug": "adopted-tool"}}}).encode("utf-8")
+            lock_file.write_bytes(lock_bytes)
+            disabled_dir = meta_dir / "skills-disabled" / "adopted-tool"
+            disabled_dir.mkdir(parents=True)
+            (disabled_dir / "SKILL.md").write_text("# disabled adopted\n", encoding="utf-8")
+
+            agent_a["skills"] = []
+            meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
+
+            p = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(p.operations, ())
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertTrue((ws_a / ".agents" / "skills" / "adopted-tool" / "SKILL.md").is_file())
+            self.assertTrue((ws_a / ".claude" / "skills" / "adopted-tool" / "SKILL.md").is_file())
+            self.assertTrue((disabled_dir / "SKILL.md").is_file())
+            self.assertEqual(lock_file.read_bytes(), lock_bytes)
+
+    def test_discover_workspace_skill_dirs_filters_builtin_locked_and_non_skill_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            builtin_a = _write_skill(ws / ".agents" / "skills", "openbot-data", "# builtin\n")
+            (builtin_a / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
+
+            builtin_c = _write_skill(ws / ".claude" / "skills", "claude-builtin", "# builtin\n")
+            (builtin_c / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
+            _write_skill(ws / ".agents" / "skills", "claude-builtin", "# same slug\n")
+
+            _write_skill(ws / ".agents" / "skills", "locked-one", "# locked\n")
+            _write_skill(ws / ".claude" / "skills", "pack-sub", "# locked folder\n")
+            (ws / ".openbot").mkdir()
+            (ws / ".openbot" / "skills-lock.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "skills": {
+                            "k1": {"slug": "Locked-One"},
+                            "k2": {"slug": "pack-main", "folders": ["Pack-Sub"]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            (ws / ".agents" / "skills" / "no-doc").mkdir(parents=True)
+            a_skill = _write_skill(ws / ".claude" / "skills", "a-skill", "# a\n")
+            z_skill = _write_skill(ws / ".agents" / "skills", "z-skill", "# z\n")
 
             self.assertEqual(
-                (ws_a / ".agents" / "skills" / "sample-skill" / "SKILL.md").read_text(encoding="utf-8"),
-                "# locally customized sample-skill\n",
+                discover_workspace_skill_dirs(str(ws)),
+                {"a-skill": a_skill, "z-skill": z_skill},
             )
-            self.assertFalse(disabled_legacy.exists())
-            lock_after = json.loads(lock_file.read_text(encoding="utf-8"))
-            self.assertEqual(list(lock_after["skills"].keys()), ["id-sample"])
-
-            post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertEqual(post.operations, ())
-            self.assertEqual(post.local_fingerprint, post.remote_fingerprint)
-
-    def test_absent_cached_skill_converges_and_invalid_cached_refs_fail(self) -> None:
-        password = "cached-validate-pw"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            data_dir = root / "openbot-data"
-            data_dir.mkdir()
-            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
-            cfg_dir = root / "repo-cfg"
-            cfg_dir.mkdir()
-            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-
-            meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
-            base_agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-
-            absent_agent = json.loads(json.dumps(base_agent_a))
-            absent_agent["skills"].append(".cache/agent-a/skills/not-installed-here")
-            meta_file.write_text(json.dumps(absent_agent, indent=2) + "\n", encoding="utf-8")
-            p_absent = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertEqual(p_absent.operations, ())
-            self.assertEqual(p_absent.local_fingerprint, p_absent.remote_fingerprint)
-
-            nfd_slug = unicodedata.normalize("NFD", "café")
-            bad_refs = [
-                ".cache/agent-a/only-three",
-                ".cache/agent-a/other/foo",
-                ".cache/../skills/foo",
-                ".cache/agent-a\\skills\\foo",
-                f".cache/agent-a/skills/{nfd_slug}",
-            ]
-            for bad_ref in bad_refs:
-                bad_agent = json.loads(json.dumps(base_agent_a))
-                bad_agent["skills"] = [bad_ref]
-                meta_file.write_text(json.dumps(bad_agent, indent=2) + "\n", encoding="utf-8")
-                with self.assertRaises(PlanError, msg=bad_ref):
-                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-
-            dup_skill = cfg_dir / "skills" / "category-a" / "dup-skill"
-            dup_skill.mkdir(parents=True)
-            (dup_skill / "SKILL.md").write_text("# dup\n", encoding="utf-8")
-            dup_agent = json.loads(json.dumps(base_agent_a))
-            dup_agent["skills"] = ["dup-skill", ".cache/agent-a/skills/dup-skill"]
-            meta_file.write_text(json.dumps(dup_agent, indent=2) + "\n", encoding="utf-8")
-            with self.assertRaises(PlanError) as dup_ctx:
-                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertIn("duplicate skill", str(dup_ctx.exception))
 
     def test_randomized_skills_property_convergence(self) -> None:
         rng = random.Random(12345)
@@ -367,74 +493,74 @@ class SkillsLifecycleTests(unittest.TestCase):
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             ws_a = data_dir / "workspaces" / "agent-a"
-            claude_sample = ws_a / ".claude" / "skills" / "sample-skill"
-            claude_sample.mkdir(parents=True, exist_ok=True)
-            (claude_sample / "SKILL.md").write_text("# sample-skill\n", encoding="utf-8")
             for folder in (".agents/skills", ".claude/skills"):
-                builtin = ws_a / folder / "openbot-data"
-                builtin.mkdir(parents=True, exist_ok=True)
+                builtin = _write_skill(ws_a / folder, "openbot-data", "# builtin\n")
                 (builtin / SKILL_OWNERSHIP_MARKER).write_text('{"managed":true}\n', encoding="utf-8")
-                (builtin / "SKILL.md").write_text("# builtin\n", encoding="utf-8")
+                _write_skill(ws_a / folder, "x-research", "# x-research openbot\n")
+                _write_skill(ws_a / folder, "pack-main", "# pack-main openbot\n")
+                _write_skill(ws_a / folder, "pack-sub", "# pack-sub openbot\n")
+                _write_skill(ws_a / folder, "locked-overlap", "# locked-overlap openbot\n")
+            _write_skill(ws_a / ".claude" / "skills", "sample-skill", "# sample-skill\n")
+            _write_skill(ws_a / ".agents" / "skills", "loose-local", "# loose-local\n")
+            _write_skill(ws_a / ".claude" / "skills", "loose-local", "# loose-local\n")
+
+            meta_dir = ws_a / ".openbot"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = meta_dir / "skills-lock.json"
+            lock_bytes = (
+                json.dumps(
+                    {
+                        "version": 1,
+                        "skills": {
+                            "id-x": {"skillId": "id-x", "slug": "x-research"},
+                            "id-pack": {
+                                "skillId": "id-pack",
+                                "slug": "pack-main",
+                                "folders": ["pack-sub"],
+                            },
+                            "id-overlap": {"skillId": "id-overlap", "slug": "locked-overlap"},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
+            lock_file.write_bytes(lock_bytes)
 
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
             export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
 
             shared_pool = ("shared-alpha", "shared-beta")
-            cached_pool = ("sample-skill", "cached-gamma", "cached-delta")
-            absent_ref = ".cache/agent-a/skills/remote-only"
-
+            _write_skill(cfg_dir / "skills" / "core", "locked-overlap", "# unused library overlap\n")
             for slug in shared_pool:
-                sdir = cfg_dir / "skills" / "core" / slug
-                sdir.mkdir(parents=True, exist_ok=True)
-                (sdir / "SKILL.md").write_text(f"# {slug} init\n", encoding="utf-8")
+                _write_skill(cfg_dir / "skills" / "core", slug, f"# {slug} init\n")
 
             for step in range(12):
                 for slug in shared_pool:
-                    sdir = cfg_dir / "skills" / "core" / slug
                     if rng.random() < 0.4:
-                        (sdir / "SKILL.md").write_text(f"# {slug} step {step}\n", encoding="utf-8")
+                        _write_skill(cfg_dir / "skills" / "core", slug, f"# {slug} step {step}\n")
+                    if (ws_a / ".agents" / "skills" / slug).exists() and rng.random() < 0.3:
+                        ddir = meta_dir / "skills-disabled" / slug
+                        ddir.mkdir(parents=True, exist_ok=True)
+                        (ddir / "SKILL.md").write_text(f"# disabled {slug} {step}\n", encoding="utf-8")
 
-                installed_cached: dict[str, str] = {}
-                lock_skills: dict[str, dict[str, str]] = {}
-                for c_slug in cached_pool:
-                    target_a = ws_a / ".agents" / "skills" / c_slug
-                    target_c = ws_a / ".claude" / "skills" / c_slug
-                    if rng.random() < 0.6 or target_a.exists():
-                        if not target_a.exists():
-                            content = f"# {c_slug} local step {step}\n"
-                            for tdir in (target_a, target_c):
-                                tdir.mkdir(parents=True, exist_ok=True)
-                                (tdir / "SKILL.md").write_text(content, encoding="utf-8")
-                        elif rng.random() < 0.4:
-                            edited = f"# {c_slug} custom step {step}\n"
-                            for tdir in (target_a, target_c):
-                                tdir.mkdir(parents=True, exist_ok=True)
-                                (tdir / "SKILL.md").write_text(edited, encoding="utf-8")
-                        installed_cached[c_slug] = (target_a / "SKILL.md").read_text(encoding="utf-8")
-                        lock_skills[f"lock-{c_slug}"] = {"skillId": f"lock-{c_slug}", "slug": c_slug}
-                        if rng.random() < 0.3:
-                            ddir = ws_a / ".openbot" / "skills-disabled" / c_slug
-                            ddir.mkdir(parents=True, exist_ok=True)
-                            (ddir / "SKILL.md").write_text("# disabled copy\n", encoding="utf-8")
-
-                meta_dir = ws_a / ".openbot"
-                meta_dir.mkdir(parents=True, exist_ok=True)
-                (meta_dir / "skills-lock.json").write_text(
-                    json.dumps({"version": 1, "skills": lock_skills}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+                locked_overlap_content = f"# locked-overlap local {step}\n"
+                loose_content = f"# loose-local edit {step}\n"
+                for folder in (".agents/skills", ".claude/skills"):
+                    (ws_a / folder / "locked-overlap" / "SKILL.md").write_text(
+                        locked_overlap_content,
+                        encoding="utf-8",
+                    )
+                    (ws_a / folder / "loose-local" / "SKILL.md").write_text(
+                        loose_content,
+                        encoding="utf-8",
+                    )
 
                 desired_shared = sorted(s for s in shared_pool if rng.random() < 0.5)
-                kept_cached = sorted(c for c in installed_cached if rng.random() < 0.6)
-                refs = [*desired_shared, *[f".cache/agent-a/skills/{c}" for c in kept_cached]]
-                if rng.random() < 0.5:
-                    refs.append(absent_ref)
-                rng.shuffle(refs)
-
                 meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
                 agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
-                agent_a["skills"] = refs
+                agent_a["skills"] = list(desired_shared)
                 meta_file.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
 
                 apply_openbot(
@@ -451,8 +577,36 @@ class SkillsLifecycleTests(unittest.TestCase):
                 self.assertEqual(post.operations, (), f"step={step}: {post.operations}")
                 self.assertEqual(post.local_fingerprint, post.remote_fingerprint)
 
+                exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertFalse(exp.changed)
+                self.assertFalse((cfg_dir / "skills" / ".cache").exists())
+                exported_a = json.loads(meta_file.read_text(encoding="utf-8"))
+                self.assertEqual(exported_a["skills"], desired_shared)
+                post_export = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post_export.operations, ())
+
                 for folder in (".agents/skills", ".claude/skills"):
                     self.assertTrue((ws_a / folder / "openbot-data" / SKILL_OWNERSHIP_MARKER).is_file())
+                    self.assertEqual(
+                        (ws_a / folder / "x-research" / "SKILL.md").read_text(encoding="utf-8"),
+                        "# x-research openbot\n",
+                    )
+                    self.assertEqual(
+                        (ws_a / folder / "pack-main" / "SKILL.md").read_text(encoding="utf-8"),
+                        "# pack-main openbot\n",
+                    )
+                    self.assertEqual(
+                        (ws_a / folder / "pack-sub" / "SKILL.md").read_text(encoding="utf-8"),
+                        "# pack-sub openbot\n",
+                    )
+                    self.assertEqual(
+                        (ws_a / folder / "locked-overlap" / "SKILL.md").read_text(encoding="utf-8"),
+                        locked_overlap_content,
+                    )
+                    self.assertEqual(
+                        (ws_a / folder / "loose-local" / "SKILL.md").read_text(encoding="utf-8"),
+                        loose_content,
+                    )
                     for s_slug in desired_shared:
                         expected_md = (cfg_dir / "skills" / "core" / s_slug / "SKILL.md").read_text(
                             encoding="utf-8"
@@ -461,21 +615,9 @@ class SkillsLifecycleTests(unittest.TestCase):
                             (ws_a / folder / s_slug / "SKILL.md").read_text(encoding="utf-8"),
                             expected_md,
                         )
-                    for c_slug in kept_cached:
-                        self.assertEqual(
-                            (ws_a / folder / c_slug / "SKILL.md").read_text(encoding="utf-8"),
-                            installed_cached[c_slug],
-                        )
                     for dropped in set(shared_pool) - set(desired_shared):
                         self.assertFalse((ws_a / folder / dropped).exists())
-                    for dropped_c in set(cached_pool) - set(kept_cached):
-                        self.assertFalse((ws_a / folder / dropped_c).exists())
 
-                lock_after = json.loads((meta_dir / "skills-lock.json").read_text(encoding="utf-8"))
-                lock_slugs_after = {entry["slug"] for entry in lock_after["skills"].values()}
-                self.assertEqual(lock_slugs_after, set(kept_cached))
-                for dropped_c in set(cached_pool) - set(kept_cached):
-                    self.assertFalse((meta_dir / "skills-disabled" / dropped_c).exists())
-                for c_slug in list(ws_a.joinpath(".agents/skills").iterdir()):
-                    if c_slug.name in set(cached_pool) - set(kept_cached):
-                        self.fail(f"unexpected leftover cached dir {c_slug}")
+                self.assertEqual(lock_file.read_bytes(), lock_bytes)
+                for dropped in set(shared_pool) - set(desired_shared):
+                    self.assertFalse((meta_dir / "skills-disabled" / dropped).exists())

@@ -5,6 +5,7 @@ import tempfile
 import unicodedata
 import unittest
 import uuid
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -153,17 +154,26 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             snap = build_export_snapshot(db, files)
 
             self.assertEqual(snap.agents[0]["key"], "alpha-planner")
-            self.assertEqual(
-                snap.agents[0]["skills"],
-                [
-                    ".cache/alpha-planner/skills/skill-one",
-                    ".cache/alpha-planner/skills/skill-two",
-                ],
-            )
+            self.assertEqual(snap.agents[0]["skills"], [])
             self.assertEqual(snap.agents[1]["key"], "beta-runner")
+            self.assertEqual(snap.agents[1]["skills"], [])
             self.assertEqual(
-                snap.agents[1]["skills"],
-                [".cache/beta-runner/skills/skill-three"],
+                tuple(f.name for f in fields(snap)),
+                (
+                    "agents",
+                    "channels",
+                    "mcp",
+                    "workflows",
+                    "settings",
+                    "server",
+                    "vault",
+                    "schema_version",
+                    "bindings",
+                    "skill_warnings",
+                    "agent_instructions",
+                    "channel_ids",
+                    "workflow_ids",
+                ),
             )
             self.assertEqual(snap.agent_instructions, (("beta-runner", "Follow steps\n"),))
             self.assertEqual(
@@ -214,26 +224,28 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             )
 
             (ws_alpha / "CLAUDE.md").write_text("Claude rules\n", encoding="utf-8")
-            shared_dir = Path(tmp) / "shared" / "group" / "skill-two"
-            shared_dir.mkdir(parents=True)
-            (shared_dir / "SKILL.md").write_text("# shared\n", encoding="utf-8")
+            shared_two = Path(tmp) / "shared" / "group" / "skill-two"
+            shared_two.mkdir(parents=True)
+            (shared_two / "SKILL.md").write_text("# shared\n", encoding="utf-8")
+            shared_one = Path(tmp) / "shared" / "group" / "skill-one"
+            shared_one.mkdir(parents=True)
+            (shared_one / "SKILL.md").write_text("# shared one\n", encoding="utf-8")
+            meta_alpha = ws_alpha / ".openbot"
+            meta_alpha.mkdir()
+            (meta_alpha / "skills-lock.json").write_text(
+                '{"version":1,"skills":{"id-1":{"slug":"skill-one"}}}\n',
+                encoding="utf-8",
+            )
             mixed = build_export_snapshot(
                 db,
                 files,
-                shared_skills={"skill-two": shared_dir},
+                shared_skills={"skill-one": shared_one, "skill-two": shared_two},
             )
-            self.assertEqual(
-                mixed.agents[0]["skills"],
-                [
-                    "skill-two",
-                    ".cache/alpha-planner/skills/skill-one",
-                ],
-            )
+            self.assertEqual(mixed.agents[0]["skills"], ["skill-two"])
             self.assertEqual(
                 mixed.agent_instructions,
                 (("alpha-planner", "Claude rules\n"), ("beta-runner", "Follow steps\n")),
             )
-            self.assertEqual(len(mixed.cached_skills), 2)
 
     def test_to_kebab_key_formatting_edge_cases(self) -> None:
         cases = [

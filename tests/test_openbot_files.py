@@ -14,14 +14,12 @@ from openbot_setup.constants import (
     MCP_ACCESS_FILENAME,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PINS_FILENAME,
-    SKILL_OWNERSHIP_MARKER,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
 from openbot_setup.errors import ExportError, VaultError
 from openbot_setup.openbot_files import (
     SidebarLayoutSnapshot,
-    discover_agent_skills,
     read_approval_automation,
     read_custom_agents,
     read_custom_providers,
@@ -206,27 +204,6 @@ class OpenBotFilesTests(unittest.TestCase):
             self.assertEqual(legacy_layout.assignments, {"a2": "sec-1"})
             self.assertEqual(legacy_layout.agent_order, ("a2",))
             self.assertEqual(legacy_layout.issues, ("order", "section_ids"))
-
-    def test_discover_agent_skills_filters_managed_and_non_skill_dirs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp)
-            managed = ws / ".agents" / "skills" / "openbot-data"
-            managed.mkdir(parents=True)
-            (managed / "SKILL.md").write_text("# managed", encoding="utf-8")
-            (managed / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
-
-            custom_a = ws / ".agents" / "skills" / "z-skill"
-            custom_a.mkdir(parents=True)
-            (custom_a / "SKILL.md").write_text("# z", encoding="utf-8")
-
-            custom_b = ws / ".claude" / "skills" / "a-skill"
-            custom_b.mkdir(parents=True)
-            (custom_b / "SKILL.md").write_text("# a", encoding="utf-8")
-
-            incomplete = ws / ".agents" / "skills" / "no-doc"
-            incomplete.mkdir(parents=True)
-
-            self.assertEqual(discover_agent_skills(str(ws)), ["a-skill", "z-skill"])
 
     def test_vault_and_custom_secrets_decryption_ignores_logins_cards_contacts(self) -> None:
         password = "vault-test-password"

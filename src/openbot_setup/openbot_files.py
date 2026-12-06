@@ -17,7 +17,6 @@ from .constants import (
     CUSTOM_PROVIDERS_FILENAME,
     DEFAULT_APPROVAL_AUTOMATION,
     DEFAULT_SERVER_PREFERENCES,
-    MANAGED_SKILL_FOLDERS,
     MCP_ACCESS_AGENT_LIMIT,
     MCP_ACCESS_FILENAME,
     MCP_ACCESS_LEVELS,
@@ -33,7 +32,6 @@ from .constants import (
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
     SIDEBAR_UNASSIGNED_SECTION_ID,
-    SKILL_OWNERSHIP_MARKER,
     UUID_V4_PATTERN,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
@@ -817,32 +815,6 @@ def read_plain_agent_api_keys(data_dir: Path) -> dict[str, dict[str, str]]:
         if agent_keys:
             result[agent_id] = agent_keys
     return result
-
-
-def discover_agent_skills(workspace_path: str | None) -> list[str]:
-    if not workspace_path:
-        return []
-    workspace = Path(workspace_path)
-    if not is_regular_directory(workspace):
-        return []
-    discovered: set[str] = set()
-    for folder_parts in MANAGED_SKILL_FOLDERS:
-        skills_root = workspace.joinpath(*folder_parts)
-        if not is_regular_directory(skills_root):
-            continue
-        for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
-            slug = entry.name
-            if slug in discovered or slug in {".", ".."}:
-                continue
-            if not is_regular_directory(entry):
-                continue
-            marker = entry / SKILL_OWNERSHIP_MARKER
-            if marker.exists() or marker.is_symlink():
-                continue
-            if not is_regular_file(entry / "SKILL.md"):
-                continue
-            discovered.add(slug)
-    return sorted(discovered)
 
 
 def read_mcp_access(data_dir: Path) -> dict[str, frozenset[str] | None]:

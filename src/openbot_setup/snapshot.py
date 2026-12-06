@@ -14,7 +14,6 @@ from .constants import (
     MAX_API_KEY_NAMES,
     MAX_CHANNELS,
     MAX_WORKFLOWS,
-    SKILL_CACHED_PREFIX,
 )
 from .domain import ResourceBinding, is_valid_agent_key
 from .errors import ExportError, OpenBotSetupError
@@ -35,7 +34,6 @@ class ExportSnapshot:
     vault: dict[str, Any]
     schema_version: int | None
     bindings: tuple[ResourceBinding, ...] = ()
-    cached_skills: tuple[tuple[str, str, Path], ...] = ()
     skill_warnings: tuple[str, ...] = ()
     agent_instructions: tuple[tuple[str, str], ...] = ()
     channel_ids: tuple[str, ...] = ()
@@ -256,7 +254,6 @@ def _build_agents(
     list[dict[str, Any]],
     dict[str, str],
     set[str],
-    list[tuple[str, str, Path]],
     list[str],
     list[tuple[str, str]],
 ]:
@@ -265,7 +262,6 @@ def _build_agents(
 
     routine_keys: set[str] = set()
     exported_agents: list[dict[str, Any]] = []
-    cached_skills: list[tuple[str, str, Path]] = []
     skill_warnings: list[str] = []
     agent_instructions: list[tuple[str, str]] = []
     for agent in db.agents:
@@ -274,20 +270,21 @@ def _build_agents(
         instr_text = read_workspace_instructions(agent.get("workspacePath"), error_cls=error_cls)
         if instr_text:
             agent_instructions.append((key, instr_text))
-        skill_dirs = discover_workspace_skill_dirs(agent.get("workspacePath"))
-        managed_refs: list[str] = []
-        cached_refs: list[str] = []
-        for slug, source_dir in skill_dirs.items():
-            if slug in shared:
-                managed_refs.append(slug)
-                if skill_tree_manifest(source_dir) != skill_tree_manifest(shared[slug]):
-                    skill_warnings.append(
-                        f"managed skill {slug!r} in agent {key!r} differs from library copy; library copy preserved"
-                    )
-            else:
-                cached_refs.append(f"{SKILL_CACHED_PREFIX}{key}/skills/{slug}")
-                cached_skills.append((key, slug, source_dir))
-        skills = [*sorted(managed_refs), *sorted(cached_refs)]
+        skills: list[str] = []
+        if shared:
+            skill_dirs = discover_workspace_skill_dirs(
+                agent.get("workspacePath"),
+                error_cls=error_cls,
+            )
+            managed_refs: list[str] = []
+            for slug, source_dir in skill_dirs.items():
+                if slug in shared:
+                    managed_refs.append(slug)
+                    if skill_tree_manifest(source_dir) != skill_tree_manifest(shared[slug]):
+                        skill_warnings.append(
+                            f"managed skill {slug!r} in agent {key!r} differs from library copy; library copy preserved"
+                        )
+            skills = sorted(managed_refs)
         all_routines = db.agent_routines.get(agent_id, [])
         for routine in all_routines:
             routine_keys.add(str(routine["key"]))
@@ -346,7 +343,6 @@ def _build_agents(
         exported_agents,
         agent_keys,
         routine_keys,
-        cached_skills,
         skill_warnings,
         sorted(agent_instructions),
     )
@@ -681,7 +677,7 @@ def build_export_snapshot(
     include_empty_channel_ids: frozenset[str] = frozenset(),
     error_cls: type[OpenBotSetupError] = ExportError,
 ) -> ExportSnapshot:
-    agents, agent_keys, routine_keys, cached_skills, skill_warnings, agent_instructions = _build_agents(
+    agents, agent_keys, routine_keys, skill_warnings, agent_instructions = _build_agents(
         db,
         files,
         existing_bindings,
@@ -720,7 +716,6 @@ def build_export_snapshot(
         vault=vault,
         schema_version=db.schema_version,
         bindings=bindings,
-        cached_skills=tuple(cached_skills),
         skill_warnings=tuple(skill_warnings),
         agent_instructions=tuple(agent_instructions),
         channel_ids=tuple(ordered_channel_ids),

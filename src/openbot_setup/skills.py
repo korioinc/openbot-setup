@@ -6,17 +6,17 @@ import os
 import shutil
 import tempfile
 import unicodedata
-from collections.abc import Sequence
 from pathlib import Path
 
 from .constants import (
     MANAGED_SKILL_FOLDERS,
-    SKILLS_CACHE_DIRNAME,
+    OPENBOT_METADATA_DIRNAME,
     SKILLS_DIRNAME,
-    SKILL_CACHED_PREFIX,
+    SKILLS_DISABLED_DIRNAME,
+    SKILLS_LOCK_FILENAME,
     SKILL_OWNERSHIP_MARKER,
 )
-from .errors import ApplyError, ExportError, PlanError
+from .errors import ApplyError, ExportError, OpenBotSetupError, PlanError
 from .filesystem import is_regular_directory, is_regular_file
 
 
@@ -93,29 +93,71 @@ def skill_manifest_digest(manifest: dict[str, str]) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()[:12]
 
 
-def parse_cached_skill_ref(ref: str) -> str:
-    if not ref.startswith(SKILL_CACHED_PREFIX) or "\\" in ref:
-        raise PlanError(f"invalid cached skill reference {ref!r}")
-    parts = ref.split("/")
-    if len(parts) != 4 or parts[0] != ".cache" or parts[2] != "skills":
-        raise PlanError(f"invalid cached skill reference {ref!r}")
-    agent_part = parts[1]
-    slug = parts[3]
-    if not agent_part or agent_part in {".", ".."}:
-        raise PlanError(f"invalid cached skill reference {ref!r}")
-    if not slug or slug in {".", ".."}:
-        raise PlanError(f"invalid cached skill reference {ref!r}")
-    if unicodedata.normalize("NFC", slug) != slug:
-        raise PlanError(f"cached skill slug must use NFC normalization: {slug!r}")
-    return slug
+def _has_ownership_marker(skill_dir: Path) -> bool:
+    marker = skill_dir / SKILL_OWNERSHIP_MARKER
+    return marker.exists() or marker.is_symlink()
 
 
-def discover_workspace_skill_dirs(workspace_path: str | None) -> dict[str, Path]:
+def _has_workspace_ownership_marker(workspace: Path, slug: str) -> bool:
+    return any(
+        _has_ownership_marker(workspace.joinpath(*folder_parts, slug))
+        for folder_parts in MANAGED_SKILL_FOLDERS
+    )
+
+
+def _is_locked_skill(slug: str, locked_folded: frozenset[str]) -> bool:
+    return unicodedata.normalize("NFC", slug).casefold() in locked_folded
+
+
+def read_workspace_locked_skill_slugs(
+    workspace: Path,
+    *,
+    error_cls: type[OpenBotSetupError] = PlanError,
+) -> frozenset[str]:
+    meta_dir = workspace / OPENBOT_METADATA_DIRNAME
+    if meta_dir.is_symlink():
+        raise error_cls(f"agent metadata path is a symlink: {meta_dir}")
+    if not meta_dir.exists():
+        return frozenset()
+    if not is_regular_directory(meta_dir):
+        raise error_cls(f"agent metadata path is not a regular directory: {meta_dir}")
+    lock_file = meta_dir / SKILLS_LOCK_FILENAME
+    if not lock_file.exists() and not lock_file.is_symlink():
+        return frozenset()
+    if not is_regular_file(lock_file):
+        raise error_cls(f"skills lock path is not a regular file: {lock_file}")
+    try:
+        payload = json.loads(lock_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise error_cls(f"invalid skills lock file at {lock_file}: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("skills"), dict):
+        raise error_cls(f"unexpected skills lock schema at {lock_file}")
+    locked: set[str] = set()
+    for entry in payload["skills"].values():
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get("slug")
+        if isinstance(slug, str) and slug:
+            locked.add(unicodedata.normalize("NFC", slug).casefold())
+        folders = entry.get("folders")
+        if isinstance(folders, list):
+            for folder in folders:
+                if isinstance(folder, str) and folder:
+                    locked.add(unicodedata.normalize("NFC", folder).casefold())
+    return frozenset(locked)
+
+
+def discover_workspace_skill_dirs(
+    workspace_path: str | None,
+    *,
+    error_cls: type[OpenBotSetupError] = ExportError,
+) -> dict[str, Path]:
     if not workspace_path:
         return {}
     workspace = Path(workspace_path)
     if not is_regular_directory(workspace):
         return {}
+    locked_folded = read_workspace_locked_skill_slugs(workspace, error_cls=error_cls)
     discovered: dict[str, Path] = {}
     for folder_parts in MANAGED_SKILL_FOLDERS:
         skills_root = workspace.joinpath(*folder_parts)
@@ -127,19 +169,14 @@ def discover_workspace_skill_dirs(workspace_path: str | None) -> dict[str, Path]
                 continue
             if not is_regular_directory(entry):
                 continue
-            if _has_ownership_marker(workspace / ".agents" / "skills" / slug) or _has_ownership_marker(
-                workspace / ".claude" / "skills" / slug
+            if _has_workspace_ownership_marker(workspace, slug) or _is_locked_skill(
+                slug, locked_folded
             ):
                 continue
             if not is_regular_file(entry / "SKILL.md"):
                 continue
             discovered[slug] = entry
     return {slug: discovered[slug] for slug in sorted(discovered.keys())}
-
-
-def _has_ownership_marker(skill_dir: Path) -> bool:
-    marker = skill_dir / SKILL_OWNERSHIP_MARKER
-    return marker.exists() or marker.is_symlink()
 
 
 def workspace_managed_skill_digests(
@@ -157,17 +194,24 @@ def workspace_managed_skill_digests(
     if not is_regular_directory(workspace):
         raise PlanError(f"agent workspace path is not a regular directory: {workspace}")
 
+    locked_folded = read_workspace_locked_skill_slugs(workspace, error_cls=PlanError)
     result: dict[str, str] = {}
     for slug in sorted(candidate_managed_slugs):
-        agents_dir = workspace / ".agents" / "skills" / slug
-        claude_dir = workspace / ".claude" / "skills" / slug
-        if _has_ownership_marker(agents_dir) or _has_ownership_marker(claude_dir):
+        if _has_workspace_ownership_marker(workspace, slug):
             if slug in desired_slugs:
                 raise PlanError(
                     f"skill {slug!r} collides with OpenBot-managed skill in {workspace}"
                 )
             continue
+        if _is_locked_skill(slug, locked_folded):
+            if slug in desired_slugs:
+                raise PlanError(
+                    f"skill {slug!r} collides with OpenBot-installed skill in {workspace}"
+                )
+            continue
 
+        agents_dir = workspace / ".agents" / "skills" / slug
+        claude_dir = workspace / ".claude" / "skills" / slug
         has_agents = agents_dir.exists() or agents_dir.is_symlink()
         has_claude = claude_dir.exists() or claude_dir.is_symlink()
         if not has_agents and not has_claude:
@@ -201,33 +245,26 @@ def resolve_agent_workspace_skills(
     workspace_path: str | None,
     *,
     managed_desired_digests: dict[str, str],
-    cached_desired_slugs: set[str],
     prev_managed_slugs: set[str],
 ) -> tuple[dict[str, str], dict[str, str]]:
-    desired_skills = dict(managed_desired_digests)
+    desired_skills = dict(sorted(managed_desired_digests.items()))
     if not workspace_path:
-        return {}, dict(sorted(desired_skills.items()))
+        return {}, desired_skills
     workspace = Path(workspace_path)
     if workspace.is_symlink():
         raise PlanError(f"agent workspace path is a symlink: {workspace}")
     if not workspace.exists():
-        return {}, dict(sorted(desired_skills.items()))
+        return {}, desired_skills
     if not is_regular_directory(workspace):
         raise PlanError(f"agent workspace path is not a regular directory: {workspace}")
 
-    digest_slugs = set(managed_desired_digests.keys()) | (prev_managed_slugs - cached_desired_slugs)
+    digest_slugs = set(managed_desired_digests.keys()) | prev_managed_slugs
     current_skills = workspace_managed_skill_digests(
         workspace_path,
         digest_slugs,
         set(managed_desired_digests.keys()),
     )
-    discovered = discover_workspace_skill_dirs(workspace_path)
-    for slug in sorted(discovered.keys()):
-        if slug not in current_skills:
-            current_skills[slug] = "cached"
-        if slug in cached_desired_slugs:
-            desired_skills[slug] = "cached"
-    return dict(sorted(current_skills.items())), dict(sorted(desired_skills.items()))
+    return dict(sorted(current_skills.items())), desired_skills
 
 
 def _copy_skill_tree(source_dir: Path, dest_dir: Path) -> None:
@@ -246,74 +283,6 @@ def _copy_skill_tree(source_dir: Path, dest_dir: Path) -> None:
             shutil.copy2(entry, target)
         else:
             raise ExportError(f"unsupported filesystem entry in skill source: {entry}")
-
-
-def _tree_bytes_manifest(root: Path) -> list[tuple[str, str, bytes | None]]:
-    manifest: list[tuple[str, str, bytes | None]] = []
-    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
-        rel = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            raise ExportError(f"skill tree contains symlink: {path}")
-        if path.is_dir():
-            manifest.append((rel, "dir", None))
-        elif path.is_file():
-            manifest.append((rel, "file", path.read_bytes()))
-        else:
-            raise ExportError(f"skill tree contains unsupported entry: {path}")
-    return manifest
-
-
-def export_cached_skills(
-    output_dir: Path,
-    cached_entries: Sequence[tuple[str, str, Path]],
-) -> bool:
-    skills_root = output_dir / SKILLS_DIRNAME
-    if skills_root.exists() or skills_root.is_symlink():
-        if not is_regular_directory(skills_root):
-            raise ExportError(f"skills path is not a regular directory: {skills_root}")
-    cache_root = skills_root / SKILLS_CACHE_DIRNAME
-    if cache_root.exists() or cache_root.is_symlink():
-        if not is_regular_directory(cache_root):
-            raise ExportError(f"skills cache path is not a regular directory: {cache_root}")
-
-    if not cached_entries:
-        if cache_root.exists():
-            shutil.rmtree(cache_root)
-            return True
-        return False
-
-    skills_root.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".skills-cache-stage-", dir=skills_root))
-    backup: Path | None = None
-    moved_old = False
-    committed = False
-    try:
-        for agent_key, slug, source_dir in cached_entries:
-            _copy_skill_tree(source_dir, stage / agent_key / "skills" / slug)
-
-        if cache_root.exists() and _tree_bytes_manifest(stage) == _tree_bytes_manifest(cache_root):
-            return False
-
-        if cache_root.exists():
-            backup = Path(tempfile.mkdtemp(prefix=".skills-cache-backup-", dir=skills_root))
-            os.replace(cache_root, backup / SKILLS_CACHE_DIRNAME)
-            moved_old = True
-        os.replace(stage, cache_root)
-        committed = True
-        return True
-    except Exception:
-        if not committed and moved_old and backup is not None:
-            saved = backup / SKILLS_CACHE_DIRNAME
-            if saved.exists() and not cache_root.exists():
-                try:
-                    os.replace(saved, cache_root)
-                except OSError:
-                    pass
-        raise
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _replace_skill_dir_atomic(skills_root: Path, slug: str, source_dir: Path) -> None:
@@ -346,63 +315,9 @@ def _replace_skill_dir_atomic(skills_root: Path, slug: str, source_dir: Path) ->
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def _prune_workspace_skills_lock(workspace_path: Path, removed_slugs: set[str]) -> None:
-    if not removed_slugs:
-        return
-    meta_dir = workspace_path / ".openbot"
-    if meta_dir.is_symlink():
-        raise ApplyError(f"agent metadata path is a symlink: {meta_dir}")
-    if not meta_dir.exists():
-        return
-    if not is_regular_directory(meta_dir):
-        raise ApplyError(f"agent metadata path is not a regular directory: {meta_dir}")
-    lock_file = meta_dir / "skills-lock.json"
-    if not lock_file.exists() and not lock_file.is_symlink():
-        return
-    if not is_regular_file(lock_file):
-        raise ApplyError(f"skills lock path is not a regular file: {lock_file}")
-    try:
-        payload = json.loads(lock_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ApplyError(f"invalid skills lock file at {lock_file}: {exc}") from exc
-    if not isinstance(payload, dict) or not isinstance(payload.get("skills"), dict):
-        raise ApplyError(f"unexpected skills lock schema at {lock_file}")
-    skills_map = payload["skills"]
-    keys_to_delete = [
-        key
-        for key, entry in skills_map.items()
-        if isinstance(entry, dict)
-        and (
-            entry.get("slug") in removed_slugs
-            or (
-                isinstance(entry.get("folders"), list)
-                and any(isinstance(folder, str) and folder in removed_slugs for folder in entry["folders"])
-            )
-        )
-    ]
-    if not keys_to_delete:
-        return
-    for key in keys_to_delete:
-        del skills_map[key]
-    rendered = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    tmp_path: Path | None = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=".skills-lock-", suffix=".tmp", dir=meta_dir)
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(rendered)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, lock_file)
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-
-
 def sync_agent_workspace_skills(
     workspace_path: Path,
     desired_managed: dict[str, Path],
-    keep_cached_slugs: set[str],
     prev_managed_slugs: set[str],
 ) -> None:
     if workspace_path.exists() or workspace_path.is_symlink():
@@ -413,9 +328,29 @@ def sync_agent_workspace_skills(
             return
         workspace_path.mkdir(parents=True, exist_ok=True)
 
-    keep_slugs = set(desired_managed.keys()) | keep_cached_slugs
-    discovered_slugs = set(discover_workspace_skill_dirs(str(workspace_path)).keys())
-    remove_slugs = (discovered_slugs | prev_managed_slugs) - keep_slugs
+    if not desired_managed and not prev_managed_slugs:
+        return
+
+    locked_folded = read_workspace_locked_skill_slugs(workspace_path, error_cls=ApplyError)
+    for slug in sorted(desired_managed.keys()):
+        if _is_locked_skill(slug, locked_folded):
+            raise ApplyError(
+                f"cannot overwrite OpenBot-installed skill {slug!r} in {workspace_path}"
+            )
+        for folder_parts in MANAGED_SKILL_FOLDERS:
+            target = workspace_path.joinpath(*folder_parts, slug)
+            if _has_ownership_marker(target):
+                raise ApplyError(
+                    f"cannot overwrite OpenBot-managed skill {slug!r} at {target}"
+                )
+
+    remove_slugs = prev_managed_slugs - set(desired_managed.keys())
+    removable_slugs = {
+        slug
+        for slug in remove_slugs
+        if not _is_locked_skill(slug, locked_folded)
+        and not _has_workspace_ownership_marker(workspace_path, slug)
+    }
 
     for folder_parts in MANAGED_SKILL_FOLDERS:
         skills_root = workspace_path.joinpath(*folder_parts)
@@ -428,8 +363,6 @@ def sync_agent_workspace_skills(
         for slug, source_dir in sorted(desired_managed.items()):
             skills_root.mkdir(parents=True, exist_ok=True)
             target = skills_root / slug
-            if _has_ownership_marker(target):
-                raise ApplyError(f"cannot overwrite OpenBot-managed skill {slug!r} at {target}")
             if target.exists() or target.is_symlink():
                 if not is_regular_directory(target):
                     raise ApplyError(f"target skill path is not a regular directory: {target}")
@@ -437,7 +370,7 @@ def sync_agent_workspace_skills(
                     continue
             _replace_skill_dir_atomic(skills_root, slug, source_dir)
 
-        for stale_slug in sorted(remove_slugs):
+        for stale_slug in sorted(removable_slugs):
             target = skills_root / stale_slug
             if not is_regular_directory(target):
                 continue
@@ -445,15 +378,14 @@ def sync_agent_workspace_skills(
                 continue
             shutil.rmtree(target)
 
-    if remove_slugs:
-        meta_dir = workspace_path / ".openbot"
-        disabled_root = meta_dir / "skills-disabled"
+    if removable_slugs:
+        meta_dir = workspace_path / OPENBOT_METADATA_DIRNAME
+        disabled_root = meta_dir / SKILLS_DISABLED_DIRNAME
         if is_regular_directory(meta_dir) and is_regular_directory(disabled_root):
-            for stale_slug in sorted(remove_slugs):
+            for stale_slug in sorted(removable_slugs):
                 disabled_target = disabled_root / stale_slug
                 if not is_regular_directory(disabled_target):
                     continue
                 if _has_ownership_marker(disabled_target):
                     continue
                 shutil.rmtree(disabled_target)
-        _prune_workspace_skills_lock(workspace_path, remove_slugs)

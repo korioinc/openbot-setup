@@ -21,7 +21,6 @@ from .constants import (
     AGENT_METADATA_FILENAME,
     MANAGED_EXPORT_FILES,
     OPENBOT_DB_FILENAME,
-    SKILL_CACHED_PREFIX,
 )
 from .context import current_repository_root, default_openbot_data_dir
 from .errors import ExportError
@@ -34,7 +33,7 @@ from .filesystem import (
 from .openbot_db import read_database_snapshot
 from .openbot_files import read_files_snapshot
 from .safe_storage import SafeStorageResolver
-from .skills import export_cached_skills, index_shared_skills
+from .skills import index_shared_skills
 from .snapshot import ExportSnapshot, build_export_snapshot
 
 
@@ -209,9 +208,7 @@ def export_openbot(
     )
     payloads = _rendered_payloads(snapshot)
     managed_skills = {
-        str(agent["key"]): [
-            str(s) for s in agent.get("skills", []) if not str(s).startswith(SKILL_CACHED_PREFIX)
-        ]
+        str(agent["key"]): [str(s) for s in agent.get("skills", [])]
         for agent in snapshot.agents
     }
 
@@ -230,8 +227,7 @@ def export_openbot(
             snapshot.agents,
             dict(snapshot.agent_instructions),
         )
-        skills_changed = export_cached_skills(resolved_output, snapshot.cached_skills)
-        changed = payloads_changed or agents_changed or skills_changed
+        changed = payloads_changed or agents_changed
         expected_bindings = render_bindings_bytes(
             resolved_data_dir,
             snapshot.bindings,

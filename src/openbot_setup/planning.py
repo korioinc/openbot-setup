@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .bindings import load_binding_state
-from .constants import MAX_CHANNELS, MAX_WORKFLOWS, OPENBOT_DB_FILENAME, SKILL_CACHED_PREFIX
+from .constants import MAX_CHANNELS, MAX_WORKFLOWS, OPENBOT_DB_FILENAME
 from .domain import (
     DesiredState,
     FieldChange,
@@ -31,7 +31,7 @@ from .local_state import (
 from .openbot_db import OpenBotDatabaseSnapshot, read_database_snapshot
 from .openbot_files import OpenBotFilesSnapshot, read_files_snapshot
 from .safe_storage import SafeStorageResolver
-from .skills import parse_cached_skill_ref, resolve_agent_workspace_skills
+from .skills import resolve_agent_workspace_skills
 from .snapshot import build_export_snapshot
 
 
@@ -453,14 +453,9 @@ def build_plan(
             sorted(
                 str(ref)
                 for ref in agent.get("skills", [])
-                if isinstance(ref, str) and not ref.startswith(SKILL_CACHED_PREFIX)
+                if isinstance(ref, str)
             )
         )
-        cached_slugs = {
-            parse_cached_skill_ref(str(ref))
-            for ref in agent.get("skills", [])
-            if isinstance(ref, str) and ref.startswith(SKILL_CACHED_PREFIX)
-        }
         if desired_slugs:
             desired_managed_by_agent[key] = desired_slugs
         desired_managed_map = {slug: desired_skill_digest_map[slug] for slug in desired_slugs}
@@ -495,7 +490,6 @@ def build_plan(
         current_skills, desired_skills = resolve_agent_workspace_skills(
             workspace_path if isinstance(workspace_path, str) else None,
             managed_desired_digests=desired_managed_map,
-            cached_desired_slugs=cached_slugs,
             prev_managed_slugs=agent_prev_managed,
         )
         current_agent_skills[remote_id] = current_skills
@@ -541,18 +535,6 @@ def build_plan(
                     desired=agent,
                 )
             )
-
-    for (aid, _), projected in zip(agent_items, current_snap.agents, strict=True):
-        if aid in current_agent_skills:
-            continue
-        workspace_path = raw_agent_by_id[aid].get("workspacePath")
-        current_skills, _ = resolve_agent_workspace_skills(
-            workspace_path if isinstance(workspace_path, str) else None,
-            managed_desired_digests={},
-            cached_desired_slugs=set(),
-            prev_managed_slugs=set(),
-        )
-        current_agent_skills[aid] = current_skills
 
     matched_channel_ids: set[str] = set()
     for channel in desired.channels:

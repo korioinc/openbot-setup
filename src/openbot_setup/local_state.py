@@ -22,14 +22,12 @@ from .constants import (
     SIDEBAR_MAX_FOLDER_DEPTH,
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
-    SKILL_CACHED_PREFIX,
 )
 from .domain import DesiredState, is_valid_agent_key
 from .errors import ExportError, PlanError
 from .filesystem import is_regular_directory, is_regular_file, read_utf8_text
 from .skills import (
     index_shared_skills,
-    parse_cached_skill_ref,
     skill_manifest_digest,
     skill_tree_manifest,
 )
@@ -573,15 +571,6 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                 ref = _require_str(skill_path, f"{label}.skills[{s_idx}]")
                 if not ref:
                     raise PlanError(f"{label}.skills[{s_idx}]: expected non-empty skill reference")
-                if ref.startswith(SKILL_CACHED_PREFIX):
-                    try:
-                        slug = parse_cached_skill_ref(ref)
-                    except PlanError as exc:
-                        raise PlanError(f"{label}.skills[{s_idx}]: {exc}") from exc
-                    if slug in seen_agent_skills:
-                        raise PlanError(f"{label}.skills[{s_idx}]: duplicate skill {slug!r}")
-                    seen_agent_skills.add(slug)
-                    continue
                 if unicodedata.normalize("NFC", ref) != ref:
                     raise PlanError(f"{label}.skills[{s_idx}]: skill name must use NFC: {ref!r}")
                 if "/" in ref or "\\" in ref or ref in {".", ".."}:
@@ -955,7 +944,7 @@ def load_desired_state(config_dir: Path) -> DesiredState:
         return {
             str(ref): managed_skill_digests[str(ref)]
             for ref in agent.get("skills", [])
-            if isinstance(ref, str) and not ref.startswith(SKILL_CACHED_PREFIX)
+            if isinstance(ref, str)
         }
 
     canonical_payload = {

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .bindings import binding_path, load_binding_state, render_bindings_bytes, write_bindings
-from .constants import OPENBOT_DB_FILENAME, SKILL_CACHED_PREFIX
+from .constants import OPENBOT_DB_FILENAME
 from .context import current_repository_root, default_openbot_data_dir
 from .domain import DesiredState, Plan, ResourceBinding
 from .errors import ApplyCancelled, ApplyError
@@ -21,7 +21,7 @@ from .openbot_files_writer import apply_files_changes
 from .planning import plan_openbot
 from .rendering import render_plan
 from .safe_storage import SafeStorageResolver
-from .skills import index_shared_skills, parse_cached_skill_ref, sync_agent_workspace_skills
+from .skills import index_shared_skills, sync_agent_workspace_skills
 
 
 def _contains_nul(value: Any) -> bool:
@@ -247,17 +247,11 @@ def apply_openbot(
         desired_managed = {
             str(ref): shared_skills[str(ref)]
             for ref in agent.get("skills", [])
-            if isinstance(ref, str) and not ref.startswith(SKILL_CACHED_PREFIX)
-        }
-        keep_cached = {
-            parse_cached_skill_ref(str(ref))
-            for ref in agent.get("skills", [])
-            if isinstance(ref, str) and ref.startswith(SKILL_CACHED_PREFIX)
+            if isinstance(ref, str)
         }
         sync_agent_workspace_skills(
             workspace_path,
             desired_managed,
-            keep_cached,
             set(prev_managed_skills.get(agent_key, ())),
         )
         sync_agent_workspace_instructions(
