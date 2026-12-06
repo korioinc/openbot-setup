@@ -11,12 +11,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openbot_setup.bindings import binding_path
-from openbot_setup.constants import OPENBOT_DB_FILENAME
+from openbot_setup.constants import OPENBOT_DB_FILENAME, VAULT_FILENAME
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
 from openbot_setup.local_state import load_desired_state
 from openbot_setup.planning import plan_openbot
 from openbot_setup.rendering import render_plan
+from openbot_setup.safe_storage import SafeStorageResolver
 from test_export import CLI_BIN, PROJECT_ROOT, _encrypt_host_secret, _seed_full_openbot_dir
 
 
@@ -358,3 +359,62 @@ class PlanTests(unittest.TestCase):
                 mcp_path.write_text(json.dumps(bad_mcp, indent=2) + "\n", encoding="utf-8")
                 with self.assertRaises(PlanError):
                     load_desired_state(cfg_dir)
+
+    def test_plan_detects_unscoped_vault_api_keys(self) -> None:
+        password = "plan-unscoped-vault-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            storage = SafeStorageResolver(password, data_dir=data_dir)
+            vault_payload = {
+                "logins": [{"id": "l1", "website": "https://example.com", "username": "u", "password": "secret"}],
+                "cards": [],
+                "contacts": [],
+                "apiKeys": [
+                    {"id": "k1", "name": "SHARED_API_KEY", "key": "shared-secret-value", "notes": ""},
+                    {
+                        "id": "k2",
+                        "name": "AGENT_A_KEY",
+                        "key": "agent-a-secret-value",
+                        "notes": "",
+                        "agents": ["agent-a"],
+                    },
+                ],
+            }
+            (data_dir / VAULT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "record": storage.encrypt_base64(json.dumps(vault_payload), VAULT_FILENAME),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertNotEqual(plan.local_fingerprint, plan.remote_fingerprint)
+            self.assertEqual(len(plan.operations), 1)
+            op = plan.operations[0]
+            self.assertEqual(op.resource_type, "vault")
+            self.assertEqual(op.action, "update")
+            self.assertEqual(len(op.changes), 1)
+            self.assertEqual(op.changes[0].field, "unscopedApiKeys")
+            self.assertEqual(op.changes[0].before, ["SHARED_API_KEY"])
+            self.assertEqual(op.changes[0].after, [])
+            rendered = render_plan(plan)
+            self.assertIn('~ unscopedApiKeys: ["SHARED_API_KEY"] -> []', rendered)

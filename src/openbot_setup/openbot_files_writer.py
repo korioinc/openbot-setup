@@ -117,9 +117,15 @@ def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
         {"version": 1, **copy.deepcopy(server["machineAlerts"])},
     )
     providers_map = {
-        str(item["provider"]): {"hidden": list(item["hidden"])}
-        for item in server.get("modelVisibility", [])
-        if isinstance(item, dict) and item.get("hidden")
+        str(item["provider"]): {"hidden": sorted({str(m) for m in item["hidden"]})}
+        for item in sorted(
+            (
+                entry
+                for entry in server.get("modelVisibility", [])
+                if isinstance(entry, dict) and entry.get("hidden")
+            ),
+            key=lambda entry: str(entry["provider"]),
+        )
     }
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["modelVisibility"],
@@ -426,10 +432,12 @@ def _write_vault(
     }
 
     scoped_agents_by_key: dict[str, list[str]] = {}
-    for agent in desired.agents:
+    for agent in sorted(desired.agents, key=lambda item: str(item["key"])):
         agent_id = agent_ids[str(agent["key"])]
         for key_name in agent.get("preferences", {}).get("apiKeyNames", []):
-            scoped_agents_by_key.setdefault(str(key_name), []).append(agent_id)
+            bucket = scoped_agents_by_key.setdefault(str(key_name), [])
+            if agent_id not in bucket:
+                bucket.append(agent_id)
 
     desired_api_keys = desired.vault.get("api_keys", {})
     api_keys_out: list[dict[str, Any]] = []
@@ -443,9 +451,7 @@ def _write_vault(
         }
         if prev and isinstance(prev.get("addedBy"), str):
             entry["addedBy"] = prev["addedBy"]
-        scoped_ids = scoped_agents_by_key.get(name, [])
-        if scoped_ids:
-            entry["agents"] = scoped_ids
+        entry["agents"] = list(scoped_agents_by_key.get(name, []))
         api_keys_out.append(entry)
 
     record = {

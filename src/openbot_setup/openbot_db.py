@@ -120,7 +120,7 @@ def read_agent_routines(
             t.schedule_json
         FROM projection_agent_routines AS r
         INNER JOIN projection_routine_triggers AS t ON t.routine_id = r.routine_id
-        ORDER BY r.updated_at DESC, r.routine_id
+        ORDER BY r.routine_id
         """
     ).fetchall()
     by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -153,7 +153,7 @@ def read_channels(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, 
     if "projection_channels" not in tables:
         return []
     rows = conn.execute(
-        "SELECT channel_id, channel_json FROM projection_channels ORDER BY rowid"
+        "SELECT channel_id, channel_json FROM projection_channels ORDER BY channel_id"
     ).fetchall()
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -191,7 +191,7 @@ def read_channel_routines(
             t.schedule_json
         FROM projection_channel_routines AS r
         INNER JOIN projection_channel_routine_triggers AS t ON t.routine_id = r.routine_id
-        ORDER BY r.updated_at DESC, r.routine_id
+        ORDER BY r.routine_id
         """
     ).fetchall()
     by_channel: dict[str, list[dict[str, Any]]] = {}
@@ -284,7 +284,7 @@ def read_routine_flow_links(
         """
         SELECT link_id, routine_id, from_agent_id, to_agent_id, instruction
         FROM routine_flow_links
-        ORDER BY created_at, link_id
+        ORDER BY routine_id, from_agent_id, to_agent_id, link_id
         """
     ).fetchall()
     return [
@@ -375,7 +375,7 @@ def read_workflows_with_ids(
     if "workflows" not in tables:
         return [], []
     workflow_rows = conn.execute(
-        "SELECT workflow_id, title, strokes_json FROM workflows ORDER BY updated_at DESC, workflow_id"
+        "SELECT workflow_id, title, strokes_json FROM workflows ORDER BY title, workflow_id"
     ).fetchall()
     nodes_by_workflow: dict[str, list[dict[str, Any]]] = {}
     if "workflow_nodes" in tables:

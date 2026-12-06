@@ -408,13 +408,13 @@ def build_plan(
         for aid, projected in current_agents_by_id.items()
     }
     current_channels_by_id: dict[str, dict[str, Any]] = {}
-    for (cid, _), projected in zip(channel_items, current_snap.channels, strict=True):
+    for cid, projected in zip(current_snap.channel_ids, current_snap.channels, strict=True):
         current_channels_by_id[cid] = projected
     current_mcp_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
     for pos, ((mid, _), projected) in enumerate(zip(mcp_items, current_snap.mcp, strict=True)):
         current_mcp_by_id[mid] = (pos, projected)
     current_wf_by_id: dict[str, dict[str, Any]] = {}
-    for (wid, _), projected in zip(workflow_items, current_snap.workflows, strict=True):
+    for wid, projected in zip(current_snap.workflow_ids, current_snap.workflows, strict=True):
         current_wf_by_id[wid] = projected
 
     operations: list[Operation] = []
@@ -713,11 +713,28 @@ def build_plan(
 
     current_vault = normalize_vault_for_plan(current_snap.vault)
     desired_vault = normalize_vault_for_plan(desired.vault)
-    vault_changes = _dict_changes(
-        current_vault,
-        desired_vault,
-        sensitive_fields=frozenset({"logins", "cards", "contact_info", "api_keys"}),
+    vault_changes = list(
+        _dict_changes(
+            current_vault,
+            desired_vault,
+            sensitive_fields=frozenset({"logins", "cards", "contact_info", "api_keys"}),
+        )
     )
+    unscoped_api_keys = sorted(
+        {
+            str(item["name"])
+            for item in files.vault_api_keys
+            if not isinstance(item.get("agents"), list)
+        }
+    )
+    if unscoped_api_keys:
+        vault_changes.append(
+            FieldChange(
+                field="unscopedApiKeys",
+                before=unscoped_api_keys,
+                after=[],
+            )
+        )
     if vault_changes:
         operations.append(
             Operation(
@@ -727,7 +744,7 @@ def build_plan(
                 key="vault",
                 name="vault",
                 remote_id="vault",
-                changes=vault_changes,
+                changes=tuple(vault_changes),
                 desired=desired.vault,
             )
         )
@@ -824,18 +841,24 @@ def build_plan(
             ),
             key=lambda item: str(item["key"]),
         ),
-        "channels": [
-            {"key": str(c["key"]), **normalize_channel_for_plan(c)}
-            for c in desired.channels
-        ],
+        "channels": sorted(
+            (
+                {"key": str(c["key"]), **normalize_channel_for_plan(c)}
+                for c in desired.channels
+            ),
+            key=lambda item: str(item["key"]),
+        ),
         "mcp": [
             normalize_mcp_for_plan(m, idx)
             for idx, m in enumerate(desired.mcp)
         ],
-        "workflows": [
-            normalize_workflow_for_plan(w)
-            for w in desired.workflows
-        ],
+        "workflows": sorted(
+            (
+                normalize_workflow_for_plan(w)
+                for w in desired.workflows
+            ),
+            key=lambda item: str(item["title"]),
+        ),
         "settings": desired_settings,
         "server": desired.server,
         "vault": desired_vault,
@@ -860,25 +883,34 @@ def build_plan(
             ),
             key=lambda item: str(item["key"]),
         ),
-        "channels": [
-            {
-                "key": c["key"],
-                **normalize_channel_for_plan(c),
-                **({"_repair": channel_repair_fields[cid]} if cid in channel_repair_fields else {}),
-            }
-            for (cid, _), c in zip(channel_items, current_snap.channels, strict=True)
-        ],
+        "channels": sorted(
+            (
+                {
+                    "key": c["key"],
+                    **normalize_channel_for_plan(c),
+                    **({"_repair": channel_repair_fields[cid]} if cid in channel_repair_fields else {}),
+                }
+                for cid, c in zip(current_snap.channel_ids, current_snap.channels, strict=True)
+            ),
+            key=lambda item: str(item["key"]),
+        ),
         "mcp": [
             normalize_mcp_for_plan(m, idx)
             for idx, m in enumerate(current_snap.mcp)
         ],
-        "workflows": [
-            normalize_workflow_for_plan(w)
-            for w in current_snap.workflows
-        ],
+        "workflows": sorted(
+            (
+                normalize_workflow_for_plan(w)
+                for w in current_snap.workflows
+            ),
+            key=lambda item: str(item["title"]),
+        ),
         "settings": current_settings,
         "server": current_server,
-        "vault": current_vault,
+        "vault": {
+            **current_vault,
+            **({"_unscopedApiKeys": unscoped_api_keys} if unscoped_api_keys else {}),
+        },
     }
     remote_fingerprint = hashlib.sha256(
         json.dumps(remote_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -27,12 +27,14 @@ from openbot_setup.constants import (
     OPENBOT_DB_FILENAME,
     RUN_MARKER_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
+    VAULT_FILENAME,
 )
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.openbot_db_writer import check_openbot_not_running
+from openbot_setup.openbot_files import read_vault_record
 from openbot_setup.planning import plan_openbot
-from openbot_setup.safe_storage import encrypt_obk1_base64
+from openbot_setup.safe_storage import SafeStorageResolver, encrypt_obk1_base64
 from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
 from test_openbot_db import create_empty_v73_db
 
@@ -496,6 +498,25 @@ class ApplyTests(unittest.TestCase):
                 roster_ids = [item["id"] for item in json.loads(events[0][1])["agents"]]
                 self.assertEqual(roster_ids, ["agent-a", agent_bindings["new-analyst"]])
                 assert_valid_openbot_db_records(self, data_dir / OPENBOT_DB_FILENAME)
+
+                vault_after = read_vault_record(
+                    data_dir,
+                    SafeStorageResolver(password, data_dir=data_dir),
+                )
+                vault_agents_by_name = {
+                    item["name"]: item.get("agents")
+                    for item in vault_after["apiKeys"]
+                }
+                self.assertEqual(
+                    vault_agents_by_name,
+                    {
+                        "AGENT_A_KEY": ["agent-a"],
+                        "NEW_KEY": [agent_bindings["new-analyst"]],
+                        "SHARED_API_KEY": [],
+                    },
+                )
+                for item in vault_after["apiKeys"]:
+                    self.assertIn("agents", item)
 
     def test_fresh_empty_v73_db_apply_then_plan_then_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1439,3 +1460,553 @@ class ApplyTests(unittest.TestCase):
                         meta = json.loads((p / "metadata.json").read_text(encoding="utf-8"))
                         rt_agent_mcps[meta["name"]] = meta["mcpServers"]
                 self.assertEqual(rt_agent_mcps, expected_agent_mcps)
+
+    def test_vault_api_keys_always_explicitly_scoped_and_repairs_unscoped(self) -> None:
+        password = "vault-scope-repair-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            storage = SafeStorageResolver(password, data_dir=data_dir)
+            initial_vault = {
+                "logins": [],
+                "cards": [],
+                "contacts": [],
+                "apiKeys": [
+                    {"id": "k1", "name": "OPENAI_API_KEY", "key": "sk-unscoped", "notes": ""},
+                    {"id": "k2", "name": "AGENT_A_KEY", "key": "sk-agent-a", "notes": "", "agents": ["agent-a"]},
+                ],
+            }
+            (data_dir / VAULT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "record": storage.encrypt_base64(json.dumps(initial_vault), VAULT_FILENAME),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            exported_vault = json.loads((cfg_dir / "vault.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                exported_vault["api_keys"],
+                {"AGENT_A_KEY": "sk-agent-a", "OPENAI_API_KEY": "sk-unscoped"},
+            )
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_b_path = cfg_dir / "agents" / "agent-b" / "metadata.json"
+            self.assertEqual(json.loads(meta_a_path.read_text(encoding="utf-8"))["preferences"].get("apiKeyNames"), ["AGENT_A_KEY"])
+            self.assertNotIn("apiKeyNames", json.loads(meta_b_path.read_text(encoding="utf-8"))["preferences"])
+
+            repair_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual([(op.resource_type, op.action) for op in repair_plan.operations], [("vault", "update")])
+            self.assertEqual([(c.field, c.before, c.after) for c in repair_plan.operations[0].changes], [("unscopedApiKeys", ["OPENAI_API_KEY"], [])])
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            repaired_vault = read_vault_record(data_dir, storage)
+            by_name = {item["name"]: item for item in repaired_vault["apiKeys"]}
+            self.assertIn("agents", by_name["OPENAI_API_KEY"])
+            self.assertEqual(by_name["OPENAI_API_KEY"]["agents"], [])
+            self.assertEqual(by_name["AGENT_A_KEY"]["agents"], ["agent-a"])
+
+            post_repair = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(post_repair.operations, ())
+            self.assertEqual(post_repair.local_fingerprint, post_repair.remote_fingerprint)
+
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["preferences"].pop("apiKeyNames", None)
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            cleared_vault = read_vault_record(data_dir, storage)
+            for item in cleared_vault["apiKeys"]:
+                self.assertIn("agents", item)
+                self.assertEqual(item["agents"], [])
+
+            final_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(final_plan.operations, ())
+            self.assertEqual(final_plan.local_fingerprint, final_plan.remote_fingerprint)
+
+    def test_vault_api_keys_scoping_property_invariant(self) -> None:
+        rng = random.Random(20261207)
+        password = "vault-prop-scope-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-vault-prop"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            storage = SafeStorageResolver(password, data_dir=data_dir)
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            base_agent = json.loads((cfg_dir / "agents" / "agent-b" / "metadata.json").read_text(encoding="utf-8"))
+            (cfg_dir / "channels.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "mcp.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+            settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+            settings["sidebarSections"] = []
+            settings["routineFlows"] = []
+            settings["routineFlowPositions"] = []
+            (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+            all_agent_keys = ["alpha", "beta", "gamma", "delta"]
+            all_key_names = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "HF_TOKEN", "PLANE_API_KEY"]
+
+            for step in range(28):
+                agents_root = cfg_dir / "agents"
+                for existing_dir in list(agents_root.iterdir()):
+                    if existing_dir.is_dir():
+                        shutil.rmtree(existing_dir)
+
+                active_agents = sorted(rng.sample(all_agent_keys, rng.randint(0, 4)))
+                active_keys = sorted(rng.sample(all_key_names, rng.randint(0, 5)))
+                api_keys_map = {k: f"secret-{k}-{step}" for k in active_keys}
+                expected_by_key: dict[str, list[str]] = {k: [] for k in active_keys}
+
+                for a_key in active_agents:
+                    assigned_keys = sorted(k for k in active_keys if rng.random() < 0.45)
+                    agent_meta = copy.deepcopy(base_agent)
+                    agent_meta["name"] = f"Vault Agent {a_key} {step}"
+                    agent_meta["mcpServers"] = []
+                    agent_meta["routines"] = []
+                    agent_meta["preferences"] = {"autoApprove": True}
+                    if assigned_keys:
+                        agent_meta["preferences"]["apiKeyNames"] = assigned_keys
+                    a_dir = agents_root / a_key
+                    a_dir.mkdir(parents=True, exist_ok=True)
+                    (a_dir / "metadata.json").write_text(json.dumps(agent_meta, indent=2) + "\n", encoding="utf-8")
+                    for k in assigned_keys:
+                        expected_by_key[k].append(a_key)
+
+                (cfg_dir / "vault.json").write_text(
+                    json.dumps(
+                        {
+                            "logins": [],
+                            "cards": [],
+                            "contact_info": [],
+                            "api_keys": api_keys_map,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                if step % 3 == 0 and active_keys:
+                    corrupt_vault = read_vault_record(data_dir, storage)
+                    injected_items = [
+                        {
+                            "id": f"inj-{idx}",
+                            "name": k,
+                            "key": f"old-{k}",
+                            "notes": "",
+                            **({"agents": ["stale-agent"]} if idx % 2 == 1 else {}),
+                        }
+                        for idx, k in enumerate(active_keys)
+                    ]
+                    corrupt_vault["apiKeys"] = injected_items
+                    (data_dir / VAULT_FILENAME).write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "record": storage.encrypt_base64(json.dumps(corrupt_vault), VAULT_FILENAME),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post.operations, (), f"step={step}: {post.operations}")
+                self.assertEqual(post.local_fingerprint, post.remote_fingerprint)
+
+                agent_id_by_key = dict(post.agent_ids)
+                vault_after = read_vault_record(data_dir, storage)
+                self.assertEqual([item["name"] for item in vault_after["apiKeys"]], active_keys)
+                for item in vault_after["apiKeys"]:
+                    self.assertIn("agents", item)
+                    self.assertIsInstance(item["agents"], list)
+                    expected_ids = [agent_id_by_key[ak] for ak in expected_by_key[item["name"]]]
+                    self.assertEqual(item["agents"], expected_ids)
+
+    def test_export_apply_ordering_stable_across_timestamps_and_rebuilds(self) -> None:
+        password = "ordering-stable-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-zebra', 'agent-a', 'Zebra', 'Run Z', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1, 'wait', 'skip', 'thread')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-zebra', 'r-zebra', '{\"kind\":\"daily\",\"time\":\"11:00\"}', '2026-12-06T11:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-alpha', 'agent-a', 'Alpha', 'Run A', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T03:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-alpha', 'r-alpha', '{\"kind\":\"daily\",\"time\":\"07:00\"}', '2026-12-06T07:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T03:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('o-zebra', 'agent-a', 'Once Z', 'OZ', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('to-zebra', 'o-zebra', '{\"kind\":\"once\",\"at\":\"2026-12-12T10:00:00Z\"}', '2026-12-12T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('o-alpha', 'agent-a', 'Once A', 'OA', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('to-alpha', 'o-alpha', '{\"kind\":\"once\",\"at\":\"2026-12-10T10:00:00Z\"}', '2026-12-10T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T02:00:00Z', 1)"
+            )
+
+            conn.execute(
+                "INSERT INTO projection_channels VALUES ('ch-0-alpha', ?)",
+                (
+                    json.dumps(
+                        {
+                            "id": "ch-0-alpha",
+                            "name": "alpha-room",
+                            "title": "",
+                            "instructions": "",
+                            "members": [{"agentId": "agent-b"}, {"agentId": "agent-a"}],
+                            "leadAgentId": "agent-b",
+                            "archived": False,
+                            "revision": 0,
+                            "createdAt": "2026-12-05T01:00:00Z",
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-zeta', 'ch-1', 'CR Z', 'Z', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-zeta', 'cr-zeta', '{\"kind\":\"daily\",\"time\":\"12:00\"}', '2026-12-06T12:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T12:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-alpha', 'ch-1', 'CR A', 'A', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-alpha', 'cr-alpha', '{\"kind\":\"daily\",\"time\":\"07:00\"}', '2026-12-06T07:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-early', 'r-alpha', 'agent-a', 'agent-b', 'handoff A', '2026-12-06T12:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-alpha', 50.0, 60.0, '2026-12-06T12:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, title, strokes_json, created_at, updated_at) VALUES ('wf-alpha', 'Alpha Workflow', '[]', '2026-12-05T01:00:00Z', '2026-12-05T01:00:00Z')"
+            )
+            conn.commit()
+            conn.close()
+
+            (data_dir / "openbot-model-visibility-v1.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "providers": {
+                            "zeta": {"hidden": ["z2", "z1"]},
+                            "alpha": {"hidden": ["a2", "a1"]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            exp1 = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp1.returncode, 0, exp1.stderr)
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            channels_path = cfg_dir / "channels.json"
+            workflows_path = cfg_dir / "workflows.json"
+            settings_path = cfg_dir / "settings.json"
+            server_path = cfg_dir / "server.json"
+
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            self.assertEqual([r["key"] for r in meta_a["routines"]], ["r-alpha", "r-daily", "r-zebra"])
+            self.assertEqual([r["key"] for r in meta_a["oneTimeRoutines"]], ["o-alpha", "o-zebra"])
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertEqual([c["key"] for c in channels], ["ch-0-alpha", "ch-1"])
+            self.assertEqual(channels[0]["members"], ["agent-b", "agent-a"])
+            self.assertEqual([r["key"] for r in channels[1]["routines"]], ["cr-1", "cr-alpha", "cr-zeta"])
+            workflows = json.loads(workflows_path.read_text(encoding="utf-8"))
+            self.assertEqual([w["title"] for w in workflows], ["Alpha Workflow", "Sample Workflow"])
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual([f["routineKey"] for f in settings["routineFlows"]], ["r-alpha", "r-daily"])
+            self.assertEqual(
+                [(p["agentKey"], p["nodeKey"]) for p in settings["routineFlowPositions"]],
+                [("agent-a", "agent:agent-b"), ("agent-a", "routine:r-alpha")],
+            )
+            server = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                server["modelVisibility"],
+                [
+                    {"provider": "alpha", "hidden": ["a1", "a2"]},
+                    {"provider": "zeta", "hidden": ["z1", "z2"]},
+                ],
+            )
+
+            snapshot_bytes = {
+                path: path.read_bytes()
+                for path in (meta_a_path, channels_path, workflows_path, settings_path, server_path)
+            }
+
+            meta_a["routines"] = list(reversed(meta_a["routines"]))
+            meta_a["oneTimeRoutines"] = list(reversed(meta_a["oneTimeRoutines"]))
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            channels[1]["routines"] = list(reversed(channels[1]["routines"]))
+            channels_path.write_text(json.dumps(list(reversed(channels)), indent=2) + "\n", encoding="utf-8")
+            workflows_path.write_text(json.dumps(list(reversed(workflows)), indent=2) + "\n", encoding="utf-8")
+            settings["routineFlows"] = list(reversed(settings["routineFlows"]))
+            settings["routineFlowPositions"] = list(reversed(settings["routineFlowPositions"]))
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            server["modelVisibility"] = [
+                {"provider": "zeta", "hidden": ["z2", "z1"]},
+                {"provider": "alpha", "hidden": ["a2", "a1"]},
+            ]
+            server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+
+            plan_reordered = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan_reordered.operations, ())
+            self.assertEqual(plan_reordered.local_fingerprint, plan_reordered.remote_fingerprint)
+
+            for path, content in snapshot_bytes.items():
+                path.write_bytes(content)
+
+            for cycle in range(3):
+                conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+                conn.execute(
+                    "UPDATE projection_agent_routines SET updated_at = '2026-12-09T00:00:00Z' WHERE routine_id = ?",
+                    ("r-zebra" if cycle % 2 == 0 else "r-alpha",),
+                )
+                conn.execute(
+                    "UPDATE projection_channel_routines SET updated_at = '2026-12-09T00:00:00Z' WHERE routine_id = ?",
+                    ("cr-zeta" if cycle % 2 == 0 else "cr-alpha",),
+                )
+                conn.execute(
+                    "UPDATE workflows SET updated_at = '2026-12-09T00:00:00Z' WHERE workflow_id = ?",
+                    ("wf-alpha" if cycle % 2 == 0 else "wf-1",),
+                )
+                conn.commit()
+                conn.close()
+
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+                exp_again = self._run_cli(
+                    ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                    cwd=root,
+                )
+                self.assertEqual(exp_again.returncode, 0, exp_again.stderr)
+                self.assertIn("(already current)", exp_again.stdout)
+
+                meta_a_mut = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                meta_a_mut["name"] = f"Agent A Cycle {cycle}"
+                meta_a_path.write_text(json.dumps(meta_a_mut, indent=2) + "\n", encoding="utf-8")
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                exp_post = self._run_cli(
+                    ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                    cwd=root,
+                )
+                self.assertEqual(exp_post.returncode, 0, exp_post.stderr)
+                self.assertIn("(already current)", exp_post.stdout)
+
+    def test_randomized_ordering_convergence_across_shuffles_and_timestamps(self) -> None:
+        rng = random.Random(20261208)
+        password = "ordering-prop-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-prop-order"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            base_agent_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            base_routine = copy.deepcopy(base_agent_a["routines"][0])
+
+            routine_keys = ["r-01", "r-02", "r-03", "r-04"]
+            once_keys = ["o-01", "o-02", "o-03"]
+            ch_routine_keys = ["cr-01", "cr-02", "cr-03"]
+            wf_titles = ["Flow Alpha", "Flow Beta", "Flow Gamma"]
+            channel_keys = ["ch-alpha", "ch-beta", "ch-gamma"]
+
+            for step in range(20):
+                chosen_routines = [
+                    {**copy.deepcopy(base_routine), "key": rk, "name": f"Routine {rk} {step}"}
+                    for rk in rng.sample(routine_keys, rng.randint(1, len(routine_keys)))
+                ]
+                chosen_once = [
+                    {
+                        **copy.deepcopy(base_routine),
+                        "key": ok,
+                        "name": f"Once {ok} {step}",
+                        "schedule": {"kind": "once", "at": "2026-12-20T09:00:00Z"},
+                    }
+                    for ok in rng.sample(once_keys, rng.randint(0, len(once_keys)))
+                ]
+                rng.shuffle(chosen_routines)
+                rng.shuffle(chosen_once)
+                agent_a = copy.deepcopy(base_agent_a)
+                agent_a["routines"] = chosen_routines
+                agent_a["oneTimeRoutines"] = chosen_once
+                meta_a_path.write_text(json.dumps(agent_a, indent=2) + "\n", encoding="utf-8")
+
+                channels = []
+                for ck in rng.sample(channel_keys, rng.randint(1, len(channel_keys))):
+                    cr_list = [
+                        {
+                            "key": f"{ck}-{rk}",
+                            "name": f"{ck}-{rk}",
+                            "instruction": "Check",
+                            "active": True,
+                            "timezone": "UTC",
+                            "schedule": {"kind": "daily", "time": "09:00"},
+                            "limitPolicy": "wait",
+                            "missedPolicy": "skip",
+                        }
+                        for rk in rng.sample(ch_routine_keys, rng.randint(0, len(ch_routine_keys)))
+                    ]
+                    rng.shuffle(cr_list)
+                    channels.append(
+                        {
+                            "key": ck,
+                            "name": ck,
+                            "title": "",
+                            "instructions": "",
+                            "members": ["agent-a"],
+                            "lead": "agent-a",
+                            "image": None,
+                            "archived": False,
+                            "routines": cr_list,
+                        }
+                    )
+                rng.shuffle(channels)
+                (cfg_dir / "channels.json").write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+                workflows = [
+                    {"title": wt, "graph": {"nodes": [], "edges": [], "strokes": []}, "format": 1}
+                    for wt in rng.sample(wf_titles, rng.randint(0, len(wf_titles)))
+                ]
+                rng.shuffle(workflows)
+                (cfg_dir / "workflows.json").write_text(json.dumps(workflows, indent=2) + "\n", encoding="utf-8")
+
+                settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+                flows = [
+                    {
+                        "routineKey": r["key"],
+                        "fromAgentKey": "agent-a",
+                        "toAgentKey": "agent-b",
+                        "instruction": f"go {step}",
+                    }
+                    for r in chosen_routines
+                    if rng.random() < 0.6
+                ]
+                rng.shuffle(flows)
+                positions = [
+                    {"agentKey": "agent-a", "nodeKey": f"routine:{r['key']}", "x": float(step), "y": 10.0}
+                    for r in chosen_routines
+                    if rng.random() < 0.6
+                ]
+                rng.shuffle(positions)
+                settings["routineFlows"] = flows
+                settings["routineFlowPositions"] = positions
+                (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+                for rk in [r["key"] for r in chosen_routines]:
+                    ts = f"2026-12-06T{rng.randint(10, 23):02d}:{rng.randint(10, 59):02d}:00Z"
+                    conn.execute("UPDATE projection_agent_routines SET updated_at = ? WHERE routine_id = ?", (ts, rk))
+                for wt in [w["title"] for w in workflows]:
+                    ts = f"2026-12-06T{rng.randint(10, 23):02d}:{rng.randint(10, 59):02d}:00Z"
+                    conn.execute("UPDATE workflows SET updated_at = ? WHERE title = ?", (ts, wt))
+                conn.commit()
+                conn.close()
+
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+                rt_meta = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                self.assertEqual([r["key"] for r in rt_meta["routines"]], sorted(r["key"] for r in chosen_routines))
+                self.assertEqual([r["key"] for r in rt_meta.get("oneTimeRoutines", [])], sorted(r["key"] for r in chosen_once))
+                rt_channels = json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))
+                self.assertEqual([c["key"] for c in rt_channels], sorted(c["key"] for c in channels))
+                for c in rt_channels:
+                    self.assertEqual([r["key"] for r in c["routines"]], sorted(r["key"] for r in c["routines"]))
+                rt_workflows = json.loads((cfg_dir / "workflows.json").read_text(encoding="utf-8"))
+                self.assertEqual([w["title"] for w in rt_workflows], sorted(w["title"] for w in workflows))
+                rt_settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [(f["routineKey"], f["fromAgentKey"], f["toAgentKey"]) for f in rt_settings["routineFlows"]],
+                    sorted((f["routineKey"], f["fromAgentKey"], f["toAgentKey"]) for f in flows),
+                )
+                self.assertEqual(
+                    [(p["agentKey"], p["nodeKey"]) for p in rt_settings.get("routineFlowPositions", [])],
+                    sorted((p["agentKey"], p["nodeKey"]) for p in positions),
+                )
+                post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post.operations, (), f"step={step}: {post.operations}")
+
+                roundtrip_dir = root / f"rt-order-{step}"
+                roundtrip_dir.mkdir()
+                export_openbot(output_dir=roundtrip_dir, openbot_data_dir=data_dir, vault_key=password)
+                fresh_channels = json.loads((roundtrip_dir / "channels.json").read_text(encoding="utf-8"))
+                self.assertEqual([c["key"] for c in fresh_channels], sorted(c["key"] for c in fresh_channels))
+                fresh_post = plan_openbot(config_dir=roundtrip_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(fresh_post.operations, (), f"fresh step={step}: {fresh_post.operations}")

@@ -405,15 +405,18 @@ def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
                     entry.get("provider"),
                     "server.json.modelVisibility[].provider",
                 )
-                hidden = [
-                    _require_str(model_id, "server.json.modelVisibility[].hidden[]")
-                    for model_id in _require_list(
-                        entry.get("hidden"),
-                        "server.json.modelVisibility[].hidden",
-                    )
-                ]
+                hidden = sorted(
+                    {
+                        _require_str(model_id, "server.json.modelVisibility[].hidden[]")
+                        for model_id in _require_list(
+                            entry.get("hidden"),
+                            "server.json.modelVisibility[].hidden",
+                        )
+                    }
+                )
                 if hidden:
                     entries.append({"provider": provider, "hidden": hidden})
+            entries.sort(key=lambda item: str(item["provider"]))
             merged[key] = entries
         elif isinstance(DEFAULT_SERVER_PREFERENCES[key], dict):
             if not isinstance(value, dict):
@@ -883,18 +886,24 @@ def load_desired_state(config_dir: Path) -> DesiredState:
             ),
             key=lambda item: str(item["key"]),
         ),
-        "channels": [
-            {"key": c["key"], **normalize_channel_for_plan(c)}
-            for c in channels
-        ],
+        "channels": sorted(
+            (
+                {"key": c["key"], **normalize_channel_for_plan(c)}
+                for c in channels
+            ),
+            key=lambda item: str(item["key"]),
+        ),
         "mcp": [
             normalize_mcp_for_plan(m, idx)
             for idx, m in enumerate(mcp)
         ],
-        "workflows": [
-            normalize_workflow_for_plan(w)
-            for w in workflows
-        ],
+        "workflows": sorted(
+            (
+                normalize_workflow_for_plan(w)
+                for w in workflows
+            ),
+            key=lambda item: str(item["title"]),
+        ),
         "settings": normalize_settings_for_plan(settings),
         "server": server,
         "vault": normalize_vault_for_plan(raw_vault),

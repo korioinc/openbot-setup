@@ -1,20 +1,5 @@
 [
   {
-    "key": "engineering",
-    "name": "engineering",
-    "title": "Feature development and technical discussion",
-    "instructions": "Coordinate implementation tasks, architecture decisions, and test verification.",
-    "members": [
-      "backend-engineer",
-      "code-reviewer"
-    ],
-    "lead": "backend-engineer",
-    "isolated": true,
-    "image": null,
-    "archived": false,
-    "routines": []
-  },
-  {
     "key": "code-review",
     "name": "code-review",
     "title": "Pull request reviews and release checks",
@@ -42,5 +27,20 @@
         "missedPolicy": "skip"
       }
     ]
+  },
+  {
+    "key": "engineering",
+    "name": "engineering",
+    "title": "Feature development and technical discussion",
+    "instructions": "Coordinate implementation tasks, architecture decisions, and test verification.",
+    "members": [
+      "backend-engineer",
+      "code-reviewer"
+    ],
+    "lead": "backend-engineer",
+    "isolated": true,
+    "image": null,
+    "archived": false,
+    "routines": []
   }
 ]

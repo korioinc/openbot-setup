@@ -563,3 +563,74 @@ class OpenBotDatabaseTests(unittest.TestCase):
             with open_readonly_database(db_path) as conn:
                 with self.assertRaises(sqlite3.OperationalError):
                     conn.execute("DELETE FROM projection_agents")
+
+    def test_reads_use_deterministic_ascending_order_over_timestamps_and_rowid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "openbot.db"
+            create_empty_v73_db(db_path)
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            for aid in ("agent-a", "agent-b", "agent-c"):
+                conn.execute(
+                    "INSERT INTO projection_agents VALUES (?, NULL, 'm', '2026-12-05T00:00:00Z', 0, ?, 1)",
+                    (aid, json.dumps({"id": aid, "name": aid})),
+                )
+
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-zeta', 'agent-a', 'Zeta', 'Z', 1, 'UTC', '2026-12-05T00:00:00Z', '2026-12-06T12:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-alpha', 'agent-a', 'Alpha', 'A', 1, 'UTC', '2026-12-05T00:00:00Z', '2026-12-06T01:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-z', 'r-zeta', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '', '', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-a', 'r-alpha', '{\"kind\":\"daily\",\"time\":\"08:00\"}', '2026-12-06T08:00:00Z', '', '', 1)"
+            )
+
+            conn.execute(
+                "INSERT INTO projection_channels VALUES ('ch-z', ?)",
+                (json.dumps({"id": "ch-z", "name": "z", "members": [{"agentId": "agent-a"}]}),),
+            )
+            conn.execute(
+                "INSERT INTO projection_channels VALUES ('ch-a', ?)",
+                (json.dumps({"id": "ch-a", "name": "a", "members": [{"agentId": "agent-a"}]}),),
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-zeta', 'ch-a', 'CZ', 'Z', 1, 'UTC', '2026-12-05T00:00:00Z', '2026-12-06T12:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-alpha', 'ch-a', 'CA', 'A', 1, 'UTC', '2026-12-05T00:00:00Z', '2026-12-06T01:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-z', 'cr-zeta', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '', '', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-a', 'cr-alpha', '{\"kind\":\"daily\",\"time\":\"08:00\"}', '2026-12-06T08:00:00Z', '', '', 1)"
+            )
+
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-9', 'r-zeta', 'agent-a', 'agent-b', 'late', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-1', 'r-alpha', 'agent-a', 'agent-c', 'early', '2026-12-06T01:00:00Z')"
+            )
+
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, title, strokes_json, created_at, updated_at) VALUES ('wf-z', 'Zeta Flow', '[]', '2026-12-05T00:00:00Z', '2026-12-06T12:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, title, strokes_json, created_at, updated_at) VALUES ('wf-a', 'Alpha Flow', '[]', '2026-12-05T00:00:00Z', '2026-12-06T01:00:00Z')"
+            )
+            conn.commit()
+            conn.close()
+
+            snap = read_database_snapshot(db_path)
+            self.assertEqual([r["key"] for r in snap.agent_routines["agent-a"]], ["r-alpha", "r-zeta"])
+            self.assertEqual([c["id"] for c in snap.channels], ["ch-a", "ch-z"])
+            self.assertEqual([r["key"] for r in snap.channel_routines["ch-a"]], ["cr-alpha", "cr-zeta"])
+            self.assertEqual([l["routineId"] for l in snap.routine_flow_links], ["r-alpha", "r-zeta"])
+            self.assertEqual([w["title"] for w in snap.workflows], ["Alpha Flow", "Zeta Flow"])
+            self.assertEqual(snap.workflow_ids, ("wf-a", "wf-z"))

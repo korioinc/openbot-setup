@@ -53,7 +53,8 @@ class OpenBotFilesTests(unittest.TestCase):
                     {
                         "version": 1,
                         "providers": {
-                            "pi": {"hidden": ["m1", "m2"]},
+                            "pi": {"hidden": ["m2", "m1"]},
+                            "anthropic": {"hidden": ["c2", "c1", "c2"]},
                             "empty": {"hidden": []},
                         },
                     }
@@ -91,7 +92,10 @@ class OpenBotFilesTests(unittest.TestCase):
             self.assertEqual(prefs["personality"], {"responseStyle": "classic"})
             self.assertEqual(
                 prefs["modelVisibility"],
-                [{"provider": "pi", "hidden": ["m1", "m2"]}],
+                [
+                    {"provider": "anthropic", "hidden": ["c1", "c2"]},
+                    {"provider": "pi", "hidden": ["m1", "m2"]},
+                ],
             )
             self.assertEqual(
                 prefs["machineAlerts"],

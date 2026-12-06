@@ -84,7 +84,7 @@ def _seed_full_openbot_dir(data_dir: Path, encrypt_fn: Callable[[str], str]) -> 
         "cards": [],
         "contacts": [],
         "apiKeys": [
-            {"id": "k1", "name": "SHARED_API_KEY", "key": "shared-secret-value", "notes": ""},
+            {"id": "k1", "name": "SHARED_API_KEY", "key": "shared-secret-value", "notes": "", "agents": []},
             {
                 "id": "k2",
                 "name": "AGENT_A_KEY",

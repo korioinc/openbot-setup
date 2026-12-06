@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -322,10 +323,13 @@ def _sync_agent_routines(
 
     for desired_agent in desired_agents:
         agent_id = agent_ids[str(desired_agent["key"])]
-        desired_routines = [
-            *desired_agent.get("routines", []),
-            *desired_agent.get("oneTimeRoutines", []),
-        ]
+        desired_routines = sorted(
+            (
+                *desired_agent.get("routines", []),
+                *desired_agent.get("oneTimeRoutines", []),
+            ),
+            key=lambda r: str(r["key"]),
+        )
         desired_ids = {str(r["key"]) for r in desired_routines}
         for stale_id in scheduled_by_agent.get(agent_id, set()) - desired_ids:
             conn.execute("DELETE FROM projection_agent_routines WHERE routine_id = ?", (stale_id,))
@@ -447,7 +451,7 @@ def _sync_channels_and_routines(
     removed_channel_ids = [cid for cid in existing_channels if cid not in kept_channel_ids]
     _delete_removed_channels(conn, tables, removed_channel_ids)
 
-    for desired_channel in desired_channels:
+    for desired_channel in sorted(desired_channels, key=lambda c: str(c["key"])):
         channel_id = channel_ids[str(desired_channel["key"])]
         existing = existing_channels.get(channel_id)
         updated = _apply_desired_channel_fields(
@@ -515,12 +519,15 @@ def _sync_channels_and_routines(
         for row in conn.execute("SELECT routine_id, created_at FROM projection_channel_routines").fetchall():
             existing_created[str(row[0])] = str(row[1])
 
-    for desired_channel in desired_channels:
+    for desired_channel in sorted(desired_channels, key=lambda c: str(c["key"])):
         channel_id = channel_ids[str(desired_channel["key"])]
-        desired_routines = [
-            *desired_channel.get("routines", []),
-            *desired_channel.get("oneTimeRoutines", []),
-        ]
+        desired_routines = sorted(
+            (
+                *desired_channel.get("routines", []),
+                *desired_channel.get("oneTimeRoutines", []),
+            ),
+            key=lambda r: str(r["key"]),
+        )
         desired_ids = {str(r["key"]) for r in desired_routines}
         for stale_id in scheduled_by_channel.get(channel_id, set()) - desired_ids:
             conn.execute(
@@ -685,7 +692,10 @@ def _sync_routine_flows(
 ) -> None:
     if "routine_flow_links" in tables:
         conn.execute("DELETE FROM routine_flow_links")
-        for flow in settings.get("routineFlows", []):
+        for flow in sorted(
+            settings.get("routineFlows", []),
+            key=lambda f: (str(f["routineKey"]), str(f["fromAgentKey"]), str(f["toAgentKey"])),
+        ):
             conn.execute(
                 """
                 INSERT INTO routine_flow_links (
@@ -704,7 +714,10 @@ def _sync_routine_flows(
     if "routine_flow_positions" in tables:
         pos_cols = _table_columns(conn, "routine_flow_positions")
         conn.execute("DELETE FROM routine_flow_positions")
-        for pos in settings.get("routineFlowPositions", []):
+        for pos in sorted(
+            settings.get("routineFlowPositions", []),
+            key=lambda p: (str(p["agentKey"]), str(p["nodeKey"])),
+        ):
             node_key = str(pos["nodeKey"])
             if node_key.startswith("agent:"):
                 target_key = node_key[6:]
@@ -760,7 +773,10 @@ def _sync_workflows(
     for removed_id in existing_ids - kept_ids:
         conn.execute("DELETE FROM workflows WHERE workflow_id = ?", (removed_id,))
 
-    for wf in desired_workflows:
+    for wf in sorted(
+        desired_workflows,
+        key=lambda w: unicodedata.normalize("NFC", str(w["title"])),
+    ):
         title = str(wf["title"])
         workflow_id = workflow_ids[title]
         graph = wf.get("graph", {})

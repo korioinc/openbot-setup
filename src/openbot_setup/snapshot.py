@@ -38,6 +38,8 @@ class ExportSnapshot:
     cached_skills: tuple[tuple[str, str, Path], ...] = ()
     skill_warnings: tuple[str, ...] = ()
     agent_instructions: tuple[tuple[str, str], ...] = ()
+    channel_ids: tuple[str, ...] = ()
+    workflow_ids: tuple[str, ...] = ()
 
 
 _CAMEL_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -289,16 +291,22 @@ def _build_agents(
         all_routines = db.agent_routines.get(agent_id, [])
         for routine in all_routines:
             routine_keys.add(str(routine["key"]))
-        recurring_routines = [
-            copy.deepcopy(r)
-            for r in all_routines
-            if r.get("schedule", {}).get("kind") != "once"
-        ]
-        one_time_routines = [
-            copy.deepcopy(r)
-            for r in all_routines
-            if r.get("schedule", {}).get("kind") == "once"
-        ]
+        recurring_routines = sorted(
+            (
+                copy.deepcopy(r)
+                for r in all_routines
+                if r.get("schedule", {}).get("kind") != "once"
+            ),
+            key=lambda r: str(r["key"]),
+        )
+        one_time_routines = sorted(
+            (
+                copy.deepcopy(r)
+                for r in all_routines
+                if r.get("schedule", {}).get("kind") == "once"
+            ),
+            key=lambda r: str(r["key"]),
+        )
 
         entry: dict[str, Any] = {
             "key": key,
@@ -351,7 +359,7 @@ def _build_channels(
     *,
     include_empty_channel_ids: frozenset[str] = frozenset(),
     error_cls: type[OpenBotSetupError] = ExportError,
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     bound_by_id = {
         binding.remote_id: binding.key
         for binding in existing_bindings
@@ -379,7 +387,7 @@ def _build_channels(
                 raise error_cls(f"channel: bound key collision for {bound_key!r}")
             used_channel_keys.add(folded)
 
-    channels: list[dict[str, Any]] = []
+    channel_entries: list[tuple[str, dict[str, Any]]] = []
     channel_keys: dict[str, str] = {}
     for index, (channel, channel_id, members) in enumerate(active_channels):
         key = bound_by_id.get(channel_id)
@@ -395,16 +403,22 @@ def _build_channels(
         lead_id = channel.get("leadAgentId")
         lead = agent_keys.get(lead_id) if isinstance(lead_id, str) else None
         all_routines = db.channel_routines.get(channel_id, [])
-        recurring = [
-            copy.deepcopy(r)
-            for r in all_routines
-            if r.get("schedule", {}).get("kind") != "once"
-        ]
-        one_time = [
-            copy.deepcopy(r)
-            for r in all_routines
-            if r.get("schedule", {}).get("kind") == "once"
-        ]
+        recurring = sorted(
+            (
+                copy.deepcopy(r)
+                for r in all_routines
+                if r.get("schedule", {}).get("kind") != "once"
+            ),
+            key=lambda r: str(r["key"]),
+        )
+        one_time = sorted(
+            (
+                copy.deepcopy(r)
+                for r in all_routines
+                if r.get("schedule", {}).get("kind") == "once"
+            ),
+            key=lambda r: str(r["key"]),
+        )
         entry: dict[str, Any] = {
             "key": key,
             "name": channel.get("name", ""),
@@ -422,8 +436,11 @@ def _build_channels(
         entry["routines"] = recurring
         if one_time:
             entry["oneTimeRoutines"] = one_time
-        channels.append(entry)
-    return channels, channel_keys
+        channel_entries.append((channel_id, entry))
+    channel_entries.sort(key=lambda pair: str(pair[1]["key"]))
+    channels = [pair[1] for pair in channel_entries]
+    ordered_channel_ids = [pair[0] for pair in channel_entries]
+    return channels, channel_keys, ordered_channel_ids
 
 
 def _remap_workflow_graph(
@@ -467,15 +484,31 @@ def _build_workflows(
     db: OpenBotDatabaseSnapshot,
     agent_keys: dict[str, str],
     channel_keys: dict[str, str],
-) -> list[dict[str, Any]]:
-    return [
-        {
-            "title": workflow["title"],
-            "graph": _remap_workflow_graph(workflow["graph"], agent_keys, channel_keys),
-            "format": workflow["format"],
-        }
-        for workflow in db.workflows[:MAX_WORKFLOWS]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    wf_limit = db.workflows[:MAX_WORKFLOWS]
+    raw_ids = (
+        list(db.workflow_ids[: len(wf_limit)])
+        if len(db.workflow_ids) == len(db.workflows)
+        else [str(wf.get("title", "")) for wf in wf_limit]
+    )
+    paired = [
+        (
+            wf_id,
+            {
+                "title": workflow["title"],
+                "graph": _remap_workflow_graph(workflow["graph"], agent_keys, channel_keys),
+                "format": workflow["format"],
+            },
+        )
+        for wf_id, workflow in zip(raw_ids, wf_limit, strict=True)
     ]
+    paired.sort(
+        key=lambda pair: (
+            unicodedata.normalize("NFC", str(pair[1].get("title", ""))),
+            pair[0],
+        )
+    )
+    return [pair[1] for pair in paired], [pair[0] for pair in paired]
 
 
 def _build_settings(
@@ -506,18 +539,21 @@ def _build_settings(
         if isinstance(section.get("name"), str)
     ]
 
-    routine_flows = [
-        {
-            "routineKey": link["routineId"],
-            "fromAgentKey": agent_keys[link["fromAgentId"]],
-            "toAgentKey": agent_keys[link["toAgentId"]],
-            "instruction": link["instruction"],
-        }
-        for link in db.routine_flow_links
-        if link["fromAgentId"] in agent_keys
-        and link["toAgentId"] in agent_keys
-        and link["routineId"] in routine_keys
-    ]
+    routine_flows = sorted(
+        (
+            {
+                "routineKey": link["routineId"],
+                "fromAgentKey": agent_keys[link["fromAgentId"]],
+                "toAgentKey": agent_keys[link["toAgentId"]],
+                "instruction": link["instruction"],
+            }
+            for link in db.routine_flow_links
+            if link["fromAgentId"] in agent_keys
+            and link["toAgentId"] in agent_keys
+            and link["routineId"] in routine_keys
+        ),
+        key=lambda flow: (flow["routineKey"], flow["fromAgentKey"], flow["toAgentKey"]),
+    )
 
     positions: list[dict[str, Any]] = []
     for agent_id, pos_list in db.routine_flow_positions.items():
@@ -539,6 +575,7 @@ def _build_settings(
                         "y": pos["y"],
                     }
                 )
+    positions.sort(key=lambda pos: (pos["agentKey"], pos["nodeKey"]))
 
     settings: dict[str, Any] = {
         "customProviders": [copy.deepcopy(p) for p in files.custom_providers],
@@ -560,6 +597,7 @@ def _snapshot_bindings(
     channel_keys: dict[str, str],
     mcp: list[dict[str, Any]],
     workflows: list[dict[str, Any]],
+    ordered_workflow_ids: Sequence[str] = (),
 ) -> tuple[ResourceBinding, ...]:
     bindings: list[ResourceBinding] = []
     agents_by_key = {entry["key"]: entry for entry in agents}
@@ -599,14 +637,14 @@ def _snapshot_bindings(
                     last_known_name=name,
                 )
             )
-    if len(db.workflow_ids) == len(workflows):
+    if len(db.workflow_ids) == len(db.workflows) and len(ordered_workflow_ids) == len(workflows):
         title_counts: dict[str, int] = {}
         for wf in workflows:
             title = unicodedata.normalize("NFC", str(wf.get("title", "")))
             if title:
                 folded = title.casefold()
                 title_counts[folded] = title_counts.get(folded, 0) + 1
-        for workflow_id, wf in zip(db.workflow_ids, workflows, strict=True):
+        for workflow_id, wf in zip(ordered_workflow_ids, workflows, strict=True):
             title = unicodedata.normalize("NFC", str(wf.get("title", "")))
             if title and title_counts.get(title.casefold()) == 1:
                 bindings.append(
@@ -636,7 +674,7 @@ def build_export_snapshot(
         shared_skills,
         error_cls=error_cls,
     )
-    channels, channel_keys = _build_channels(
+    channels, channel_keys, ordered_channel_ids = _build_channels(
         db,
         agent_keys,
         existing_bindings,
@@ -644,7 +682,7 @@ def build_export_snapshot(
         error_cls=error_cls,
     )
     mcp = _build_mcp(db, files)
-    workflows = _build_workflows(db, agent_keys, channel_keys)
+    workflows, ordered_workflow_ids = _build_workflows(db, agent_keys, channel_keys)
     settings = _build_settings(db, files, agent_keys, routine_keys)
     server = copy.deepcopy(files.server_preferences)
     vault = _build_vault_snapshot(files, agent_keys)
@@ -656,6 +694,7 @@ def build_export_snapshot(
         channel_keys,
         mcp,
         workflows[:MAX_WORKFLOWS],
+        ordered_workflow_ids[:MAX_WORKFLOWS],
     )
     return ExportSnapshot(
         agents=agents,
@@ -670,4 +709,6 @@ def build_export_snapshot(
         cached_skills=tuple(cached_skills),
         skill_warnings=tuple(skill_warnings),
         agent_instructions=tuple(agent_instructions),
+        channel_ids=tuple(ordered_channel_ids),
+        workflow_ids=tuple(ordered_workflow_ids),
     )

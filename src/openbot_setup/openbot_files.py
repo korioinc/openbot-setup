@@ -252,13 +252,16 @@ def read_server_preferences(data_dir: Path) -> dict[str, Any]:
         providers = visibility.get("providers")
         if isinstance(providers, dict):
             hidden_entries: list[dict[str, Any]] = []
-            for provider_name, entry in providers.items():
+            for provider_name, entry in sorted(
+                providers.items(),
+                key=lambda pair: str(pair[0]),
+            ):
                 if not isinstance(entry, dict):
                     continue
                 raw_hidden = entry.get("hidden")
                 if not isinstance(raw_hidden, list):
                     continue
-                ids = [item for item in raw_hidden if isinstance(item, str)]
+                ids = sorted({item for item in raw_hidden if isinstance(item, str)})
                 if ids:
                     hidden_entries.append({"provider": provider_name, "hidden": ids})
             prefs["modelVisibility"] = hidden_entries

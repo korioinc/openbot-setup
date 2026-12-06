@@ -442,3 +442,89 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                 "three": ["mcp-explicit-all"],
             },
         )
+
+    def test_snapshot_sorts_unordered_collections_ascending_and_pairs_ids(self) -> None:
+        def _routine(key: str, *, once: bool = False) -> dict[str, Any]:
+            return {
+                "key": key,
+                "name": key,
+                "instruction": "Run",
+                "active": True,
+                "timezone": "UTC",
+                "schedule": {"kind": "once", "at": "2026-12-10T09:00:00Z"} if once else {"kind": "daily", "time": "09:00"},
+            }
+
+        db = OpenBotDatabaseSnapshot(
+            schema_version=73,
+            agents=(
+                {"id": "agent-1", "name": "Beta"},
+                {"id": "agent-2", "name": "Alpha"},
+            ),
+            agent_routines={
+                "agent-1": [
+                    _routine("r-z"),
+                    _routine("o-z", once=True),
+                    _routine("r-a"),
+                    _routine("o-a", once=True),
+                ]
+            },
+            channels=(
+                {
+                    "id": "ch-z-id",
+                    "name": "z-name",
+                    "members": [{"agentId": "agent-1"}, {"agentId": "agent-2"}],
+                    "leadAgentId": "agent-1",
+                },
+                {
+                    "id": "ch-a-id",
+                    "name": "a-name",
+                    "members": [{"agentId": "agent-2"}, {"agentId": "agent-1"}],
+                    "leadAgentId": "agent-2",
+                },
+            ),
+            channel_routines={
+                "ch-a-id": [
+                    _routine("cr-z"),
+                    _routine("co-z", once=True),
+                    _routine("cr-a"),
+                    _routine("co-a", once=True),
+                ]
+            },
+            mcp_servers=(),
+            routine_flow_links=(
+                {"id": "l2", "routineId": "r-z", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "2"},
+                {"id": "l1", "routineId": "r-a", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "1"},
+            ),
+            routine_flow_positions={
+                "agent-1": [
+                    {"nodeKey": "routine:r-z", "x": 20.0, "y": 20.0},
+                    {"nodeKey": "agent:agent-2", "x": 10.0, "y": 10.0},
+                ],
+                "agent-2": [
+                    {"nodeKey": "routine:r-a", "x": 5.0, "y": 5.0},
+                ],
+            },
+            workflows=(
+                {"title": "Zeta WF", "graph": {"nodes": [], "edges": [], "strokes": []}, "format": 1},
+                {"title": "Alpha WF", "graph": {"nodes": [], "edges": [], "strokes": []}, "format": 1},
+            ),
+            workflow_ids=("wf-z", "wf-a"),
+        )
+        snap = build_export_snapshot(db, _empty_files_snapshot())
+        self.assertEqual([r["key"] for r in snap.agents[0]["routines"]], ["r-a", "r-z"])
+        self.assertEqual([r["key"] for r in snap.agents[0]["oneTimeRoutines"]], ["o-a", "o-z"])
+        self.assertEqual([c["key"] for c in snap.channels], ["ch-a-id", "ch-z-id"])
+        self.assertEqual(snap.channel_ids, ("ch-a-id", "ch-z-id"))
+        self.assertEqual(snap.channels[0]["members"], ["alpha", "beta"])
+        self.assertEqual(snap.channels[1]["members"], ["beta", "alpha"])
+        self.assertEqual([r["key"] for r in snap.channels[0]["routines"]], ["cr-a", "cr-z"])
+        self.assertEqual([r["key"] for r in snap.channels[0]["oneTimeRoutines"]], ["co-a", "co-z"])
+        self.assertEqual([w["title"] for w in snap.workflows], ["Alpha WF", "Zeta WF"])
+        self.assertEqual(snap.workflow_ids, ("wf-a", "wf-z"))
+        self.assertEqual([f["routineKey"] for f in snap.settings["routineFlows"]], ["r-a", "r-z"])
+        self.assertEqual(
+            [(p["agentKey"], p["nodeKey"]) for p in snap.settings["routineFlowPositions"]],
+            [("alpha", "routine:r-a"), ("beta", "agent:alpha"), ("beta", "routine:r-z")],
+        )
+        wf_bindings = {b.key: b.remote_id for b in snap.bindings if b.resource_type == "workflow"}
+        self.assertEqual(wf_bindings, {"Alpha WF": "wf-a", "Zeta WF": "wf-z"})
