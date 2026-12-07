@@ -23,3 +23,7 @@ class ApplyError(OpenBotSetupError):
 
 class ApplyCancelled(OpenBotSetupError):
     pass
+
+
+class FormatError(OpenBotSetupError):
+    pass

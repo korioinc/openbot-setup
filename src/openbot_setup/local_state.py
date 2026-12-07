@@ -261,11 +261,19 @@ def _normalize_workflow_node(node: dict[str, Any]) -> dict[str, Any]:
     }
     raw_size = node.get("size")
     if isinstance(raw_size, dict) and raw_size:
-        normalized["size"] = {
-            str(k): float(v)
-            for k, v in raw_size.items()
-            if v is not None
-        }
+        ordered_keys = [
+            k for k in ("width", "height", "font") if k in raw_size and raw_size[k] is not None
+        ]
+        ordered_keys.extend(
+            sorted(
+                str(k)
+                for k, v in raw_size.items()
+                if v is not None and k not in {"width", "height", "font"}
+            )
+        )
+        size = {k: float(raw_size[k]) for k in ordered_keys}
+        if size:
+            normalized["size"] = size
     if node.get("locked"):
         normalized["locked"] = True
     normalized["fields"] = copy.deepcopy(node.get("fields", {}))

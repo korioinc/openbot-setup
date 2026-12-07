@@ -11,6 +11,7 @@ from .apply import apply_openbot, plan_counts
 from .context import current_repository_root, default_openbot_data_dir
 from .errors import ApplyCancelled, OpenBotSetupError
 from .export import export_openbot
+from .formatting import format_openbot
 from .planning import plan_openbot
 from .rendering import render_plan, should_use_color
 
@@ -34,7 +35,7 @@ def _add_common_source_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="openbot-setup",
-        description="Export, plan, and apply declarative OpenBot configurations.",
+        description="Export, format, plan, and apply declarative OpenBot configurations.",
     )
     parser.add_argument(
         "--version",
@@ -56,6 +57,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="target directory for exported JSON files (defaults to current working directory)",
     )
     _add_common_source_args(export_parser)
+
+    fmt_parser = subparsers.add_parser(
+        "fmt",
+        help="canonically format declarative configuration JSON files",
+        description="Format local JSON configuration files to match export ordering and layout.",
+    )
+    fmt_parser.add_argument(
+        "--dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="directory containing exported JSON configuration files (defaults to current working directory)",
+    )
+    fmt_parser.add_argument(
+        "-check",
+        "--check",
+        action="store_true",
+        help="check whether configuration files are canonically formatted without modifying them",
+    )
 
     plan_parser = subparsers.add_parser(
         "plan",
@@ -110,16 +130,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    openbot_dir = (
-        args.openbot_dir if args.openbot_dir is not None else default_openbot_data_dir()
-    )
-    vault_key = (
-        args.vault_key
-        if args.vault_key is not None
-        else os.environ.get("OPENBOT_VAULT_KEY")
-    )
-
     try:
+        if args.command == "fmt":
+            config_dir = args.dir if args.dir is not None else current_repository_root()
+            result = format_openbot(config_dir=config_dir, check=args.check)
+            if args.check:
+                if result.changed:
+                    for rel_path in result.changed_files:
+                        print(rel_path)
+                    print(
+                        f"{len(result.changed_files)} file(s) need formatting. "
+                        "Run 'openbot-setup fmt' to fix.",
+                        file=sys.stderr,
+                    )
+                    return 3
+                print(f"OpenBot config in {result.config_dir} is already formatted.")
+                return 0
+            if result.changed:
+                for rel_path in result.changed_files:
+                    print(rel_path)
+                print(
+                    f"OpenBot config formatted in {result.config_dir} "
+                    f"({len(result.changed_files)} updated)."
+                )
+            else:
+                print(f"OpenBot config in {result.config_dir} is already formatted.")
+            return 0
+
+        openbot_dir = (
+            args.openbot_dir if args.openbot_dir is not None else default_openbot_data_dir()
+        )
+        vault_key = (
+            args.vault_key
+            if args.vault_key is not None
+            else os.environ.get("OPENBOT_VAULT_KEY")
+        )
+
         if args.command == "export":
             output_dir = args.output if args.output is not None else current_repository_root()
             result = export_openbot(

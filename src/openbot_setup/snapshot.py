@@ -17,6 +17,15 @@ from .constants import (
 )
 from .domain import ResourceBinding, is_valid_agent_key
 from .errors import ExportError, OpenBotSetupError
+from .formatting import (
+    canonical_agent_metadata,
+    canonical_agent_preferences,
+    canonical_channel,
+    canonical_mcp_server,
+    canonical_settings,
+    canonical_vault,
+    canonical_workflow,
+)
 from .openbot_db import OpenBotDatabaseSnapshot
 from .openbot_files import OpenBotFilesSnapshot, resolve_sidebar_folder_parents
 from .instructions import read_workspace_instructions
@@ -143,12 +152,14 @@ def _build_vault_snapshot(
         for name, value in plain_keys.items():
             api_keys.setdefault(name, value)
 
-    return {
-        "logins": _remap_vault_entry_agents(files.vault_logins, agent_keys),
-        "cards": _remap_vault_entry_agents(files.vault_cards, agent_keys),
-        "contact_info": _remap_vault_entry_agents(files.vault_contacts, agent_keys),
-        "api_keys": {k: api_keys[k] for k in sorted(api_keys)},
-    }
+    return canonical_vault(
+        {
+            "logins": _remap_vault_entry_agents(files.vault_logins, agent_keys),
+            "cards": _remap_vault_entry_agents(files.vault_cards, agent_keys),
+            "contact_info": _remap_vault_entry_agents(files.vault_contacts, agent_keys),
+            "api_keys": api_keys,
+        }
+    )
 
 
 def _agent_api_key_names(
@@ -172,25 +183,23 @@ def _agent_preferences(
     prefs: dict[str, Any] = {}
     if agent.get("access"):
         prefs["access"] = agent["access"]
-    if "computerUse" in agent and agent["computerUse"] is not None:
-        prefs["computerUse"] = agent["computerUse"]
-    if "allowAutomation" in agent and agent["allowAutomation"] is not None:
-        prefs["allowAutomation"] = agent["allowAutomation"]
-    if "allowNewChat" in agent and agent["allowNewChat"] is not None:
-        prefs["allowNewChat"] = agent["allowNewChat"]
-    if "quickAcknowledgement" in agent and agent["quickAcknowledgement"] is not None:
-        prefs["quickAcknowledgement"] = agent["quickAcknowledgement"]
+    for opt_key in (
+        "computerUse",
+        "allowAutomation",
+        "allowNewChat",
+        "quickAcknowledgement",
+        "fastMode",
+    ):
+        if opt_key in agent and agent[opt_key] is not None:
+            prefs[opt_key] = agent[opt_key]
     if agent.get("memory") is False:
         prefs["memory"] = False
-    if "fastMode" in agent and agent["fastMode"] is not None:
-        prefs["fastMode"] = agent["fastMode"]
     if agent.get("ultrafast"):
         prefs["ultrafast"] = True
     if agent.get("backupModels") is not None:
         prefs["backupModels"] = copy.deepcopy(agent["backupModels"])
     if agent.get("hiddenAt"):
         prefs["hidden"] = True
-        prefs["hiddenWorks"] = True
     level = files.agent_notification_levels.get(agent_id)
     if level:
         prefs["notificationLevel"] = level
@@ -206,7 +215,7 @@ def _agent_preferences(
     additional_folders = agent.get("additionalFolders")
     if isinstance(additional_folders, list) and additional_folders:
         prefs["folderCount"] = len(additional_folders)
-    return prefs
+    return canonical_agent_preferences(prefs)
 
 
 def _mcp_server_pairs(db: OpenBotDatabaseSnapshot) -> list[tuple[str, dict[str, Any]]]:
@@ -221,10 +230,10 @@ def _build_mcp(
 ) -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
     for server_id, server in _mcp_server_pairs(db):
-        copied = copy.deepcopy(server)
         allowed = files.mcp_server_agents.get(server_id, None)
-        copied["allowAllAgents"] = allowed is None
-        servers.append(copied)
+        servers.append(
+            canonical_mcp_server({**server, "allowAllAgents": allowed is None})
+        )
     return servers
 
 
@@ -294,56 +303,19 @@ def _build_agents(
         all_routines = db.agent_routines.get(agent_id, [])
         for routine in all_routines:
             routine_keys.add(str(routine["key"]))
-        recurring_routines = sorted(
-            (
-                copy.deepcopy(r)
-                for r in all_routines
-                if r.get("schedule", {}).get("kind") != "once"
-            ),
-            key=lambda r: str(r["key"]),
+        mcp_servers = _agent_mcp_servers(agent_id, db, files)
+        prefs = _agent_preferences(agent, files)
+        metadata = canonical_agent_metadata(
+            {
+                **agent,
+                "skills": skills,
+                "mcpServers": mcp_servers,
+                "routines": all_routines,
+                "oneTimeRoutines": [],
+                "preferences": prefs,
+            }
         )
-        one_time_routines = sorted(
-            (
-                copy.deepcopy(r)
-                for r in all_routines
-                if r.get("schedule", {}).get("kind") == "once"
-            ),
-            key=lambda r: str(r["key"]),
-        )
-
-        entry: dict[str, Any] = {
-            "key": key,
-            "name": agent.get("name", ""),
-            "title": agent.get("title", ""),
-            "description": agent.get("description", ""),
-            "avatarSeed": agent.get("avatarSeed", ""),
-            "avatarHue": agent.get("avatarHue"),
-        }
-        if agent.get("avatarColor"):
-            entry["avatarColor"] = agent["avatarColor"]
-        if agent.get("chatColor"):
-            entry["chatColor"] = agent["chatColor"]
-        if agent.get("liveVoice"):
-            entry["liveVoice"] = agent["liveVoice"]
-        if agent.get("spokenVoice"):
-            entry["spokenVoice"] = agent["spokenVoice"]
-        entry["avatar"] = None
-        entry["provider"] = agent.get("provider")
-        entry["model"] = agent.get("model")
-        entry["reasoningEffort"] = agent.get("reasoningEffort")
-        entry["notifications"] = bool(agent.get("notifications", True))
-        if agent.get("busyMessageMode"):
-            entry["busyMessageMode"] = agent["busyMessageMode"]
-        if "taskLimit" in agent and agent["taskLimit"] is not None:
-            entry["taskLimit"] = agent["taskLimit"]
-        entry["skills"] = skills
-        entry["mcpServers"] = _agent_mcp_servers(agent_id, db, files)
-        entry["files"] = None
-        entry["routines"] = recurring_routines
-        if one_time_routines:
-            entry["oneTimeRoutines"] = one_time_routines
-        entry["preferences"] = _agent_preferences(agent, files)
-        exported_agents.append(entry)
+        exported_agents.append({"key": key, **metadata})
 
     return (
         exported_agents,
@@ -407,42 +379,24 @@ def _build_channels(
         lead_id = channel.get("leadAgentId")
         lead = agent_keys.get(lead_id) if isinstance(lead_id, str) else None
         all_routines = db.channel_routines.get(channel_id, [])
-        recurring = sorted(
-            (
-                copy.deepcopy(r)
-                for r in all_routines
-                if r.get("schedule", {}).get("kind") != "once"
-            ),
-            key=lambda r: str(r["key"]),
-        )
-        one_time = sorted(
-            (
-                copy.deepcopy(r)
-                for r in all_routines
-                if r.get("schedule", {}).get("kind") == "once"
-            ),
-            key=lambda r: str(r["key"]),
-        )
-        entry: dict[str, Any] = {
+        channel_input: dict[str, Any] = {
             "key": key,
             "name": channel.get("name", ""),
             "title": channel.get("title", ""),
             "instructions": channel.get("instructions", ""),
             "members": members,
             "lead": lead,
+            "archived": bool(channel.get("archived", False)),
+            "routines": all_routines,
+            "oneTimeRoutines": [],
         }
         if "isolated" in channel and channel["isolated"] is not None:
-            entry["isolated"] = channel["isolated"]
+            channel_input["isolated"] = channel["isolated"]
         if channel.get("icon"):
-            entry["icon"] = channel["icon"]
-        entry["image"] = None
-        entry["archived"] = bool(channel.get("archived", False))
+            channel_input["icon"] = channel["icon"]
         if channel_id in files.pinned_channel_ids:
-            entry["pinned"] = True
-        entry["routines"] = recurring
-        if one_time:
-            entry["oneTimeRoutines"] = one_time
-        channel_entries.append((channel_id, entry))
+            channel_input["pinned"] = True
+        channel_entries.append((channel_id, canonical_channel(channel_input)))
     channel_entries.sort(key=lambda pair: str(pair[1]["key"]))
     channels = [pair[1] for pair in channel_entries]
     ordered_channel_ids = [pair[0] for pair in channel_entries]
@@ -500,11 +454,13 @@ def _build_workflows(
     paired = [
         (
             wf_id,
-            {
-                "title": workflow["title"],
-                "graph": _remap_workflow_graph(workflow["graph"], agent_keys, channel_keys),
-                "format": workflow["format"],
-            },
+            canonical_workflow(
+                {
+                    "title": workflow["title"],
+                    "graph": _remap_workflow_graph(workflow["graph"], agent_keys, channel_keys),
+                    "format": workflow["format"],
+                }
+            ),
         )
         for wf_id, workflow in zip(raw_ids, wf_limit, strict=True)
     ]
@@ -554,26 +510,22 @@ def _build_settings(
         parent_id = parent_by_section_id.get(sec_id)
         if parent_id is not None and parent_id in section_name_by_id:
             entry["parent"] = section_name_by_id[parent_id]
-        entry["agentKeys"] = sorted(set(agents_by_section.get(sec_id, ())))
-        entry["channelKeys"] = sorted(set(channels_by_section.get(sec_id, ())))
+        entry["agentKeys"] = list(agents_by_section.get(sec_id, ()))
+        entry["channelKeys"] = list(channels_by_section.get(sec_id, ()))
         sidebar_sections.append(entry)
-    sidebar_sections.sort(key=lambda item: str(item["name"]))
 
-    routine_flows = sorted(
-        (
-            {
-                "routineKey": link["routineId"],
-                "fromAgentKey": agent_keys[link["fromAgentId"]],
-                "toAgentKey": agent_keys[link["toAgentId"]],
-                "instruction": link["instruction"],
-            }
-            for link in db.routine_flow_links
-            if link["fromAgentId"] in agent_keys
-            and link["toAgentId"] in agent_keys
-            and link["routineId"] in routine_keys
-        ),
-        key=lambda flow: (flow["routineKey"], flow["fromAgentKey"], flow["toAgentKey"]),
-    )
+    routine_flows = [
+        {
+            "routineKey": link["routineId"],
+            "fromAgentKey": agent_keys[link["fromAgentId"]],
+            "toAgentKey": agent_keys[link["toAgentId"]],
+            "instruction": link["instruction"],
+        }
+        for link in db.routine_flow_links
+        if link["fromAgentId"] in agent_keys
+        and link["toAgentId"] in agent_keys
+        and link["routineId"] in routine_keys
+    ]
 
     positions: list[dict[str, Any]] = []
     for agent_id, pos_list in db.routine_flow_positions.items():
@@ -595,18 +547,17 @@ def _build_settings(
                         "y": pos["y"],
                     }
                 )
-    positions.sort(key=lambda pos: (pos["agentKey"], pos["nodeKey"]))
 
-    settings: dict[str, Any] = {
-        "customProviders": [copy.deepcopy(p) for p in files.custom_providers],
-        "customAgents": [copy.deepcopy(a) for a in files.custom_agents],
-        "sidebarSections": sidebar_sections,
-        "routineFlows": routine_flows,
-        "cleared": [],
-    }
-    if positions:
-        settings["routineFlowPositions"] = positions
-    return settings
+    return canonical_settings(
+        {
+            "customProviders": [copy.deepcopy(p) for p in files.custom_providers],
+            "customAgents": [copy.deepcopy(a) for a in files.custom_agents],
+            "sidebarSections": sidebar_sections,
+            "routineFlows": routine_flows,
+            "cleared": [],
+            "routineFlowPositions": positions,
+        }
+    )
 
 
 def _snapshot_bindings(

@@ -1,6 +1,6 @@
 # openbot-setup
 
-Declarative configuration management for OpenBot. Export local OpenBot agents, channels, MCP servers, workflows, settings, server preferences, skills, and encrypted vault API keys into JSON files, preview diffs with `plan`, and apply changes back to OpenBot.
+Declarative configuration management for OpenBot. Export local OpenBot agents, channels, MCP servers, workflows, settings, server preferences, skills, and encrypted vault API keys into JSON files, canonically format them with `fmt`, preview diffs with `plan`, and apply changes back to OpenBot.
 
 ## Requirements
 
@@ -104,7 +104,7 @@ brew install korioinc/tap/openbot-setup
 
 ## Usage
 
-By default, `export`, `plan`, and `apply` read and write configuration files in the **current working directory** and locate the OpenBot data directory from `OPENBOT_DATA_DIR` or the platform default:
+By default, `export`, `fmt`, `plan`, and `apply` read and write configuration files in the **current working directory** and (when accessing local OpenBot state) locate the OpenBot data directory from `OPENBOT_DATA_DIR` or the platform default:
 
 - **macOS**: `~/Library/Application Support/OpenBot`
 - **Linux**: `$XDG_CONFIG_HOME/OpenBot` or `~/.config/OpenBot`
@@ -148,6 +148,21 @@ Options:
 - `--output DIR`: Target directory for exported files (defaults to the current working directory).
 - `--openbot-dir DIR`: Override the OpenBot data directory.
 - `--vault-key KEY`: Override the Safe Storage keyring password.
+
+### `fmt`
+
+Canonically sort and format local declarative configuration JSON files (`agents/*/metadata.json`, `channels.json`, `mcp.json`, `server.json`, `settings.json`, `vault.json`, and `workflows.json`) to match `export` output byte-for-byte. `fmt` operates strictly offline against local files and does not require OpenBot data or vault keys.
+
+```bash
+openbot-setup fmt
+openbot-setup fmt --dir ./config
+openbot-setup fmt --check --dir ./config
+```
+
+Options:
+
+- `--dir DIR`: Directory containing exported configuration files (defaults to the current working directory).
+- `--check`, `-check`: Check whether configuration files are canonically formatted without modifying them (exits `3` if formatting changes are needed).
 
 ### `plan`
 
@@ -200,9 +215,10 @@ Options:
 
 ### Exit codes
 
-- `0`: Command succeeded (including `plan` with or without changes).
-- `1`: Operational failure (cancelled `apply`, vault decryption failure, active OpenBot run marker, validation/plan/apply/export error, or filesystem error).
+- `0`: Command succeeded (including `fmt`, passing `fmt --check`, and `plan` with or without changes).
+- `1`: Operational failure (cancelled `apply`, vault decryption failure, active OpenBot run marker, validation/plan/apply/export/format error, or filesystem error).
 - `2`: Invalid CLI usage or arguments.
+- `3`: `fmt --check` found unformatted configuration files.
 - `130`: Interrupted (`Ctrl-C`).
 
 ## Releasing
