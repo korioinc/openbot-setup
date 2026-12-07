@@ -115,13 +115,13 @@ By default, `export`, `plan`, and `apply` read and write configuration files in 
 Managed files in the repository directory (see [example/](example/) for a sample layout):
 
 - `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md`
-- `channels.json`
+- `channels.json` (supports optional `"pinned": true` for pinned sidebar channels)
 - `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
 - `server.json`
 - `settings.json` (`sidebarSections` supports nested folders via `parent` plus `agentKeys` and `channelKeys`)
 - `vault.json`
 - `workflows.json`
-- `skills/` (shared skill library synced declaratively; OpenBot built-in and OpenBot-installed skills are left untouched)
+- `skills/` (shared skill library synced declaratively; OpenBot built-in and OpenBot-installed skills are left untouched; `export` copies non-shared workspace skills to `skills/.cache/` without adding them to `metadata.json`)
 - `.cache/bindings.json` (tracks local-key-to-OpenBot-ID bindings for your OpenBot data directory)
 
 > **Security note:** Exported `vault.json`, `settings.json` (custom provider/agent secrets), and `mcp.json` (headers/env values) contain decrypted plaintext secrets. Review before committing to a repository.

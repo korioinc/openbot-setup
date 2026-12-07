@@ -28,6 +28,7 @@ def _empty_files_snapshot(
     sidebar_agent_order: tuple[str, ...] = (),
     sidebar_layout_issues: tuple[str, ...] = (),
     mcp_server_agents: dict[str, frozenset[str] | None] | None = None,
+    pinned_channel_ids: frozenset[str] = frozenset(),
 ) -> OpenBotFilesSnapshot:
     return OpenBotFilesSnapshot(
         server_preferences=dict(DEFAULT_SERVER_PREFERENCES),
@@ -48,6 +49,7 @@ def _empty_files_snapshot(
         mcp_server_agents=mcp_server_agents or {},
         sidebar_section_order=sidebar_section_order,
         sidebar_layout_issues=sidebar_layout_issues,
+        pinned_channel_ids=pinned_channel_ids,
     )
 
 
@@ -158,6 +160,14 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             self.assertEqual(snap.agents[1]["key"], "beta-runner")
             self.assertEqual(snap.agents[1]["skills"], [])
             self.assertEqual(
+                [(k, s) for k, s, _ in snap.cached_skills],
+                [
+                    ("alpha-planner", "skill-one"),
+                    ("alpha-planner", "skill-two"),
+                    ("beta-runner", "skill-three"),
+                ],
+            )
+            self.assertEqual(
                 tuple(f.name for f in fields(snap)),
                 (
                     "agents",
@@ -169,6 +179,7 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                     "vault",
                     "schema_version",
                     "bindings",
+                    "cached_skills",
                     "skill_warnings",
                     "agent_instructions",
                     "channel_ids",
@@ -243,9 +254,26 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             )
             self.assertEqual(mixed.agents[0]["skills"], ["skill-two"])
             self.assertEqual(
+                [(k, s) for k, s, _ in mixed.cached_skills],
+                [
+                    ("alpha-planner", "skill-one"),
+                    ("beta-runner", "skill-three"),
+                ],
+            )
+            self.assertEqual(
                 mixed.agent_instructions,
                 (("alpha-planner", "Claude rules\n"), ("beta-runner", "Follow steps\n")),
             )
+
+            no_ws_skills = build_export_snapshot(
+                db,
+                files,
+                shared_skills={"skill-one": shared_one, "skill-two": shared_two},
+                include_workspace_skills=False,
+            )
+            self.assertEqual(no_ws_skills.cached_skills, ())
+            self.assertEqual(no_ws_skills.agents[0]["skills"], [])
+            self.assertEqual(no_ws_skills.agents[1]["skills"], [])
 
     def test_to_kebab_key_formatting_edge_cases(self) -> None:
         cases = [
@@ -616,3 +644,45 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         ]
         self.assertEqual(snap1.settings["sidebarSections"], expected)
         self.assertEqual(snap2.settings["sidebarSections"], expected)
+
+    def test_snapshot_channel_pinned_export_and_unpinned_omission(self) -> None:
+        db = OpenBotDatabaseSnapshot(
+            schema_version=73,
+            agents=({"id": "agent-a", "name": "Alpha"},),
+            agent_routines={},
+            channels=(
+                {
+                    "id": "ch-pinned",
+                    "name": "pinned-room",
+                    "members": [{"agentId": "agent-a"}],
+                    "leadAgentId": None,
+                },
+                {
+                    "id": "ch-plain",
+                    "name": "plain-room",
+                    "members": [{"agentId": "agent-a"}],
+                    "leadAgentId": None,
+                },
+                {
+                    "id": "ch-empty-pinned",
+                    "name": "empty-pinned",
+                    "members": [],
+                    "leadAgentId": None,
+                },
+            ),
+            channel_routines={},
+            mcp_servers=(),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        snap = build_export_snapshot(
+            db,
+            _empty_files_snapshot(
+                pinned_channel_ids=frozenset({"ch-pinned", "ch-empty-pinned", "ch-unknown"}),
+            ),
+        )
+        by_key = {c["key"]: c for c in snap.channels}
+        self.assertEqual(set(by_key.keys()), {"ch-pinned", "ch-plain"})
+        self.assertTrue(by_key["ch-pinned"]["pinned"])
+        self.assertNotIn("pinned", by_key["ch-plain"])

@@ -11,7 +11,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openbot_setup.bindings import binding_path
-from openbot_setup.constants import OPENBOT_DB_FILENAME, SIDEBAR_LAYOUT_FILENAME, VAULT_FILENAME
+from openbot_setup.constants import (
+    OPENBOT_DB_FILENAME,
+    SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PIN_LIMIT,
+    SIDEBAR_PINS_FILENAME,
+    VAULT_FILENAME,
+)
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
 from openbot_setup.local_state import load_desired_state
@@ -560,3 +566,158 @@ class PlanTests(unittest.TestCase):
                 settings_path.write_text(json.dumps(bad_settings, indent=2) + "\n", encoding="utf-8")
                 with self.assertRaises(PlanError, msg=f"failed to reject {bad_sections!r}"):
                     load_desired_state(cfg_dir)
+
+    def test_channel_pins_validation_order_independence_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        example_channels = {str(c["key"]): c for c in example_desired.channels}
+        self.assertTrue(example_channels["code-review"].get("pinned"))
+        self.assertNotIn("pinned", example_channels["engineering"])
+
+        password = "plan-channel-pins-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            channels_path = cfg_dir / "channels.json"
+            pins_path = data_dir / SIDEBAR_PINS_FILENAME
+            original_channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertTrue(original_channels[0]["pinned"])
+
+            pins_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": [
+                                    {"kind": "channel", "id": "ch-1"},
+                                    {"kind": "agent", "id": "agent-a"},
+                                ],
+                                "updatedAt": "2026-12-06T00:00:00Z",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reordered_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(reordered_plan.operations, ())
+            self.assertEqual(reordered_plan.local_fingerprint, reordered_plan.remote_fingerprint)
+
+            unpinned_false = json.loads(json.dumps(original_channels))
+            unpinned_false[0]["pinned"] = False
+            channels_path.write_text(json.dumps(unpinned_false, indent=2) + "\n", encoding="utf-8")
+            unpin_false_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in unpin_false_plan.operations],
+                [("channel", "ch-1", "update")],
+            )
+            self.assertIn("~ pinned: true -> null", render_plan(unpin_false_plan))
+
+            unpinned_omitted = json.loads(json.dumps(original_channels))
+            unpinned_omitted[0].pop("pinned", None)
+            channels_path.write_text(json.dumps(unpinned_omitted, indent=2) + "\n", encoding="utf-8")
+            unpin_omitted_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(unpin_false_plan.local_fingerprint, unpin_omitted_plan.local_fingerprint)
+            self.assertEqual(
+                [(op.action, op.resource_type, op.key, op.changes) for op in unpin_false_plan.operations],
+                [(op.action, op.resource_type, op.key, op.changes) for op in unpin_omitted_plan.operations],
+            )
+            self.assertEqual(render_plan(unpin_false_plan), render_plan(unpin_omitted_plan))
+
+            pins_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": [{"kind": "agent", "id": "agent-a"}],
+                                "updatedAt": "2026-12-06T00:00:00Z",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            channels_path.write_text(json.dumps(unpinned_false, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            channels_path.write_text(json.dumps(original_channels, indent=2) + "\n", encoding="utf-8")
+            pin_add_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in pin_add_plan.operations],
+                [("channel", "ch-1", "update")],
+            )
+            self.assertIn("~ pinned: null -> true", render_plan(pin_add_plan))
+
+            with_new_channel = json.loads(json.dumps(original_channels))
+            with_new_channel.append(
+                {
+                    "key": "ch-new",
+                    "name": "new-room",
+                    "title": "",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": "agent-a",
+                    "image": None,
+                    "archived": False,
+                    "pinned": True,
+                    "routines": [],
+                }
+            )
+            channels_path.write_text(json.dumps(with_new_channel, indent=2) + "\n", encoding="utf-8")
+            create_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            create_rendered = render_plan(create_plan)
+            self.assertIn('+ channel "ch-new"', create_rendered)
+            self.assertIn("+ pinned: true", create_rendered)
+
+            for bad_val in ("true", 1, None):
+                bad_channels = json.loads(json.dumps(original_channels))
+                bad_channels[0]["pinned"] = bad_val
+                channels_path.write_text(json.dumps(bad_channels, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError):
+                    load_desired_state(cfg_dir)
+
+            channels_path.write_text(json.dumps(original_channels, indent=2) + "\n", encoding="utf-8")
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            original_meta_a = meta_a_path.read_text(encoding="utf-8")
+            for bad_val in ("true", 1, None):
+                bad_meta = json.loads(original_meta_a)
+                bad_meta["preferences"]["pinned"] = bad_val
+                meta_a_path.write_text(json.dumps(bad_meta, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError):
+                    load_desired_state(cfg_dir)
+            meta_a_path.write_text(original_meta_a, encoding="utf-8")
+
+            too_many_channels = [
+                {
+                    "key": f"ch-{i:04d}",
+                    "name": f"room-{i:04d}",
+                    "title": "",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": "agent-a",
+                    "image": None,
+                    "archived": False,
+                    "pinned": True,
+                    "routines": [],
+                }
+                for i in range(SIDEBAR_PIN_LIMIT)
+            ]
+            channels_path.write_text(json.dumps(too_many_channels), encoding="utf-8")
+            with self.assertRaises(PlanError) as ctx:
+                load_desired_state(cfg_dir)
+            self.assertIn(str(SIDEBAR_PIN_LIMIT), str(ctx.exception))

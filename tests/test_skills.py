@@ -4,6 +4,7 @@ import io
 import json
 import os
 import random
+import shutil
 import stat
 import tempfile
 import unicodedata
@@ -17,7 +18,7 @@ from openbot_setup.errors import ApplyError, ExportError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
 from openbot_setup.skills import (
-    discover_workspace_skill_dirs,
+    classify_workspace_skills,
     index_shared_skills,
     sync_agent_workspace_skills,
 )
@@ -102,12 +103,42 @@ class SkillsLifecycleTests(unittest.TestCase):
 
             cfg_dir = root / "repo-cfg"
             cfg_dir.mkdir()
-            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-            self.assertFalse((cfg_dir / "skills" / ".cache").exists())
+            exp1 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp1.changed)
+            cache_skills_root = cfg_dir / "skills" / ".cache" / "agent-a" / "skills"
+            self.assertEqual(
+                sorted(p.name for p in cache_skills_root.iterdir()),
+                ["pack-main", "pack-sub", "sample-skill", "x-research"],
+            )
+            self.assertFalse((cache_skills_root / "openbot-data").exists())
 
             meta_file = cfg_dir / "agents" / "agent-a" / "metadata.json"
             agent_a = json.loads(meta_file.read_text(encoding="utf-8"))
             self.assertEqual(agent_a["skills"], [])
+
+            (ws_a / ".agents" / "skills" / "x-research" / "SKILL.md").write_text(
+                "# edited in workspace\n",
+                encoding="utf-8",
+            )
+            exp_refresh = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp_refresh.changed)
+            self.assertEqual(
+                (cache_skills_root / "x-research" / "SKILL.md").read_text(encoding="utf-8"),
+                "# edited in workspace\n",
+            )
+            self.assertEqual(json.loads(meta_file.read_text(encoding="utf-8"))["skills"], [])
+            exp_repeat = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(exp_repeat.changed)
+
+            shutil.rmtree(cfg_dir / "skills" / ".cache")
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+            (ws_a / ".agents" / "skills" / "x-research" / "SKILL.md").write_text(
+                "# x-research openbot\n",
+                encoding="utf-8",
+            )
 
             lib_skill = cfg_dir / "skills" / "category-a" / "shared-tool"
             (lib_skill / "scripts").mkdir(parents=True)
@@ -217,6 +248,21 @@ class SkillsLifecycleTests(unittest.TestCase):
             )
             _, managed_after = load_binding_state(cfg_dir, data_dir)
             self.assertEqual(managed_after, {})
+
+            exp_before_prune = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp_before_prune.changed)
+            self.assertTrue((cfg_dir / "skills" / ".cache").is_dir())
+
+            for folder in (".agents/skills", ".claude/skills"):
+                for slug in ("x-research", "pack-main", "pack-sub", "sample-skill"):
+                    target_dir = ws_a / folder / slug
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir)
+            exp_prune_cache = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp_prune_cache.changed)
+            self.assertFalse((cfg_dir / "skills" / ".cache").exists())
+            exp_prune_repeat = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(exp_prune_repeat.changed)
 
     def test_skill_reference_validation_rejects_legacy_cache_missing_and_malformed_refs(self) -> None:
         password = "skills-validate-pw"
@@ -448,9 +494,19 @@ class SkillsLifecycleTests(unittest.TestCase):
             self.assertTrue((disabled_dir / "SKILL.md").is_file())
             self.assertEqual(lock_file.read_bytes(), lock_bytes)
 
-    def test_discover_workspace_skill_dirs_filters_builtin_locked_and_non_skill_dirs(self) -> None:
+    def test_classify_workspace_skills_partitions_managed_cached_and_excludes_builtins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
+            shared_dir = Path(tmp) / "shared"
+            shared_managed = _write_skill(shared_dir, "shared-managed", "# shared\n")
+            shared_locked = _write_skill(shared_dir, "locked-one", "# shared locked\n")
+            shared_builtin = _write_skill(shared_dir, "openbot-data", "# shared builtin\n")
+            shared_skills = {
+                "shared-managed": shared_managed,
+                "locked-one": shared_locked,
+                "openbot-data": shared_builtin,
+            }
+
             builtin_a = _write_skill(ws / ".agents" / "skills", "openbot-data", "# builtin\n")
             (builtin_a / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
 
@@ -458,8 +514,10 @@ class SkillsLifecycleTests(unittest.TestCase):
             (builtin_c / SKILL_OWNERSHIP_MARKER).write_text("{}", encoding="utf-8")
             _write_skill(ws / ".agents" / "skills", "claude-builtin", "# same slug\n")
 
-            _write_skill(ws / ".agents" / "skills", "locked-one", "# locked\n")
-            _write_skill(ws / ".claude" / "skills", "pack-sub", "# locked folder\n")
+            ws_managed = _write_skill(ws / ".agents" / "skills", "shared-managed", "# ws managed\n")
+            _write_skill(ws / ".claude" / "skills", "shared-managed", "# claude copy\n")
+            ws_locked = _write_skill(ws / ".agents" / "skills", "locked-one", "# locked\n")
+            ws_pack_sub = _write_skill(ws / ".claude" / "skills", "pack-sub", "# locked folder\n")
             (ws / ".openbot").mkdir()
             (ws / ".openbot" / "skills-lock.json").write_text(
                 json.dumps(
@@ -478,9 +536,16 @@ class SkillsLifecycleTests(unittest.TestCase):
             a_skill = _write_skill(ws / ".claude" / "skills", "a-skill", "# a\n")
             z_skill = _write_skill(ws / ".agents" / "skills", "z-skill", "# z\n")
 
+            managed, cached = classify_workspace_skills(str(ws), shared_skills)
+            self.assertEqual(managed, {"shared-managed": ws_managed})
             self.assertEqual(
-                discover_workspace_skill_dirs(str(ws)),
-                {"a-skill": a_skill, "z-skill": z_skill},
+                cached,
+                {
+                    "a-skill": a_skill,
+                    "locked-one": ws_locked,
+                    "pack-sub": ws_pack_sub,
+                    "z-skill": z_skill,
+                },
             )
 
     def test_randomized_skills_property_convergence(self) -> None:
@@ -578,12 +643,39 @@ class SkillsLifecycleTests(unittest.TestCase):
                 self.assertEqual(post.local_fingerprint, post.remote_fingerprint)
 
                 exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
-                self.assertFalse(exp.changed)
-                self.assertFalse((cfg_dir / "skills" / ".cache").exists())
+                exp_repeat = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertFalse(exp_repeat.changed)
+
+                cache_skills_dir = cfg_dir / "skills" / ".cache" / "agent-a" / "skills"
+                expected_cached = {
+                    "x-research": "# x-research openbot\n",
+                    "pack-main": "# pack-main openbot\n",
+                    "pack-sub": "# pack-sub openbot\n",
+                    "locked-overlap": locked_overlap_content,
+                    "sample-skill": "# sample-skill\n",
+                    "loose-local": loose_content,
+                }
+                self.assertEqual(
+                    sorted(p.name for p in cache_skills_dir.iterdir()),
+                    sorted(expected_cached.keys()),
+                )
+                for c_slug, expected_text in expected_cached.items():
+                    self.assertEqual(
+                        (cache_skills_dir / c_slug / "SKILL.md").read_text(encoding="utf-8"),
+                        expected_text,
+                    )
+
                 exported_a = json.loads(meta_file.read_text(encoding="utf-8"))
                 self.assertEqual(exported_a["skills"], desired_shared)
                 post_export = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
                 self.assertEqual(post_export.operations, ())
+                self.assertEqual(post_export.local_fingerprint, post_export.remote_fingerprint)
+
+                shutil.rmtree(cfg_dir / "skills" / ".cache")
+                post_no_cache = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post_no_cache.operations, ())
+                self.assertEqual(post_no_cache.local_fingerprint, post_no_cache.remote_fingerprint)
+                _ = exp
 
                 for folder in (".agents/skills", ".claude/skills"):
                     self.assertTrue((ws_a / folder / "openbot-data" / SKILL_OWNERSHIP_MARKER).is_file())

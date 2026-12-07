@@ -21,6 +21,8 @@ from .constants import (
     AGENT_METADATA_FILENAME,
     MANAGED_EXPORT_FILES,
     OPENBOT_DB_FILENAME,
+    SKILLS_CACHE_DIRNAME,
+    SKILLS_DIRNAME,
 )
 from .context import current_repository_root, default_openbot_data_dir
 from .errors import ExportError
@@ -33,7 +35,7 @@ from .filesystem import (
 from .openbot_db import read_database_snapshot
 from .openbot_files import read_files_snapshot
 from .safe_storage import SafeStorageResolver
-from .skills import index_shared_skills
+from .skills import export_cached_skills, index_shared_skills
 from .snapshot import ExportSnapshot, build_export_snapshot
 
 
@@ -53,6 +55,14 @@ def _preflight_output_dir(output_dir: Path) -> None:
     if agents_root.exists() or agents_root.is_symlink():
         if not is_regular_directory(agents_root):
             raise ExportError(f"agents path is not a regular directory: {agents_root}")
+    skills_root = output_dir / SKILLS_DIRNAME
+    if skills_root.exists() or skills_root.is_symlink():
+        if not is_regular_directory(skills_root):
+            raise ExportError(f"skills path is not a regular directory: {skills_root}")
+    cache_root = skills_root / SKILLS_CACHE_DIRNAME
+    if cache_root.exists() or cache_root.is_symlink():
+        if not is_regular_directory(cache_root):
+            raise ExportError(f"skills cache path is not a regular directory: {cache_root}")
     for filename in MANAGED_EXPORT_FILES:
         target = output_dir / filename
         if target.exists() or target.is_symlink():
@@ -227,7 +237,8 @@ def export_openbot(
             snapshot.agents,
             dict(snapshot.agent_instructions),
         )
-        changed = payloads_changed or agents_changed
+        skills_changed = export_cached_skills(resolved_output, snapshot.cached_skills)
+        changed = payloads_changed or agents_changed or skills_changed
         expected_bindings = render_bindings_bytes(
             resolved_data_dir,
             snapshot.bindings,

@@ -199,29 +199,83 @@ def _write_sidebar_pins(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    channel_ids: dict[str, str],
 ) -> None:
     path = data_dir / SIDEBAR_PINS_FILENAME
     existing = _read_existing_dict(path, SIDEBAR_PINS_FILENAME)
-    members = copy.deepcopy(existing.get("members")) if existing and isinstance(existing.get("members"), dict) else {}
-    existing_owner = members.get(OWNER_KEY) if isinstance(members.get(OWNER_KEY), dict) else {}
-    other_items = [
-        item
-        for item in existing_owner.get("items", [])
-        if isinstance(item, dict) and item.get("kind") != "agent"
-    ]
-    agent_items = [
-        {"kind": "agent", "id": agent_ids[str(agent["key"])]}
-        for agent in desired.agents
-        if agent.get("preferences", {}).get("pinned")
-    ]
-    new_items = [*agent_items, *other_items]
-    if existing_owner.get("items") == new_items and existing and existing.get("version") == 1:
+    existing_valid_version = (
+        existing is not None
+        and not isinstance(existing.get("version"), bool)
+        and existing.get("version") == 1
+    )
+    members = (
+        copy.deepcopy(existing.get("members"))
+        if existing and isinstance(existing.get("members"), dict)
+        else {}
+    )
+    existing_owner = (
+        members.get(OWNER_KEY) if isinstance(members.get(OWNER_KEY), dict) else {}
+    )
+    raw_existing_items = (
+        existing_owner.get("items")
+        if isinstance(existing_owner.get("items"), list)
+        else []
+    )
+    desired_by_kind = {
+        "agent": [
+            agent_ids[str(agent["key"])]
+            for agent in sorted(desired.agents, key=lambda item: str(item["key"]))
+            if agent.get("preferences", {}).get("pinned")
+        ],
+        "channel": [
+            channel_ids[str(channel["key"])]
+            for channel in sorted(desired.channels, key=lambda item: str(item["key"]))
+            if channel.get("pinned")
+        ],
+    }
+    desired_sets = {kind: set(ids) for kind, ids in desired_by_kind.items()}
+
+    new_items: list[dict[str, Any]] = []
+    seen_managed: set[tuple[str, str]] = set()
+    for item in raw_existing_items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind in desired_sets:
+            item_id = item.get("id")
+            if (
+                isinstance(item_id, str)
+                and item_id in desired_sets[kind]
+                and (kind, item_id) not in seen_managed
+            ):
+                seen_managed.add((kind, item_id))
+                new_items.append({"kind": kind, "id": item_id})
+        else:
+            new_items.append(copy.deepcopy(item))
+
+    for kind in ("agent", "channel"):
+        for item_id in desired_by_kind[kind]:
+            pin_key = (kind, item_id)
+            if pin_key not in seen_managed:
+                seen_managed.add(pin_key)
+                new_items.append({"kind": kind, "id": item_id})
+
+    if existing is None and not new_items:
         return
+
+    if (
+        existing_valid_version
+        and isinstance(existing_owner.get("updatedAt"), str)
+        and bool(existing_owner.get("updatedAt"))
+        and existing_owner.get("items") == new_items
+    ):
+        return
+
     members[OWNER_KEY] = {
         "items": new_items,
         "updatedAt": _utc_now_iso(),
     }
-    _write_json_if_changed(path, {"version": 1, "members": members})
+    _write_json_if_changed(path, {"version": 1, "members": members}, mode=0o600)
 
 
 def _write_sidebar_layout(
@@ -689,7 +743,7 @@ def apply_files_changes(
     _write_server_preferences(data_dir, desired.server)
     _write_notification_levels(data_dir, desired, agent_ids)
     _write_approval_automation(data_dir, desired, agent_ids)
-    _write_sidebar_pins(data_dir, desired, agent_ids)
+    _write_sidebar_pins(data_dir, desired, agent_ids, channel_ids)
     _write_sidebar_layout(data_dir, desired, agent_ids, channel_ids)
     _write_custom_providers(data_dir, desired, storage)
     _write_custom_agents(data_dir, desired, storage)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -129,7 +130,10 @@ def _seed_full_openbot_dir(data_dir: Path, encrypt_fn: Callable[[str], str]) -> 
                 "version": 1,
                 "members": {
                     "owner": {
-                        "items": [{"kind": "agent", "id": "agent-a"}],
+                        "items": [
+                            {"kind": "agent", "id": "agent-a"},
+                            {"kind": "channel", "id": "ch-1"},
+                        ],
                         "updatedAt": "2026-12-05T00:00:00Z",
                     }
                 },
@@ -197,7 +201,9 @@ class ExportCliTests(unittest.TestCase):
         self.assertFalse((agents_dir / "agent-b" / AGENT_INSTRUCTIONS_FILENAME).exists())
         self.assertNotIn("memories", agent_a)
         self.assertEqual(agent_a["skills"], [])
-        self.assertFalse((out_dir / "skills" / ".cache").exists())
+        self.assertTrue(
+            (out_dir / "skills" / ".cache" / "agent-a" / "skills" / "sample-skill" / "SKILL.md").is_file()
+        )
         self.assertEqual(agent_a["preferences"]["apiKeyNames"], ["AGENT_A_KEY"])
         self.assertTrue(agent_a["preferences"]["pinned"])
 
@@ -206,6 +212,7 @@ class ExportCliTests(unittest.TestCase):
         self.assertNotIn("memories", channels[0])
         self.assertEqual(channels[0]["members"], ["agent-a"])
         self.assertEqual(channels[0]["lead"], "agent-a")
+        self.assertTrue(channels[0]["pinned"])
 
         mcp = json.loads((out_dir / "mcp.json").read_text(encoding="utf-8"))
         self.assertEqual(len(mcp), 1)
@@ -302,6 +309,7 @@ class ExportCliTests(unittest.TestCase):
             )
             self.assertEqual(res1.returncode, 0, res1.stderr)
             self.assertIn("(updated)", res1.stdout)
+            self.assertIn("cached_skills=1,", res1.stdout)
 
             self._assert_expected_export(out_dir, data_dir)
             self.assertEqual(keep_file.read_text(encoding="utf-8"), "# unmanaged\n")
@@ -416,6 +424,7 @@ class ExportCliTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("library copy preserved", res.stderr)
+            self.assertIn("cached_skills=2,", res.stdout)
 
             agent_a = json.loads(
                 (out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
@@ -425,7 +434,13 @@ class ExportCliTests(unittest.TestCase):
                 (shared_skill / "SKILL.md").read_text(encoding="utf-8"),
                 "# library copy\n",
             )
-            self.assertFalse((out_dir / "skills" / ".cache").exists())
+            cache_agent_skills = out_dir / "skills" / ".cache" / "agent-a" / "skills"
+            self.assertFalse((cache_agent_skills / "shared-tool").exists())
+            self.assertTrue((cache_agent_skills / "sample-skill" / "SKILL.md").is_file())
+            self.assertEqual(
+                (cache_agent_skills / "x-research" / "SKILL.md").read_text(encoding="utf-8"),
+                "# openbot installed\n",
+            )
 
             shared_copy = out_dir / "skills" / "category-a" / "shared-tool" / "SKILL.md"
             (ws_shared / "SKILL.md").write_text(
@@ -438,6 +453,11 @@ class ExportCliTests(unittest.TestCase):
                 shared_copy.read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
+            self.assertEqual(
+                plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+            shutil.rmtree(out_dir / "skills" / ".cache")
             self.assertEqual(
                 plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                 (),
@@ -502,6 +522,7 @@ class ExportCliTests(unittest.TestCase):
             )
             self.assertEqual(res1.returncode, 0, res1.stderr)
             self.assertIn("(updated)", res1.stdout)
+            self.assertIn("cached_skills=0,", res1.stdout)
             zero_agents_dir = zero_out / AGENTS_DIRNAME
             self.assertTrue(zero_agents_dir.is_dir())
             self.assertEqual(list(zero_agents_dir.iterdir()), [])

@@ -13,6 +13,7 @@ from openbot_setup.constants import (
     DEFAULT_SERVER_PREFERENCES,
     MCP_ACCESS_FILENAME,
     SIDEBAR_LAYOUT_FILENAME,
+    SIDEBAR_PIN_LIMIT,
     SIDEBAR_PINS_FILENAME,
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
@@ -20,6 +21,7 @@ from openbot_setup.constants import (
 from openbot_setup.errors import ExportError, VaultError
 from openbot_setup.openbot_files import (
     SidebarLayoutSnapshot,
+    SidebarPinsSnapshot,
     read_approval_automation,
     read_custom_agents,
     read_custom_providers,
@@ -150,7 +152,13 @@ class OpenBotFilesTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(read_sidebar_pins(data_dir), frozenset({"a2"}))
+            self.assertEqual(
+                read_sidebar_pins(data_dir),
+                SidebarPinsSnapshot(
+                    agent_ids=frozenset({"a2"}),
+                    channel_ids=frozenset({"c1"}),
+                ),
+            )
 
             sec_id = "11111111-1111-4111-8111-111111111111"
             child_id = "22222222-2222-4222-8222-222222222222"
@@ -444,3 +452,79 @@ class OpenBotFilesTests(unittest.TestCase):
 
         bad_version = {**valid_payload, "version": 1}
         self.assertEqual(validate_sidebar_layout_payload(bad_version), ("version",))
+
+    def test_sidebar_pins_validation_dedup_and_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            pins_path = data_dir / SIDEBAR_PINS_FILENAME
+            empty = SidebarPinsSnapshot(agent_ids=frozenset(), channel_ids=frozenset())
+
+            self.assertEqual(read_sidebar_pins(data_dir), empty)
+
+            invalid_files: list[dict[str, object]] = [
+                {"version": 2, "members": {"owner": {"items": [], "updatedAt": "2026-12-05T00:00:00Z"}}},
+                {"version": True, "members": {"owner": {"items": [], "updatedAt": "2026-12-05T00:00:00Z"}}},
+                {"version": 1, "members": []},
+                {"version": 1, "members": {}},
+                {"version": 1, "members": {"owner": {"items": "bad", "updatedAt": "2026-12-05T00:00:00Z"}}},
+                {"version": 1, "members": {"owner": {"items": []}}},
+                {"version": 1, "members": {"owner": {"items": [], "updatedAt": None}}},
+            ]
+            for payload in invalid_files:
+                pins_path.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertEqual(read_sidebar_pins(data_dir), empty)
+
+            pins_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": [
+                                    {"kind": "agent", "id": "a1"},
+                                    {"kind": "channel", "id": "c1"},
+                                    {"kind": "channel", "id": "c1"},
+                                    {"kind": "channel", "id": "c2", "extra": 1},
+                                    {"kind": "channel", "id": ""},
+                                    {"kind": "channel", "id": "x" * 129},
+                                    {"kind": "person", "id": "p1"},
+                                    {"kind": "agent", "id": "a2"},
+                                ],
+                                "updatedAt": "2026-12-05T00:00:00Z",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_sidebar_pins(data_dir),
+                SidebarPinsSnapshot(
+                    agent_ids=frozenset({"a1", "a2"}),
+                    channel_ids=frozenset({"c1"}),
+                ),
+            )
+
+            items_over_limit = [
+                {"kind": "agent", "id": f"a-{i}"} for i in range(600)
+            ] + [
+                {"kind": "channel", "id": f"c-{i}"} for i in range(500)
+            ]
+            pins_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": items_over_limit,
+                                "updatedAt": "2026-12-05T00:00:00Z",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            limited = read_sidebar_pins(data_dir)
+            self.assertEqual(len(limited.agent_ids) + len(limited.channel_ids), SIDEBAR_PIN_LIMIT)
+            self.assertEqual(len(limited.agent_ids), 600)
+            self.assertEqual(len(limited.channel_ids), 400)

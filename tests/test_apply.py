@@ -31,6 +31,8 @@ from openbot_setup.constants import (
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_MAX_FOLDER_DEPTH,
     SIDEBAR_PEOPLE_SECTION_ID,
+    SIDEBAR_PIN_LIMIT,
+    SIDEBAR_PINS_FILENAME,
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
     SIDEBAR_UNASSIGNED_SECTION_ID,
@@ -2398,6 +2400,496 @@ class ApplyTests(unittest.TestCase):
                 rt_dir = root / f"rt-sidebar-{step}"
                 rt_dir.mkdir()
                 export_openbot(output_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(
+                    plan_openbot(config_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+
+    def _assert_valid_openbot_sidebar_pins_file(self, data_dir: Path) -> dict[str, Any]:
+        pins_path = data_dir / SIDEBAR_PINS_FILENAME
+        self.assertTrue(pins_path.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(pins_path.stat().st_mode), 0o600)
+        parsed = json.loads(pins_path.read_text(encoding="utf-8"))
+        self.assertFalse(isinstance(parsed.get("version"), bool))
+        self.assertEqual(parsed.get("version"), 1)
+        members = parsed.get("members")
+        self.assertIsInstance(members, dict)
+        owner = members.get("owner")
+        self.assertIsInstance(owner, dict)
+        self.assertIsInstance(owner.get("updatedAt"), str)
+        self.assertTrue(owner.get("updatedAt"))
+        items = owner.get("items")
+        self.assertIsInstance(items, list)
+        self.assertLessEqual(len(items), SIDEBAR_PIN_LIMIT)
+        seen: set[tuple[str, str]] = set()
+        for item in items:
+            self.assertIsInstance(item, dict)
+            kind = item.get("kind")
+            if kind in {"agent", "channel"}:
+                self.assertEqual(set(item.keys()), {"kind", "id"})
+                item_id = item.get("id")
+                self.assertIsInstance(item_id, str)
+                self.assertTrue(0 < len(item_id) <= SIDEBAR_IDENTIFIER_LIMIT)
+                pin_key = (kind, item_id)
+                self.assertNotIn(pin_key, seen)
+                seen.add(pin_key)
+        return parsed
+
+    def test_channel_pins_lifecycle_order_preservation_and_cleanup(self) -> None:
+        password = "channel-pins-lifecycle-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            meta_b_path = cfg_dir / "agents" / "agent-b" / "metadata.json"
+            meta_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+            meta_b["preferences"]["pinned"] = True
+            meta_b_path.write_text(json.dumps(meta_b, indent=2) + "\n", encoding="utf-8")
+
+            channels_path = cfg_dir / "channels.json"
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            channels.extend(
+                [
+                    {
+                        "key": "ch-2",
+                        "name": "ops",
+                        "title": "Ops",
+                        "instructions": "",
+                        "members": ["agent-a"],
+                        "lead": "agent-a",
+                        "image": None,
+                        "archived": False,
+                        "pinned": True,
+                        "routines": [],
+                    },
+                    {
+                        "key": "ch-3",
+                        "name": "random",
+                        "title": "Random",
+                        "instructions": "",
+                        "members": ["agent-b"],
+                        "lead": "agent-b",
+                        "image": None,
+                        "archived": False,
+                        "routines": [],
+                    },
+                ]
+            )
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            setup_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(setup_plan.operations, ())
+            ch_ids = dict(setup_plan.channel_ids)
+            ch2_id = ch_ids["ch-2"]
+            ch3_id = ch_ids["ch-3"]
+
+            pins_path = data_dir / SIDEBAR_PINS_FILENAME
+            interleaved_items = [
+                {"kind": "agent", "id": "agent-a"},
+                {"kind": "channel", "id": "ch-1"},
+                {"kind": "agent", "id": "agent-b"},
+                {"kind": "channel", "id": ch2_id},
+                {"kind": "future-widget", "id": "w-1"},
+            ]
+            other_member = {
+                "items": [{"kind": "channel", "id": ch2_id}],
+                "updatedAt": "2026-12-05T12:00:00Z",
+            }
+            initial_updated_at = "2026-12-05T12:00:00Z"
+            pins_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "members": {
+                            "owner": {
+                                "items": interleaved_items,
+                                "updatedAt": initial_updated_at,
+                            },
+                            "member-2": other_member,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(pins_path, 0o600)
+
+            exp_dir = root / "exp-check"
+            exp_dir.mkdir()
+            export_openbot(output_dir=exp_dir, openbot_data_dir=data_dir, vault_key=password)
+            exp_channels = {c["key"]: c for c in json.loads((exp_dir / "channels.json").read_text(encoding="utf-8"))}
+            self.assertTrue(exp_channels["ch-1"]["pinned"])
+            self.assertTrue(exp_channels[ch2_id]["pinned"])
+            self.assertNotIn("pinned", exp_channels[ch3_id])
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["title"] = "Updated Title For Unrelated Apply"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            after_unrelated = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+            self.assertEqual(after_unrelated["members"]["owner"]["items"], interleaved_items)
+            self.assertEqual(after_unrelated["members"]["owner"]["updatedAt"], initial_updated_at)
+            self.assertEqual(after_unrelated["members"]["member-2"], other_member)
+
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            for ch in channels:
+                if ch["key"] == "ch-3":
+                    ch["pinned"] = True
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            after_pin_add = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+            self.assertEqual(
+                after_pin_add["members"]["owner"]["items"],
+                [*interleaved_items, {"kind": "channel", "id": ch3_id}],
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            for ch in channels:
+                if ch["key"] == "ch-1":
+                    ch.pop("pinned", None)
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            after_unpin = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+            self.assertEqual(
+                after_unpin["members"]["owner"]["items"],
+                [
+                    {"kind": "agent", "id": "agent-a"},
+                    {"kind": "agent", "id": "agent-b"},
+                    {"kind": "channel", "id": ch2_id},
+                    {"kind": "future-widget", "id": "w-1"},
+                    {"kind": "channel", "id": ch3_id},
+                ],
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            channels = [c for c in json.loads(channels_path.read_text(encoding="utf-8")) if c["key"] != "ch-2"]
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            after_delete = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+            self.assertEqual(
+                after_delete["members"]["owner"]["items"],
+                [
+                    {"kind": "agent", "id": "agent-a"},
+                    {"kind": "agent", "id": "agent-b"},
+                    {"kind": "future-widget", "id": "w-1"},
+                    {"kind": "channel", "id": ch3_id},
+                ],
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            db_ch_ids = {row[0] for row in conn.execute("SELECT channel_id FROM projection_channels").fetchall()}
+            conn.close()
+            self.assertNotIn(ch2_id, db_ch_ids)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            channels.append(
+                {
+                    "key": "ch-brand-new",
+                    "name": "brand-new",
+                    "title": "Brand New",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": "agent-a",
+                    "image": None,
+                    "archived": False,
+                    "pinned": True,
+                    "routines": [],
+                }
+            )
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            plan_after_create = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan_after_create.operations, ())
+            brand_new_id = dict(plan_after_create.channel_ids)["ch-brand-new"]
+            after_create = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+            self.assertEqual(
+                after_create["members"]["owner"]["items"],
+                [
+                    {"kind": "agent", "id": "agent-a"},
+                    {"kind": "agent", "id": "agent-b"},
+                    {"kind": "future-widget", "id": "w-1"},
+                    {"kind": "channel", "id": ch3_id},
+                    {"kind": "channel", "id": brand_new_id},
+                ],
+            )
+            self.assertEqual(after_create["members"]["member-2"], other_member)
+
+            rt_dir = root / "rt-cfg"
+            rt_dir.mkdir()
+            export_openbot(output_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password)
+            rt_channels = {c["key"]: c for c in json.loads((rt_dir / "channels.json").read_text(encoding="utf-8"))}
+            self.assertTrue(rt_channels[brand_new_id]["pinned"])
+            self.assertTrue(rt_channels[ch3_id]["pinned"])
+            self.assertNotIn("pinned", rt_channels["ch-1"])
+
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            bound_channels = {c["key"]: c for c in json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))}
+            self.assertTrue(bound_channels["ch-brand-new"]["pinned"])
+            self.assertTrue(bound_channels["ch-3"]["pinned"])
+            self.assertNotIn("pinned", bound_channels["ch-1"])
+
+            fresh_data = root / "fresh-openbot-data"
+            fresh_data.mkdir()
+            create_empty_v73_db(fresh_data / OPENBOT_DB_FILENAME)
+            fresh_cfg = root / "fresh-cfg"
+            shutil.copytree(cfg_dir, fresh_cfg, ignore=shutil.ignore_patterns(".cache"))
+            for agent_dir in (fresh_cfg / "agents").iterdir():
+                if agent_dir.is_dir():
+                    mpath = agent_dir / "metadata.json"
+                    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                    mdata.get("preferences", {}).pop("pinned", None)
+                    mpath.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+            fresh_channels = json.loads((fresh_cfg / "channels.json").read_text(encoding="utf-8"))
+            for ch in fresh_channels:
+                ch.pop("pinned", None)
+            (fresh_cfg / "channels.json").write_text(json.dumps(fresh_channels, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=fresh_cfg,
+                openbot_data_dir=fresh_data,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertFalse((fresh_data / SIDEBAR_PINS_FILENAME).exists())
+
+    def test_sidebar_pins_property_convergence_order_and_openbot_contract(self) -> None:
+        rng = random.Random(20261210)
+        password = "pins-prop-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-prop-pins"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            base_agent = json.loads((cfg_dir / "agents" / "agent-b" / "metadata.json").read_text(encoding="utf-8"))
+            all_agents = ["alpha", "beta", "gamma", "delta"]
+            all_channels = ["ch-alpha", "ch-beta", "ch-gamma", "ch-delta"]
+
+            for step in range(30):
+                agents_root = cfg_dir / "agents"
+                for d in list(agents_root.iterdir()):
+                    if d.is_dir():
+                        shutil.rmtree(d)
+
+                active_agents = sorted(rng.sample(all_agents, rng.randint(1, len(all_agents))))
+                desired_pinned_agents: set[str] = set()
+                for ak in active_agents:
+                    agent_dir = agents_root / ak
+                    agent_dir.mkdir()
+                    entry = copy.deepcopy(base_agent)
+                    entry["name"] = f"Agent {ak}"
+                    entry["routines"] = []
+                    entry["oneTimeRoutines"] = []
+                    prefs: dict[str, Any] = {"autoApprove": True}
+                    is_pinned = rng.random() < 0.5
+                    if is_pinned:
+                        prefs["pinned"] = True
+                        desired_pinned_agents.add(ak)
+                    elif rng.random() < 0.5:
+                        prefs["pinned"] = False
+                    entry["preferences"] = prefs
+                    (agent_dir / "metadata.json").write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+
+                active_channels = sorted(rng.sample(all_channels, rng.randint(0, len(all_channels))))
+                desired_pinned_channels: set[str] = set()
+                channels_payload: list[dict[str, Any]] = []
+                for ck in active_channels:
+                    ch_entry: dict[str, Any] = {
+                        "key": ck,
+                        "name": ck,
+                        "title": "",
+                        "instructions": "",
+                        "members": [active_agents[0]],
+                        "lead": active_agents[0],
+                        "image": None,
+                        "archived": False,
+                        "routines": [],
+                    }
+                    is_pinned = rng.random() < 0.5
+                    if is_pinned:
+                        ch_entry["pinned"] = True
+                        desired_pinned_channels.add(ck)
+                    elif rng.random() < 0.5:
+                        ch_entry["pinned"] = False
+                    channels_payload.append(ch_entry)
+
+                (cfg_dir / "channels.json").write_text(json.dumps(channels_payload, indent=2) + "\n", encoding="utf-8")
+                (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+                (cfg_dir / "vault.json").write_text(
+                    json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                settings = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
+                settings["sidebarSections"] = []
+                settings["routineFlows"] = []
+                settings["routineFlowPositions"] = []
+                (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                stored_pins = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+                plan_after = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(plan_after.operations, (), f"step={step}: {plan_after.operations}")
+
+                agent_id_by_key = dict(plan_after.agent_ids)
+                channel_id_by_key = dict(plan_after.channel_ids)
+                expected_agent_ids = {agent_id_by_key[k] for k in desired_pinned_agents}
+                expected_channel_ids = {channel_id_by_key[k] for k in desired_pinned_channels}
+                stored_items = stored_pins["members"]["owner"]["items"]
+                self.assertEqual(
+                    {item["id"] for item in stored_items if item["kind"] == "agent"},
+                    expected_agent_ids,
+                )
+                self.assertEqual(
+                    {item["id"] for item in stored_items if item["kind"] == "channel"},
+                    expected_channel_ids,
+                )
+
+                shuffled_items = list(stored_items)
+                rng.shuffle(shuffled_items)
+                shuffled_payload = {
+                    **stored_pins,
+                    "members": {
+                        **stored_pins["members"],
+                        "owner": {
+                            "items": shuffled_items,
+                            "updatedAt": f"2026-12-10T00:00:{step:02d}Z",
+                        },
+                    },
+                }
+                pins_path = data_dir / SIDEBAR_PINS_FILENAME
+                pins_path.write_text(json.dumps(shuffled_payload), encoding="utf-8")
+                os.chmod(pins_path, 0o600)
+
+                plan_after_shuffle = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(plan_after_shuffle.operations, (), f"step={step} after ui shuffle")
+
+                first_agent_meta_path = cfg_dir / "agents" / active_agents[0] / "metadata.json"
+                first_meta = json.loads(first_agent_meta_path.read_text(encoding="utf-8"))
+                first_meta["title"] = f"Title step {step}"
+                first_agent_meta_path.write_text(json.dumps(first_meta, indent=2) + "\n", encoding="utf-8")
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                after_unrelated = self._assert_valid_openbot_sidebar_pins_file(data_dir)
+                self.assertEqual(after_unrelated["members"]["owner"]["items"], shuffled_items)
+                self.assertEqual(
+                    after_unrelated["members"]["owner"]["updatedAt"],
+                    f"2026-12-10T00:00:{step:02d}Z",
+                )
+
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                bound_channels = {
+                    c["key"]: c
+                    for c in json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))
+                }
+                for ck in active_channels:
+                    if ck in desired_pinned_channels:
+                        self.assertTrue(bound_channels[ck]["pinned"])
+                    else:
+                        self.assertNotIn("pinned", bound_channels[ck])
+                for ak in active_agents:
+                    bound_meta = json.loads(
+                        (cfg_dir / "agents" / ak / "metadata.json").read_text(encoding="utf-8")
+                    )
+                    if ak in desired_pinned_agents:
+                        self.assertTrue(bound_meta["preferences"]["pinned"])
+                    else:
+                        self.assertNotIn("pinned", bound_meta.get("preferences", {}))
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+
+                rt_dir = root / f"rt-pins-{step}"
+                rt_dir.mkdir()
+                export_openbot(output_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password)
+                rt_channels = {
+                    c["key"]: c
+                    for c in json.loads((rt_dir / "channels.json").read_text(encoding="utf-8"))
+                }
+                for ck in active_channels:
+                    cid = channel_id_by_key[ck]
+                    if ck in desired_pinned_channels:
+                        self.assertTrue(rt_channels[cid]["pinned"])
+                    else:
+                        self.assertNotIn("pinned", rt_channels[cid])
                 self.assertEqual(
                     plan_openbot(config_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                     (),

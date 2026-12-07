@@ -28,6 +28,7 @@ from .constants import (
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_MAX_FOLDER_DEPTH,
     SIDEBAR_PEOPLE_SECTION_ID,
+    SIDEBAR_PIN_LIMIT,
     SIDEBAR_PINS_FILENAME,
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
@@ -39,6 +40,12 @@ from .constants import (
 from .errors import ExportError, VaultError
 from .filesystem import is_regular_directory, is_regular_file, read_json_file
 from .safe_storage import SafeStorageResolver
+
+
+@dataclass(frozen=True)
+class SidebarPinsSnapshot:
+    agent_ids: frozenset[str]
+    channel_ids: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -70,6 +77,7 @@ class OpenBotFilesSnapshot:
     mcp_server_agents: dict[str, frozenset[str] | None] = field(default_factory=dict)
     sidebar_section_order: tuple[str, ...] = ()
     sidebar_layout_issues: tuple[str, ...] = ()
+    pinned_channel_ids: frozenset[str] = frozenset()
 
 
 def _read_optional_json_object(path: Path, label: str) -> dict[str, Any] | None:
@@ -350,31 +358,54 @@ def read_approval_automation(data_dir: Path) -> tuple[bool, dict[str, bool]]:
     )
 
 
-def read_sidebar_pins(data_dir: Path) -> frozenset[str]:
+def read_sidebar_pins(data_dir: Path) -> SidebarPinsSnapshot:
+    empty = SidebarPinsSnapshot(agent_ids=frozenset(), channel_ids=frozenset())
     parsed = _read_optional_json_object(
         data_dir / SIDEBAR_PINS_FILENAME,
         "sidebar pins",
     )
-    if parsed is None or parsed.get("version") != 1:
-        return frozenset()
+    if parsed is None:
+        return empty
+    version = parsed.get("version")
+    if isinstance(version, bool) or version != 1:
+        return empty
     members = parsed.get("members")
     if not isinstance(members, dict):
-        return frozenset()
+        return empty
     owner_entry = members.get(OWNER_KEY)
     if not isinstance(owner_entry, dict):
-        return frozenset()
+        return empty
     items = owner_entry.get("items")
-    if not isinstance(items, list):
-        return frozenset()
-    pinned: set[str] = set()
+    if not isinstance(items, list) or not isinstance(owner_entry.get("updatedAt"), str):
+        return empty
+    pinned_agents: set[str] = set()
+    pinned_channels: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for item in items:
+        if not isinstance(item, dict) or set(item.keys()) != {"kind", "id"}:
+            continue
+        kind = item.get("kind")
+        item_id = item.get("id")
         if (
-            isinstance(item, dict)
-            and item.get("kind") == "agent"
-            and isinstance(item.get("id"), str)
+            kind not in {"agent", "channel"}
+            or not isinstance(item_id, str)
+            or not (0 < len(item_id) <= SIDEBAR_IDENTIFIER_LIMIT)
         ):
-            pinned.add(item["id"])
-    return frozenset(pinned)
+            continue
+        key = (kind, item_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind == "agent":
+            pinned_agents.add(item_id)
+        else:
+            pinned_channels.add(item_id)
+        if len(seen) >= SIDEBAR_PIN_LIMIT:
+            break
+    return SidebarPinsSnapshot(
+        agent_ids=frozenset(pinned_agents),
+        channel_ids=frozenset(pinned_channels),
+    )
 
 
 def is_uuid_v4(value: Any) -> bool:
@@ -889,7 +920,7 @@ def read_files_snapshot(
         raise ExportError(f"OpenBot data directory not found: {data_dir}")
     server_preferences = read_server_preferences(data_dir)
     default_auto_approve, auto_approve_overrides = read_approval_automation(data_dir)
-    pinned_agent_ids = read_sidebar_pins(data_dir)
+    sidebar_pins = read_sidebar_pins(data_dir)
     _, agent_notification_levels = _read_notification_levels_file(data_dir)
     layout = read_sidebar_layout(data_dir)
     custom_providers = read_custom_providers(data_dir, storage)
@@ -901,7 +932,7 @@ def read_files_snapshot(
         server_preferences=server_preferences,
         default_auto_approve=default_auto_approve,
         auto_approve_overrides=auto_approve_overrides,
-        pinned_agent_ids=pinned_agent_ids,
+        pinned_agent_ids=sidebar_pins.agent_ids,
         agent_notification_levels=agent_notification_levels,
         sidebar_sections=layout.sections,
         sidebar_agent_assignments=layout.assignments,
@@ -916,4 +947,5 @@ def read_files_snapshot(
         mcp_server_agents=mcp_server_agents,
         sidebar_section_order=layout.section_order,
         sidebar_layout_issues=layout.issues,
+        pinned_channel_ids=sidebar_pins.channel_ids,
     )

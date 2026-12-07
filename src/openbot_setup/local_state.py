@@ -20,6 +20,7 @@ from .constants import (
     MAX_WORKFLOWS,
     RESERVED_MCP_SERVER_NAMES,
     SIDEBAR_MAX_FOLDER_DEPTH,
+    SIDEBAR_PIN_LIMIT,
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
 )
@@ -226,6 +227,8 @@ def normalize_channel_for_plan(channel: dict[str, Any]) -> dict[str, Any]:
         normalized["isolated"] = channel["isolated"]
     if channel.get("icon"):
         normalized["icon"] = channel["icon"]
+    if channel.get("pinned"):
+        normalized["pinned"] = True
     return normalized
 
 
@@ -604,6 +607,8 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                 is_agent=True,
             )
         prefs = _require_dict(agent.get("preferences", {}), f"{label}.preferences")
+        if "pinned" in prefs:
+            _require_bool(prefs["pinned"], f"{label}.preferences.pinned")
         if "apiKeyNames" in prefs:
             for k_idx, key_name in enumerate(_require_list(prefs["apiKeyNames"], f"{label}.preferences.apiKeyNames")):
                 name_str = _require_str(key_name, f"{label}.preferences.apiKeyNames[{k_idx}]")
@@ -656,7 +661,19 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                 channel_routine_keys,
                 is_agent=False,
             )
+        if "pinned" in channel:
+            _require_bool(channel["pinned"], f"{label}.pinned")
         channels.append(copy.deepcopy(channel))
+
+    pinned_total = sum(
+        1 for agent in agents if agent.get("preferences", {}).get("pinned")
+    ) + sum(
+        1 for channel in channels if channel.get("pinned")
+    )
+    if pinned_total > SIDEBAR_PIN_LIMIT:
+        raise PlanError(
+            f"sidebar pins: exceeds maximum of {SIDEBAR_PIN_LIMIT} pinned agents and channels"
+        )
 
     raw_mcp = _require_list(
         _read_plan_json(resolved_dir / "mcp.json", "mcp.json"),

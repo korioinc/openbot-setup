@@ -391,6 +391,7 @@ def build_plan(
         files,
         projection_bindings,
         include_empty_channel_ids=preserved_empty_channel_ids,
+        include_workspace_skills=False,
         error_cls=PlanError,
     )
 

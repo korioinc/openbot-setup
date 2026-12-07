@@ -140,6 +140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"mcp_servers={len(snap.mcp)}, "
                 f"custom_providers={len(snap.settings['customProviders'])}, "
                 f"workflows={len(snap.workflows)}, "
+                f"cached_skills={len(snap.cached_skills)}, "
                 f"vault_logins={len(vault['logins'])}, "
                 f"vault_cards={len(vault['cards'])}, "
                 f"vault_contact_info={len(vault['contact_info'])}, "

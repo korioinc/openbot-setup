@@ -6,11 +6,13 @@ import os
 import shutil
 import tempfile
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 
 from .constants import (
     MANAGED_SKILL_FOLDERS,
     OPENBOT_METADATA_DIRNAME,
+    SKILLS_CACHE_DIRNAME,
     SKILLS_DIRNAME,
     SKILLS_DISABLED_DIRNAME,
     SKILLS_LOCK_FILENAME,
@@ -147,36 +149,44 @@ def read_workspace_locked_skill_slugs(
     return frozenset(locked)
 
 
-def discover_workspace_skill_dirs(
+def classify_workspace_skills(
     workspace_path: str | None,
+    shared_skills: dict[str, Path],
     *,
     error_cls: type[OpenBotSetupError] = ExportError,
-) -> dict[str, Path]:
+) -> tuple[dict[str, Path], dict[str, Path]]:
     if not workspace_path:
-        return {}
+        return {}, {}
     workspace = Path(workspace_path)
     if not is_regular_directory(workspace):
-        return {}
+        return {}, {}
     locked_folded = read_workspace_locked_skill_slugs(workspace, error_cls=error_cls)
-    discovered: dict[str, Path] = {}
+    seen: set[str] = set()
+    managed: dict[str, Path] = {}
+    cached: dict[str, Path] = {}
     for folder_parts in MANAGED_SKILL_FOLDERS:
         skills_root = workspace.joinpath(*folder_parts)
         if not is_regular_directory(skills_root):
             continue
         for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
             slug = entry.name
-            if slug in discovered or slug in {".", ".."}:
+            if slug in seen or slug in {".", ".."}:
                 continue
             if not is_regular_directory(entry):
                 continue
-            if _has_workspace_ownership_marker(workspace, slug) or _is_locked_skill(
-                slug, locked_folded
-            ):
+            if _has_workspace_ownership_marker(workspace, slug):
                 continue
             if not is_regular_file(entry / "SKILL.md"):
                 continue
-            discovered[slug] = entry
-    return {slug: discovered[slug] for slug in sorted(discovered.keys())}
+            seen.add(slug)
+            if not _is_locked_skill(slug, locked_folded) and slug in shared_skills:
+                managed[slug] = entry
+            else:
+                cached[slug] = entry
+    return (
+        {slug: managed[slug] for slug in sorted(managed.keys())},
+        {slug: cached[slug] for slug in sorted(cached.keys())},
+    )
 
 
 def workspace_managed_skill_digests(
@@ -283,6 +293,76 @@ def _copy_skill_tree(source_dir: Path, dest_dir: Path) -> None:
             shutil.copy2(entry, target)
         else:
             raise ExportError(f"unsupported filesystem entry in skill source: {entry}")
+
+
+def _tree_bytes_manifest(root: Path) -> list[tuple[str, str, bytes | None]]:
+    manifest: list[tuple[str, str, bytes | None]] = []
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        if path.name == ".DS_Store":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise ExportError(f"skill tree contains symlink: {path}")
+        if path.is_dir():
+            manifest.append((rel, "dir", None))
+        elif path.is_file():
+            manifest.append((rel, "file", path.read_bytes()))
+        else:
+            raise ExportError(f"skill tree contains unsupported entry: {path}")
+    return manifest
+
+
+def export_cached_skills(
+    output_dir: Path,
+    cached_entries: Sequence[tuple[str, str, Path]],
+) -> bool:
+    skills_root = output_dir / SKILLS_DIRNAME
+    if skills_root.exists() or skills_root.is_symlink():
+        if not is_regular_directory(skills_root):
+            raise ExportError(f"skills path is not a regular directory: {skills_root}")
+    cache_root = skills_root / SKILLS_CACHE_DIRNAME
+    if cache_root.exists() or cache_root.is_symlink():
+        if not is_regular_directory(cache_root):
+            raise ExportError(f"skills cache path is not a regular directory: {cache_root}")
+
+    if not cached_entries:
+        if cache_root.exists():
+            shutil.rmtree(cache_root)
+            return True
+        return False
+
+    skills_root.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".skills-cache-stage-", dir=skills_root))
+    backup: Path | None = None
+    moved_old = False
+    committed = False
+    try:
+        for agent_key, slug, source_dir in cached_entries:
+            _copy_skill_tree(source_dir, stage / agent_key / "skills" / slug)
+
+        if cache_root.exists() and _tree_bytes_manifest(stage) == _tree_bytes_manifest(cache_root):
+            return False
+
+        if cache_root.exists():
+            backup = Path(tempfile.mkdtemp(prefix=".skills-cache-backup-", dir=skills_root))
+            os.replace(cache_root, backup / SKILLS_CACHE_DIRNAME)
+            moved_old = True
+        os.replace(stage, cache_root)
+        committed = True
+        return True
+    except Exception:
+        if not committed and moved_old and backup is not None:
+            saved = backup / SKILLS_CACHE_DIRNAME
+            if saved.exists() and not cache_root.exists():
+                try:
+                    os.replace(saved, cache_root)
+                except OSError:
+                    pass
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _replace_skill_dir_atomic(skills_root: Path, slug: str, source_dir: Path) -> None:

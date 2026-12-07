@@ -12,6 +12,7 @@
     "isolated": true,
     "image": null,
     "archived": false,
+    "pinned": true,
     "routines": [
       {
         "key": "daily-review-standup",

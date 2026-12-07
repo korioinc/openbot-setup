@@ -25,6 +25,7 @@ CUSTOM_PROVIDERS_FILENAME = "openbot-custom-providers-v1.json"
 CUSTOM_AGENTS_FILENAME = "custom-agents.json"
 SIDEBAR_LAYOUT_FILENAME = "openbot-sidebar-layout-v1.json"
 SIDEBAR_PINS_FILENAME = "openbot-sidebar-pins-v1.json"
+SIDEBAR_PIN_LIMIT = 1000
 SIDEBAR_PEOPLE_SECTION_ID = "people"
 SIDEBAR_UNASSIGNED_SECTION_ID = "unassigned"
 SIDEBAR_SECTIONS_LIMIT = 100
@@ -65,6 +66,7 @@ MANAGED_SKILL_FOLDERS = (
 )
 SKILL_OWNERSHIP_MARKER = ".openbot-managed.json"
 SKILLS_DIRNAME = "skills"
+SKILLS_CACHE_DIRNAME = ".cache"
 OPENBOT_METADATA_DIRNAME = ".openbot"
 SKILLS_LOCK_FILENAME = "skills-lock.json"
 SKILLS_DISABLED_DIRNAME = "skills-disabled"

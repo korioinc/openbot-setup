@@ -20,7 +20,7 @@ from .errors import ExportError, OpenBotSetupError
 from .openbot_db import OpenBotDatabaseSnapshot
 from .openbot_files import OpenBotFilesSnapshot, resolve_sidebar_folder_parents
 from .instructions import read_workspace_instructions
-from .skills import discover_workspace_skill_dirs, skill_tree_manifest
+from .skills import classify_workspace_skills, skill_tree_manifest
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,7 @@ class ExportSnapshot:
     vault: dict[str, Any]
     schema_version: int | None
     bindings: tuple[ResourceBinding, ...] = ()
+    cached_skills: tuple[tuple[str, str, Path], ...] = ()
     skill_warnings: tuple[str, ...] = ()
     agent_instructions: tuple[tuple[str, str], ...] = ()
     channel_ids: tuple[str, ...] = ()
@@ -249,11 +250,13 @@ def _build_agents(
     existing_bindings: Sequence[ResourceBinding] = (),
     shared_skills: dict[str, Path] | None = None,
     *,
+    include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, str],
     set[str],
+    list[tuple[str, str, Path]],
     list[str],
     list[tuple[str, str]],
 ]:
@@ -262,6 +265,7 @@ def _build_agents(
 
     routine_keys: set[str] = set()
     exported_agents: list[dict[str, Any]] = []
+    cached_skills: list[tuple[str, str, Path]] = []
     skill_warnings: list[str] = []
     agent_instructions: list[tuple[str, str]] = []
     for agent in db.agents:
@@ -271,19 +275,21 @@ def _build_agents(
         if instr_text:
             agent_instructions.append((key, instr_text))
         skills: list[str] = []
-        if shared:
-            skill_dirs = discover_workspace_skill_dirs(
+        if include_workspace_skills:
+            managed_dirs, cached_dirs = classify_workspace_skills(
                 agent.get("workspacePath"),
+                shared,
                 error_cls=error_cls,
             )
             managed_refs: list[str] = []
-            for slug, source_dir in skill_dirs.items():
-                if slug in shared:
-                    managed_refs.append(slug)
-                    if skill_tree_manifest(source_dir) != skill_tree_manifest(shared[slug]):
-                        skill_warnings.append(
-                            f"managed skill {slug!r} in agent {key!r} differs from library copy; library copy preserved"
-                        )
+            for slug, source_dir in managed_dirs.items():
+                managed_refs.append(slug)
+                if skill_tree_manifest(source_dir) != skill_tree_manifest(shared[slug]):
+                    skill_warnings.append(
+                        f"managed skill {slug!r} in agent {key!r} differs from library copy; library copy preserved"
+                    )
+            for slug, source_dir in cached_dirs.items():
+                cached_skills.append((key, slug, source_dir))
             skills = sorted(managed_refs)
         all_routines = db.agent_routines.get(agent_id, [])
         for routine in all_routines:
@@ -343,6 +349,7 @@ def _build_agents(
         exported_agents,
         agent_keys,
         routine_keys,
+        cached_skills,
         skill_warnings,
         sorted(agent_instructions),
     )
@@ -350,6 +357,7 @@ def _build_agents(
 
 def _build_channels(
     db: OpenBotDatabaseSnapshot,
+    files: OpenBotFilesSnapshot,
     agent_keys: dict[str, str],
     existing_bindings: Sequence[ResourceBinding] = (),
     *,
@@ -429,6 +437,8 @@ def _build_channels(
             entry["icon"] = channel["icon"]
         entry["image"] = None
         entry["archived"] = bool(channel.get("archived", False))
+        if channel_id in files.pinned_channel_ids:
+            entry["pinned"] = True
         entry["routines"] = recurring
         if one_time:
             entry["oneTimeRoutines"] = one_time
@@ -675,17 +685,20 @@ def build_export_snapshot(
     shared_skills: dict[str, Path] | None = None,
     *,
     include_empty_channel_ids: frozenset[str] = frozenset(),
+    include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
 ) -> ExportSnapshot:
-    agents, agent_keys, routine_keys, skill_warnings, agent_instructions = _build_agents(
+    agents, agent_keys, routine_keys, cached_skills, skill_warnings, agent_instructions = _build_agents(
         db,
         files,
         existing_bindings,
         shared_skills,
+        include_workspace_skills=include_workspace_skills,
         error_cls=error_cls,
     )
     channels, channel_keys, ordered_channel_ids = _build_channels(
         db,
+        files,
         agent_keys,
         existing_bindings,
         include_empty_channel_ids=include_empty_channel_ids,
@@ -716,6 +729,7 @@ def build_export_snapshot(
         vault=vault,
         schema_version=db.schema_version,
         bindings=bindings,
+        cached_skills=tuple(cached_skills),
         skill_warnings=tuple(skill_warnings),
         agent_instructions=tuple(agent_instructions),
         channel_ids=tuple(ordered_channel_ids),
