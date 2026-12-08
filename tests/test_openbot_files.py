@@ -10,8 +10,10 @@ from openbot_setup.constants import (
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     MCP_ACCESS_FILENAME,
+    SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PIN_LIMIT,
     SIDEBAR_PINS_FILENAME,
@@ -528,3 +530,109 @@ class OpenBotFilesTests(unittest.TestCase):
             self.assertEqual(len(limited.agent_ids) + len(limited.channel_ids), SIDEBAR_PIN_LIMIT)
             self.assertEqual(len(limited.agent_ids), 600)
             self.assertEqual(len(limited.channel_ids), 400)
+
+    def test_context_compaction_sizes_read_validation_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            claude_path = data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]
+            sizes_path = data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]
+
+            prefs_missing = read_server_preferences(data_dir)
+            self.assertEqual(prefs_missing["contextCompactionSizes"], [])
+
+            for claude_tokens in (None, 100_000, DEFAULT_CONTEXT_COMPACTION_SIZE, 600_000, 1_000_000):
+                claude_path.write_text(
+                    json.dumps({"version": 1, "tokens": claude_tokens}),
+                    encoding="utf-8",
+                )
+                sizes_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "sizes": {
+                                "pi": 600_000,
+                                "opencode": 1_000_000,
+                                "codex": 100_000,
+                                "deepseek": DEFAULT_CONTEXT_COMPACTION_SIZE,
+                                "antigravity": None,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                expected = [
+                    {"provider": "antigravity", "tokens": None},
+                    *(
+                        [{"provider": "claude", "tokens": claude_tokens}]
+                        if claude_tokens != DEFAULT_CONTEXT_COMPACTION_SIZE
+                        else []
+                    ),
+                    {"provider": "codex", "tokens": 100_000},
+                    {"provider": "opencode", "tokens": 1_000_000},
+                    {"provider": "pi", "tokens": 600_000},
+                ]
+                prefs = read_server_preferences(data_dir)
+                self.assertEqual(prefs["contextCompactionSizes"], expected)
+
+            sizes_path.unlink()
+            invalid_claude_payloads: list[dict[str, object]] = [
+                {"version": 2, "tokens": None},
+                {"version": True, "tokens": None},
+                {"version": 1},
+                {"version": 1, "tokens": True},
+                {"version": 1, "tokens": False},
+                {"version": 1, "tokens": 99_999},
+                {"version": 1, "tokens": 1_000_001},
+                {"version": 1, "tokens": "200000"},
+                {"version": 1, "tokens": 200000.0},
+            ]
+            for payload in invalid_claude_payloads:
+                claude_path.write_text(json.dumps(payload), encoding="utf-8")
+                prefs = read_server_preferences(data_dir)
+                self.assertEqual(
+                    prefs["contextCompactionSizes"],
+                    [],
+                    msg=f"failed fallback for {payload!r}",
+                )
+
+            claude_path.write_text(json.dumps({"version": 1, "tokens": 400_000}), encoding="utf-8")
+            for bad_sizes_file in (
+                {"version": 2, "sizes": {"pi": 600_000}},
+                {"version": True, "sizes": {"pi": 600_000}},
+                {"version": 1, "sizes": []},
+            ):
+                sizes_path.write_text(json.dumps(bad_sizes_file), encoding="utf-8")
+                prefs = read_server_preferences(data_dir)
+                self.assertEqual(
+                    prefs["contextCompactionSizes"],
+                    [{"provider": "claude", "tokens": 400_000}],
+                )
+
+            sizes_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sizes": {
+                            "claude": None,
+                            "unknown": 600_000,
+                            "codex": 99_999,
+                            "opencode": 1_000_001,
+                            "deepseek": True,
+                            "inception": "600k",
+                            "openrouter": 200000.5,
+                            "antigravity": None,
+                            "pi": 600_000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            filtered = read_server_preferences(data_dir)
+            self.assertEqual(
+                filtered["contextCompactionSizes"],
+                [
+                    {"provider": "antigravity", "tokens": None},
+                    {"provider": "claude", "tokens": 400_000},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            )

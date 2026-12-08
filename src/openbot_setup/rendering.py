@@ -41,6 +41,34 @@ def _format_value(value: Any, *, sensitive: bool) -> str:
     return encoded
 
 
+def _format_dict_diff_lines(
+    prefix: str,
+    before_map: dict[str, Any],
+    after_map: dict[str, Any],
+    action: str,
+) -> list[str]:
+    if action == "create":
+        return [
+            f"      + {prefix}.{key}: {_format_value(after_map[key], sensitive=False)}"
+            for key in sorted(after_map)
+        ]
+    lines: list[str] = []
+    for key in sorted(set(before_map) | set(after_map)):
+        in_before = key in before_map
+        in_after = key in after_map
+        if not in_before:
+            after_val = _format_value(after_map[key], sensitive=False)
+            lines.append(f"      + {prefix}.{key}: {after_val}")
+        elif not in_after:
+            before_val = _format_value(before_map[key], sensitive=False)
+            lines.append(f"      - {prefix}.{key}: {before_val}")
+        elif before_map[key] != after_map[key]:
+            before_val = _format_value(before_map[key], sensitive=False)
+            after_val = _format_value(after_map[key], sensitive=False)
+            lines.append(f"      ~ {prefix}.{key}: {before_val} -> {after_val}")
+    return lines
+
+
 def _format_change_lines(change: FieldChange, action: str) -> list[str]:
     if (
         change.field == "skills"
@@ -49,26 +77,23 @@ def _format_change_lines(change: FieldChange, action: str) -> list[str]:
     ):
         before_map = change.before if isinstance(change.before, dict) else {}
         after_map = change.after if isinstance(change.after, dict) else {}
-        if action == "create":
-            return [
-                f"      + skills.{slug}: {_format_value(after_map[slug], sensitive=False)}"
-                for slug in sorted(after_map)
-            ]
-        lines: list[str] = []
-        for slug in sorted(set(before_map) | set(after_map)):
-            in_before = slug in before_map
-            in_after = slug in after_map
-            if not in_before:
-                after_val = _format_value(after_map[slug], sensitive=False)
-                lines.append(f"      + skills.{slug}: {after_val}")
-            elif not in_after:
-                before_val = _format_value(before_map[slug], sensitive=False)
-                lines.append(f"      - skills.{slug}: {before_val}")
-            elif before_map[slug] != after_map[slug]:
-                before_val = _format_value(before_map[slug], sensitive=False)
-                after_val = _format_value(after_map[slug], sensitive=False)
-                lines.append(f"      ~ skills.{slug}: {before_val} -> {after_val}")
-        return lines
+        return _format_dict_diff_lines("skills", before_map, after_map, action)
+    if (
+        change.field == "contextCompactionSizes"
+        and (change.before is None or isinstance(change.before, list))
+        and (change.after is None or isinstance(change.after, list))
+    ):
+        before_map = {
+            str(item["provider"]): item.get("tokens")
+            for item in (change.before or [])
+            if isinstance(item, dict) and isinstance(item.get("provider"), str) and "tokens" in item
+        }
+        after_map = {
+            str(item["provider"]): item.get("tokens")
+            for item in (change.after or [])
+            if isinstance(item, dict) and isinstance(item.get("provider"), str) and "tokens" in item
+        }
+        return _format_dict_diff_lines("contextCompactionSizes", before_map, after_map, action)
     if (
         change.field == "mcpServers"
         and (change.before is None or isinstance(change.before, list))

@@ -117,7 +117,7 @@ Managed files in the repository directory (see [example/](example/) for a sample
 - `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md`
 - `channels.json` (supports optional `"pinned": true` for pinned sidebar channels)
 - `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
-- `server.json`
+- `server.json` (`contextCompactionSizes` stores per-provider overrides differing from OpenBot's `200000`-token default as `[{"provider", "tokens"}]`, accepting `100000`–`1000000`; legacy `claudeCompactWindow` is accepted and migrated by `fmt`)
 - `settings.json` (`sidebarSections` supports nested folders via `parent` plus `agentKeys` and `channelKeys`)
 - `vault.json`
 - `workflows.json`

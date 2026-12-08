@@ -27,6 +27,7 @@ from openbot_setup.constants import (
     OPENBOT_DB_FILENAME,
     RUN_MARKER_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
+    SERVER_PREFERENCE_FILES,
     SIDEBAR_IDENTIFIER_LIMIT,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_MAX_FOLDER_DEPTH,
@@ -2894,3 +2895,239 @@ class ApplyTests(unittest.TestCase):
                     plan_openbot(config_dir=rt_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                     (),
                 )
+
+    def test_context_compaction_sizes_lifecycle_reset_and_legacy_migration(self) -> None:
+        password = "apply-compaction-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            server_path = cfg_dir / "server.json"
+            server = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(server["contextCompactionSizes"], [])
+
+            server["contextCompactionSizes"] = [
+                {"provider": "pi", "tokens": 600_000},
+                {"provider": "opencode", "tokens": 1_000_000},
+                {"provider": "codex", "tokens": None},
+                {"provider": "claude", "tokens": None},
+            ]
+            server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
+            self.assertIn("+ contextCompactionSizes.claude: null", plan_res.stdout)
+            self.assertIn("+ contextCompactionSizes.codex: null", plan_res.stdout)
+            self.assertIn("+ contextCompactionSizes.opencode: 1000000", plan_res.stdout)
+            self.assertIn("+ contextCompactionSizes.pi: 600000", plan_res.stdout)
+
+            apply_res = self._run_cli(
+                [
+                    "apply",
+                    "--dir",
+                    str(cfg_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                    "--auto-approve",
+                ],
+                cwd=root,
+            )
+            self.assertEqual(apply_res.returncode, 0, apply_res.stderr)
+            self.assertIn("Apply complete!", apply_res.stdout)
+
+            claude_file = data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]
+            sizes_file = data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]
+            self.assertEqual(
+                json.loads(claude_file.read_text(encoding="utf-8")),
+                {"version": 1, "tokens": None},
+            )
+            self.assertEqual(
+                json.loads(sizes_file.read_text(encoding="utf-8")),
+                {
+                    "version": 1,
+                    "sizes": {
+                        "codex": None,
+                        "opencode": 1_000_000,
+                        "pi": 600_000,
+                    },
+                },
+            )
+
+            plan_clean = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_clean.returncode, 0, plan_clean.stderr)
+            self.assertEqual(plan_clean.stdout, "No changes.\n")
+
+            reexport = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(reexport.returncode, 0, reexport.stderr)
+            self.assertIn("(updated)", reexport.stdout)
+            self.assertEqual(
+                json.loads(server_path.read_text(encoding="utf-8"))["contextCompactionSizes"],
+                [
+                    {"provider": "claude", "tokens": None},
+                    {"provider": "codex", "tokens": None},
+                    {"provider": "opencode", "tokens": 1_000_000},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            )
+            reexport_again = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(reexport_again.returncode, 0, reexport_again.stderr)
+            self.assertIn("(already current)", reexport_again.stdout)
+
+            server["contextCompactionSizes"] = [
+                {"provider": "claude", "tokens": None},
+                {"provider": "codex", "tokens": None},
+                {"provider": "opencode", "tokens": 1_000_000},
+                {"provider": "pi", "tokens": 400_000},
+            ]
+            server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+            plan_update = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_update.returncode, 0, plan_update.stderr)
+            self.assertIn("~ contextCompactionSizes.pi: 600000 -> 400000", plan_update.stdout)
+            apply_update = self._run_cli(
+                [
+                    "apply",
+                    "--dir",
+                    str(cfg_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                    "--auto-approve",
+                ],
+                cwd=root,
+            )
+            self.assertEqual(apply_update.returncode, 0, apply_update.stderr)
+
+            server["contextCompactionSizes"] = [
+                {"provider": "codex", "tokens": None},
+                {"provider": "opencode", "tokens": 1_000_000},
+            ]
+            server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+
+            plan_remove = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_remove.returncode, 0, plan_remove.stderr)
+            self.assertIn("- contextCompactionSizes.claude: null", plan_remove.stdout)
+            self.assertIn("- contextCompactionSizes.pi: 400000", plan_remove.stdout)
+
+            apply_reset = self._run_cli(
+                [
+                    "apply",
+                    "--dir",
+                    str(cfg_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                    "--auto-approve",
+                ],
+                cwd=root,
+            )
+            self.assertEqual(apply_reset.returncode, 0, apply_reset.stderr)
+            self.assertEqual(
+                json.loads(claude_file.read_text(encoding="utf-8")),
+                {"version": 1, "tokens": 200_000},
+            )
+            self.assertEqual(
+                json.loads(sizes_file.read_text(encoding="utf-8")),
+                {
+                    "version": 1,
+                    "sizes": {
+                        "codex": None,
+                        "opencode": 1_000_000,
+                    },
+                },
+            )
+
+            sizes_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sizes": {
+                            "codex": None,
+                            "opencode": 1_000_000,
+                            "pi": 200_000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plan_explicit_default = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_explicit_default.returncode, 0, plan_explicit_default.stderr)
+            self.assertEqual(plan_explicit_default.stdout, "No changes.\n")
+
+            legacy_server = {k: v for k, v in server.items() if k != "contextCompactionSizes"}
+            legacy_server["claudeCompactWindow"] = None
+            server_path.write_text(json.dumps(legacy_server, indent=2) + "\n", encoding="utf-8")
+            claude_file.write_text(json.dumps({"version": 1, "tokens": None}), encoding="utf-8")
+            sizes_file.unlink()
+
+            plan_legacy_synced = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_legacy_synced.returncode, 0, plan_legacy_synced.stderr)
+            self.assertEqual(plan_legacy_synced.stdout, "No changes.\n")
+
+            claude_file.write_text(json.dumps({"version": 1, "tokens": 200_000}), encoding="utf-8")
+            plan_legacy_diff = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_legacy_diff.returncode, 0, plan_legacy_diff.stderr)
+            self.assertIn("+ contextCompactionSizes.claude: null", plan_legacy_diff.stdout)
+
+            apply_legacy = self._run_cli(
+                [
+                    "apply",
+                    "--dir",
+                    str(cfg_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                    "--auto-approve",
+                ],
+                cwd=root,
+            )
+            self.assertEqual(apply_legacy.returncode, 0, apply_legacy.stderr)
+            self.assertEqual(
+                json.loads(claude_file.read_text(encoding="utf-8")),
+                {"version": 1, "tokens": None},
+            )
+            self.assertEqual(
+                json.loads(sizes_file.read_text(encoding="utf-8")),
+                {"version": 1, "sizes": {}},
+            )

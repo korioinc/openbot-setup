@@ -13,9 +13,13 @@ from .constants import (
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     API_KEY_NAME_PATTERN,
     APPROVAL_AUTOMATION_FILES,
+    CONTEXT_COMPACTION_SIZE_MAX_TOKENS,
+    CONTEXT_COMPACTION_SIZE_MIN_TOKENS,
+    CONTEXT_COMPACTION_SIZE_PROVIDER_SET,
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
     DEFAULT_APPROVAL_AUTOMATION,
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     MCP_ACCESS_AGENT_LIMIT,
     MCP_ACCESS_FILENAME,
@@ -91,6 +95,13 @@ def _read_optional_json_object(path: Path, label: str) -> dict[str, Any] | None:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_context_compaction_tokens(value: Any) -> bool:
+    return value is None or (
+        _is_int(value)
+        and CONTEXT_COMPACTION_SIZE_MIN_TOKENS <= value <= CONTEXT_COMPACTION_SIZE_MAX_TOKENS
+    )
 
 
 def _read_notification_levels_file(
@@ -248,14 +259,45 @@ def read_server_preferences(data_dir: Path) -> dict[str, Any]:
                 merged_media[str_key] = val
         prefs["mediaApprovalCredits"] = merged_media
 
+    compaction_by_provider: dict[str, int | None] = {}
     compact_win = _read_optional_json_object(
         data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"],
         "claude compact window",
     )
-    if compact_win is not None and compact_win.get("version") == 1:
-        tokens = compact_win.get("tokens")
-        if tokens is None or _is_int(tokens):
-            prefs["claudeCompactWindow"] = tokens
+    if (
+        compact_win is not None
+        and _is_int(compact_win.get("version"))
+        and compact_win.get("version") == 1
+        and "tokens" in compact_win
+        and _is_valid_context_compaction_tokens(compact_win["tokens"])
+    ):
+        claude_tokens = compact_win["tokens"]
+        if claude_tokens != DEFAULT_CONTEXT_COMPACTION_SIZE:
+            compaction_by_provider["claude"] = claude_tokens
+
+    compaction_sizes = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"],
+        "context compaction sizes",
+    )
+    if (
+        compaction_sizes is not None
+        and _is_int(compaction_sizes.get("version"))
+        and compaction_sizes.get("version") == 1
+        and isinstance(compaction_sizes.get("sizes"), dict)
+    ):
+        for provider, tokens in compaction_sizes["sizes"].items():
+            if (
+                provider in CONTEXT_COMPACTION_SIZE_PROVIDER_SET
+                and provider != "claude"
+                and _is_valid_context_compaction_tokens(tokens)
+                and tokens != DEFAULT_CONTEXT_COMPACTION_SIZE
+            ):
+                compaction_by_provider[provider] = tokens
+
+    prefs["contextCompactionSizes"] = [
+        {"provider": provider, "tokens": compaction_by_provider[provider]}
+        for provider in sorted(compaction_by_provider)
+    ]
 
     alerts = _read_optional_json_object(
         data_dir / SERVER_PREFERENCE_FILES["machineAlerts"],

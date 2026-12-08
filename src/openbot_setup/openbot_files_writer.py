@@ -13,8 +13,10 @@ from .constants import (
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     API_KEY_NAME_PATTERN,
     APPROVAL_AUTOMATION_FILES,
+    CONTEXT_COMPACTION_SIZE_PROVIDERS,
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_MCP_ACCESS_EVERYONE,
     MCP_ACCESS_FILENAME,
     MCP_ACCESS_LEVELS,
@@ -117,9 +119,30 @@ def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
         data_dir / SERVER_PREFERENCE_FILES["mediaApprovalCredits"],
         {"version": 1, **copy.deepcopy(server["mediaApprovalCredits"])},
     )
+    compaction_by_provider = {
+        str(item["provider"]): item["tokens"]
+        for item in server.get("contextCompactionSizes", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("provider"), str)
+        and "tokens" in item
+    }
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"],
-        {"version": 1, "tokens": server["claudeCompactWindow"]},
+        {
+            "version": 1,
+            "tokens": compaction_by_provider.get("claude", DEFAULT_CONTEXT_COMPACTION_SIZE),
+        },
+    )
+    non_claude_compaction_sizes = {
+        provider: compaction_by_provider[provider]
+        for provider in CONTEXT_COMPACTION_SIZE_PROVIDERS
+        if provider != "claude"
+        and provider in compaction_by_provider
+        and compaction_by_provider[provider] != DEFAULT_CONTEXT_COMPACTION_SIZE
+    }
+    _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"],
+        {"version": 1, "sizes": non_claude_compaction_sizes},
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["machineAlerts"],

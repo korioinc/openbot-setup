@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 from openbot_setup.bindings import binding_path
 from openbot_setup.constants import (
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     OPENBOT_DB_FILENAME,
+    SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PIN_LIMIT,
     SIDEBAR_PINS_FILENAME,
@@ -721,3 +723,172 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(PlanError) as ctx:
                 load_desired_state(cfg_dir)
             self.assertIn(str(SIDEBAR_PIN_LIMIT), str(ctx.exception))
+
+    def test_context_compaction_sizes_validation_legacy_migration_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        self.assertNotIn("claudeCompactWindow", example_desired.server)
+        self.assertEqual(
+            example_desired.server["contextCompactionSizes"],
+            [{"provider": "pi", "tokens": 600_000}],
+        )
+
+        password = "plan-compaction-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            server_path = cfg_dir / "server.json"
+            base_server = json.loads(server_path.read_text(encoding="utf-8"))
+
+            unsorted_with_default = json.loads(json.dumps(base_server))
+            unsorted_with_default["contextCompactionSizes"] = [
+                {"provider": "pi", "tokens": 600_000},
+                {"provider": "codex", "tokens": DEFAULT_CONTEXT_COMPACTION_SIZE},
+                {"provider": "claude", "tokens": None},
+            ]
+            server_path.write_text(json.dumps(unsorted_with_default, indent=2) + "\n", encoding="utf-8")
+            desired_sorted = load_desired_state(cfg_dir)
+            self.assertEqual(
+                desired_sorted.server["contextCompactionSizes"],
+                [
+                    {"provider": "claude", "tokens": None},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            )
+
+            legacy_only = {k: v for k, v in base_server.items() if k != "contextCompactionSizes"}
+            legacy_only["claudeCompactWindow"] = None
+            server_path.write_text(json.dumps(legacy_only, indent=2) + "\n", encoding="utf-8")
+            desired_legacy_only = load_desired_state(cfg_dir)
+            self.assertNotIn("claudeCompactWindow", desired_legacy_only.server)
+            self.assertEqual(
+                desired_legacy_only.server["contextCompactionSizes"],
+                [{"provider": "claude", "tokens": None}],
+            )
+
+            legacy_default = {k: v for k, v in base_server.items() if k != "contextCompactionSizes"}
+            legacy_default["claudeCompactWindow"] = DEFAULT_CONTEXT_COMPACTION_SIZE
+            server_path.write_text(json.dumps(legacy_default, indent=2) + "\n", encoding="utf-8")
+            desired_legacy_default = load_desired_state(cfg_dir)
+            self.assertEqual(desired_legacy_default.server["contextCompactionSizes"], [])
+
+            legacy_before = {
+                "claudeCompactWindow": 400_000,
+                **{k: v for k, v in base_server.items() if k != "contextCompactionSizes"},
+                "contextCompactionSizes": [{"provider": "pi", "tokens": 600_000}],
+            }
+            server_path.write_text(json.dumps(legacy_before, indent=2) + "\n", encoding="utf-8")
+            desired_legacy_before = load_desired_state(cfg_dir)
+
+            legacy_after = {
+                **{k: v for k, v in base_server.items() if k != "contextCompactionSizes"},
+                "contextCompactionSizes": [{"provider": "pi", "tokens": 600_000}],
+                "claudeCompactWindow": 400_000,
+            }
+            server_path.write_text(json.dumps(legacy_after, indent=2) + "\n", encoding="utf-8")
+            desired_legacy_after = load_desired_state(cfg_dir)
+
+            self.assertEqual(desired_legacy_before.fingerprint, desired_legacy_after.fingerprint)
+            self.assertNotIn("claudeCompactWindow", desired_legacy_after.server)
+            self.assertEqual(
+                desired_legacy_after.server["contextCompactionSizes"],
+                [
+                    {"provider": "claude", "tokens": 400_000},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            )
+
+            for conflict_legacy, conflict_sizes in (
+                (400_000, [{"provider": "claude", "tokens": 600_000}]),
+                (None, [{"provider": "claude", "tokens": None}]),
+                (None, [{"provider": "claude", "tokens": DEFAULT_CONTEXT_COMPACTION_SIZE}]),
+            ):
+                for ordered_payload in (
+                    {"claudeCompactWindow": conflict_legacy, **base_server, "contextCompactionSizes": conflict_sizes},
+                    {**base_server, "contextCompactionSizes": conflict_sizes, "claudeCompactWindow": conflict_legacy},
+                ):
+                    server_path.write_text(json.dumps(ordered_payload, indent=2) + "\n", encoding="utf-8")
+                    with self.assertRaises(PlanError):
+                        load_desired_state(cfg_dir)
+
+            invalid_list_cases: list[object] = [
+                {},
+                "pi",
+                None,
+                123,
+                ["pi"],
+                [{"provider": "pi"}],
+                [{"provider": "pi", "token": 600_000}],
+                [{"provider": "pi", "tokens": 600_000, "extra": 1}],
+                [{"provider": 123, "tokens": 600_000}],
+                [{"provider": "bogus", "tokens": 200_000}],
+                [{"provider": "pi", "tokens": 600_000}, {"provider": "pi", "tokens": 800_000}],
+                [
+                    {"provider": "pi", "tokens": DEFAULT_CONTEXT_COMPACTION_SIZE},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            ]
+            for bad_sizes_val in invalid_list_cases:
+                bad_server = json.loads(json.dumps(base_server))
+                bad_server["contextCompactionSizes"] = bad_sizes_val
+                server_path.write_text(json.dumps(bad_server, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"failed to reject {bad_sizes_val!r}"):
+                    load_desired_state(cfg_dir)
+
+            for bad_tokens in (99_999, 1_000_001, True, False, 200_000.0, "200000"):
+                bad_size_server = json.loads(json.dumps(base_server))
+                bad_size_server["contextCompactionSizes"] = [{"provider": "pi", "tokens": bad_tokens}]
+                server_path.write_text(json.dumps(bad_size_server, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"failed to reject token {bad_tokens!r}"):
+                    load_desired_state(cfg_dir)
+
+                bad_legacy_server = {k: v for k, v in base_server.items() if k != "contextCompactionSizes"}
+                bad_legacy_server["claudeCompactWindow"] = bad_tokens
+                server_path.write_text(json.dumps(bad_legacy_server, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"failed to reject legacy token {bad_tokens!r}"):
+                    load_desired_state(cfg_dir)
+
+            (data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]).write_text(
+                json.dumps({"version": 1, "tokens": 400_000}),
+                encoding="utf-8",
+            )
+            (data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]).write_text(
+                json.dumps({"version": 1, "sizes": {"codex": 300_000, "pi": 600_000}}),
+                encoding="utf-8",
+            )
+            multi_change = json.loads(json.dumps(base_server))
+            multi_change["contextCompactionSizes"] = [
+                {"provider": "antigravity", "tokens": None},
+                {"provider": "claude", "tokens": None},
+                {"provider": "codex", "tokens": 1_000_000},
+            ]
+            server_path.write_text(json.dumps(multi_change, indent=2) + "\n", encoding="utf-8")
+            diff_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            rendered = render_plan(diff_plan)
+            self.assertIn("+ contextCompactionSizes.antigravity: null", rendered)
+            self.assertIn("~ contextCompactionSizes.claude: 400000 -> null", rendered)
+            self.assertIn("~ contextCompactionSizes.codex: 300000 -> 1000000", rendered)
+            self.assertIn("- contextCompactionSizes.pi: 600000", rendered)
+            self.assertNotIn("sha256:", rendered)
+
+            (data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]).write_text(
+                json.dumps({"version": 1, "tokens": None}),
+                encoding="utf-8",
+            )
+            (data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]).write_text(
+                json.dumps({"version": 1, "sizes": {"antigravity": None, "codex": 1_000_000}}),
+                encoding="utf-8",
+            )
+            synced_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(synced_plan.operations, ())
+            self.assertEqual(synced_plan.local_fingerprint, synced_plan.remote_fingerprint)

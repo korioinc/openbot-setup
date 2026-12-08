@@ -97,6 +97,21 @@ AGENT_IMPORT_KEY_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
 OWNER_KEY = "owner"
 
+CONTEXT_COMPACTION_SIZE_MIN_TOKENS = 100_000
+CONTEXT_COMPACTION_SIZE_MAX_TOKENS = 1_000_000
+DEFAULT_CONTEXT_COMPACTION_SIZE = 200_000
+CONTEXT_COMPACTION_SIZE_PROVIDERS = (
+    "antigravity",
+    "claude",
+    "codex",
+    "deepseek",
+    "inception",
+    "opencode",
+    "openrouter",
+    "pi",
+)
+CONTEXT_COMPACTION_SIZE_PROVIDER_SET = frozenset(CONTEXT_COMPACTION_SIZE_PROVIDERS)
+
 SERVER_PREFERENCE_FILES = {
     "timezone": "openbot-server-timezone-v1.json",
     "personality": "openbot-server-personality-v1.json",
@@ -111,6 +126,7 @@ SERVER_PREFERENCE_FILES = {
     "cacheExpiryCompaction": "openbot-cache-expiry-compaction-v1.json",
     "mediaApprovalCredits": "openbot-media-approval-credits-v1.json",
     "claudeCompactWindow": "openbot-claude-compact-window-v1.json",
+    "contextCompactionSizes": "openbot-context-compaction-sizes-v1.json",
     "machineAlerts": "openbot-machine-alerts-v1.json",
     "modelVisibility": "openbot-model-visibility-v1.json",
     "turnLimits": "openbot-host-turn-limits-v1.json",
@@ -148,7 +164,7 @@ DEFAULT_SERVER_PREFERENCES = {
         "imageModel": None,
         "videoModel": None,
     },
-    "claudeCompactWindow": None,
+    "contextCompactionSizes": [],
     "machineAlerts": {
         "diskPercent": 90,
         "memoryPercent": 90,

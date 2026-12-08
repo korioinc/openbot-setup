@@ -12,6 +12,10 @@ from .constants import (
     AGENT_INSTRUCTIONS_FILENAME,
     AGENT_METADATA_FILENAME,
     API_KEY_NAME_PATTERN,
+    CONTEXT_COMPACTION_SIZE_MAX_TOKENS,
+    CONTEXT_COMPACTION_SIZE_MIN_TOKENS,
+    CONTEXT_COMPACTION_SIZE_PROVIDER_SET,
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     LEGACY_AGENTS_FILENAME,
     MANAGED_EXPORT_FILES,
@@ -81,6 +85,22 @@ def _require_number(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PlanError(f"{label}: expected number")
     return float(value)
+
+
+def _validate_context_compaction_tokens(value: Any, label: str) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < CONTEXT_COMPACTION_SIZE_MIN_TOKENS
+        or value > CONTEXT_COMPACTION_SIZE_MAX_TOKENS
+    ):
+        raise PlanError(
+            f"{label}: expected null or integer between "
+            f"{CONTEXT_COMPACTION_SIZE_MIN_TOKENS} and {CONTEXT_COMPACTION_SIZE_MAX_TOKENS}"
+        )
+    return value
 
 
 def normalize_routine(routine: dict[str, Any], *, is_agent: bool) -> dict[str, Any]:
@@ -416,9 +436,14 @@ def normalize_settings_for_plan(settings: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+    has_legacy_claude = "claudeCompactWindow" in server
+    explicit_claude_in_sizes = False
+    compaction_by_provider: dict[str, int | None] = {}
     for key, value in server.items():
-        if key not in DEFAULT_SERVER_PREFERENCES:
+        if key not in DEFAULT_SERVER_PREFERENCES and key != "claudeCompactWindow":
             raise PlanError(f"server.json: unknown preference key {key!r}")
+        if key == "claudeCompactWindow":
+            continue
         if key == "modelVisibility":
             if not isinstance(value, list):
                 raise PlanError("server.json.modelVisibility: expected JSON array")
@@ -442,12 +467,58 @@ def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
                     entries.append({"provider": provider, "hidden": hidden})
             entries.sort(key=lambda item: str(item["provider"]))
             merged[key] = entries
+        elif key == "contextCompactionSizes":
+            if not isinstance(value, list):
+                raise PlanError("server.json.contextCompactionSizes: expected JSON array")
+            seen_providers: set[str] = set()
+            for item in value:
+                entry = _require_dict(item, "server.json.contextCompactionSizes[]")
+                if set(entry.keys()) != {"provider", "tokens"}:
+                    raise PlanError(
+                        "server.json.contextCompactionSizes[]: expected exact keys 'provider' and 'tokens'"
+                    )
+                provider = _require_str(
+                    entry["provider"],
+                    "server.json.contextCompactionSizes[].provider",
+                )
+                if provider not in CONTEXT_COMPACTION_SIZE_PROVIDER_SET:
+                    raise PlanError(
+                        f"server.json.contextCompactionSizes: unknown provider {provider!r}"
+                    )
+                if provider in seen_providers:
+                    raise PlanError(
+                        f"server.json.contextCompactionSizes: duplicate provider {provider!r}"
+                    )
+                seen_providers.add(provider)
+                tokens = _validate_context_compaction_tokens(
+                    entry["tokens"],
+                    f"server.json.contextCompactionSizes[{provider!r}].tokens",
+                )
+                if provider == "claude":
+                    explicit_claude_in_sizes = True
+                if tokens != DEFAULT_CONTEXT_COMPACTION_SIZE:
+                    compaction_by_provider[provider] = tokens
         elif isinstance(DEFAULT_SERVER_PREFERENCES[key], dict):
             if not isinstance(value, dict):
                 raise PlanError(f"server.json.{key}: expected JSON object")
             merged[key] = {**merged[key], **copy.deepcopy(value)}
         else:
             merged[key] = copy.deepcopy(value)
+    if has_legacy_claude:
+        legacy_claude = _validate_context_compaction_tokens(
+            server["claudeCompactWindow"],
+            "server.json.claudeCompactWindow",
+        )
+        if explicit_claude_in_sizes:
+            raise PlanError(
+                "server.json: cannot set both claudeCompactWindow and contextCompactionSizes entry for 'claude'"
+            )
+        if legacy_claude != DEFAULT_CONTEXT_COMPACTION_SIZE:
+            compaction_by_provider["claude"] = legacy_claude
+    merged["contextCompactionSizes"] = [
+        {"provider": provider, "tokens": compaction_by_provider[provider]}
+        for provider in sorted(compaction_by_provider)
+    ]
     return merged
 
 

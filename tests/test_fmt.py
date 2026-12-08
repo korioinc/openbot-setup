@@ -20,9 +20,14 @@ from openbot_setup.constants import (
     AGENTS_DIRNAME,
     AGENT_INSTRUCTIONS_FILENAME,
     AGENT_METADATA_FILENAME,
+    CONTEXT_COMPACTION_SIZE_MAX_TOKENS,
+    CONTEXT_COMPACTION_SIZE_MIN_TOKENS,
+    CONTEXT_COMPACTION_SIZE_PROVIDERS,
+    DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     MANAGED_EXPORT_FILES,
     OPENBOT_DB_FILENAME,
+    SERVER_PREFERENCE_FILES,
     VAULT_FILENAME,
 )
 from openbot_setup.domain import ResourceBinding
@@ -1222,6 +1227,18 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                     settings_obj["routineFlowPositions"] = positions
 
                 server_obj = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+                compaction_entries = [
+                    {
+                        "provider": provider,
+                        "tokens": rng.choice((None, 100_000, 200_000, 600_000, 1_000_000)),
+                    }
+                    for provider in rng.sample(
+                        CONTEXT_COMPACTION_SIZE_PROVIDERS,
+                        rng.randint(0, len(CONTEXT_COMPACTION_SIZE_PROVIDERS)),
+                    )
+                ]
+                rng.shuffle(compaction_entries)
+                server_obj["contextCompactionSizes"] = compaction_entries
                 server_obj["modelVisibility"] = [
                     {"provider": "z-prov", "hidden": ["m2", "m1"]},
                     {"provider": "a-prov", "hidden": ["b", "a"]},
@@ -1268,3 +1285,193 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                     vault_key=password,
                 )
                 self.assertFalse(exp.changed, f"step={step}: export reported changes after fmt+apply")
+
+    def test_fmt_canonicalizes_context_compaction_sizes_and_migrates_legacy_claude_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            _write_minimal_config(cfg_dir)
+            server_path = cfg_dir / "server.json"
+
+            unsorted_with_defaults = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+            unsorted_with_defaults["contextCompactionSizes"] = [
+                {"provider": "pi", "tokens": 600_000},
+                {"provider": "opencode", "tokens": DEFAULT_CONTEXT_COMPACTION_SIZE},
+                {"provider": "claude", "tokens": None},
+                {"provider": "codex", "tokens": 300_000},
+            ]
+            server_path.write_text(
+                json.dumps(dict(reversed(list(unsorted_with_defaults.items()))), separators=(",", ":")),
+                encoding="utf-8",
+            )
+            fp_before = load_desired_state(cfg_dir).fingerprint
+            fmt_res = format_openbot(config_dir=cfg_dir)
+            self.assertEqual(fmt_res.changed_files, ("server.json",))
+            self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before)
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+            formatted_server = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                formatted_server["contextCompactionSizes"],
+                [
+                    {"provider": "claude", "tokens": None},
+                    {"provider": "codex", "tokens": 300_000},
+                    {"provider": "pi", "tokens": 600_000},
+                ],
+            )
+
+            for legacy_val, extra_sizes, expected_list in (
+                (None, None, [{"provider": "claude", "tokens": None}]),
+                (DEFAULT_CONTEXT_COMPACTION_SIZE, None, []),
+                (
+                    400_000,
+                    [
+                        {"provider": "pi", "tokens": 800_000},
+                        {"provider": "codex", "tokens": DEFAULT_CONTEXT_COMPACTION_SIZE},
+                        {"provider": "antigravity", "tokens": None},
+                    ],
+                    [
+                        {"provider": "antigravity", "tokens": None},
+                        {"provider": "claude", "tokens": 400_000},
+                        {"provider": "pi", "tokens": 800_000},
+                    ],
+                ),
+            ):
+                legacy_server = {
+                    k: v for k, v in DEFAULT_SERVER_PREFERENCES.items() if k != "contextCompactionSizes"
+                }
+                legacy_server["claudeCompactWindow"] = legacy_val
+                if extra_sizes is not None:
+                    legacy_server["contextCompactionSizes"] = extra_sizes
+                server_path.write_text(json.dumps(legacy_server, indent=2) + "\n", encoding="utf-8")
+                legacy_fp = load_desired_state(cfg_dir).fingerprint
+                self.assertEqual(format_openbot(config_dir=cfg_dir).changed_files, ("server.json",))
+                self.assertEqual(load_desired_state(cfg_dir).fingerprint, legacy_fp)
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+                migrated = json.loads(server_path.read_text(encoding="utf-8"))
+                self.assertNotIn("claudeCompactWindow", migrated)
+                self.assertEqual(migrated["contextCompactionSizes"], expected_list)
+
+    def test_context_compaction_sizes_property_convergence(self) -> None:
+        rng = random.Random(20261208)
+        password = "prop-compaction-pw"
+        preset_choices = (None, 100_000, 150_000, 200_000, 300_000, 400_000, 600_000, 800_000, 1_000_000)
+
+        def _pick_tokens() -> int | None:
+            if rng.random() < 0.7:
+                return rng.choice(preset_choices)
+            return rng.randint(CONTEXT_COMPACTION_SIZE_MIN_TOKENS, CONTEXT_COMPACTION_SIZE_MAX_TOKENS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "cfg"
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            create_empty_v73_db(data_dir / OPENBOT_DB_FILENAME)
+            SafeStorageResolver(password, data_dir=data_dir).encrypt_base64("{}", "seed")
+            _write_minimal_config(cfg_dir)
+            write_bindings(cfg_dir, data_dir, ())
+
+            for step in range(25):
+                use_legacy = rng.random() < 0.35
+                chosen_providers = rng.sample(
+                    CONTEXT_COMPACTION_SIZE_PROVIDERS,
+                    rng.randint(0, len(CONTEXT_COMPACTION_SIZE_PROVIDERS)),
+                )
+                if use_legacy:
+                    chosen_providers = [p for p in chosen_providers if p != "claude"]
+                sizes_list = [{"provider": provider, "tokens": _pick_tokens()} for provider in chosen_providers]
+                rng.shuffle(sizes_list)
+
+                server_obj = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+                if use_legacy:
+                    if rng.random() < 0.7:
+                        server_obj["contextCompactionSizes"] = sizes_list
+                    else:
+                        server_obj.pop("contextCompactionSizes")
+                    server_obj["claudeCompactWindow"] = _pick_tokens()
+                else:
+                    server_obj["contextCompactionSizes"] = sizes_list
+
+                _write_varied_json(cfg_dir / "server.json", _shuffle_dict_keys(server_obj, rng), rng)
+
+                fp_before = load_desired_state(cfg_dir).fingerprint
+                format_openbot(config_dir=cfg_dir)
+                self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before, f"step={step}")
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed, f"step={step}")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                desired_list = load_desired_state(cfg_dir).server["contextCompactionSizes"]
+                self.assertEqual(
+                    [item["provider"] for item in desired_list],
+                    sorted(item["provider"] for item in desired_list),
+                )
+                for item in desired_list:
+                    self.assertNotEqual(item["tokens"], DEFAULT_CONTEXT_COMPACTION_SIZE)
+                desired_map = {item["provider"]: item["tokens"] for item in desired_list}
+
+                claude_file = data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]
+                sizes_file = data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]
+                if claude_file.exists():
+                    claude_disk = json.loads(claude_file.read_text(encoding="utf-8"))
+                    self.assertEqual(claude_disk["version"], 1)
+                    self.assertIsNot(type(claude_disk["version"]), bool)
+                    self.assertIn("tokens", claude_disk)
+                    self.assertEqual(
+                        claude_disk["tokens"],
+                        desired_map.get("claude", DEFAULT_CONTEXT_COMPACTION_SIZE),
+                    )
+                else:
+                    self.assertNotIn("claude", desired_map)
+
+                if sizes_file.exists():
+                    sizes_disk = json.loads(sizes_file.read_text(encoding="utf-8"))
+                    self.assertEqual(sizes_disk["version"], 1)
+                    self.assertIsNot(type(sizes_disk["version"]), bool)
+                    self.assertIsInstance(sizes_disk["sizes"], dict)
+                    self.assertNotIn("claude", sizes_disk["sizes"])
+                    for provider, tokens in sizes_disk["sizes"].items():
+                        self.assertIn(provider, CONTEXT_COMPACTION_SIZE_PROVIDERS)
+                        self.assertNotEqual(tokens, DEFAULT_CONTEXT_COMPACTION_SIZE)
+                        self.assertTrue(
+                            tokens is None
+                            or (
+                                isinstance(tokens, int)
+                                and not isinstance(tokens, bool)
+                                and CONTEXT_COMPACTION_SIZE_MIN_TOKENS <= tokens <= CONTEXT_COMPACTION_SIZE_MAX_TOKENS
+                            )
+                        )
+                    self.assertEqual(
+                        sizes_disk["sizes"],
+                        {
+                            provider: tokens
+                            for provider, tokens in desired_map.items()
+                            if provider != "claude"
+                        },
+                    )
+                else:
+                    self.assertEqual(
+                        [p for p in desired_map if p != "claude"],
+                        [],
+                    )
+
+                post_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post_plan.operations, (), f"step={step}: {post_plan.operations}")
+
+                exp = export_openbot(
+                    output_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                )
+                self.assertFalse(exp.changed, f"step={step}: export changed after fmt+apply")
+
+            self.assertTrue((data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]).is_file())
+            self.assertTrue((data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]).is_file())

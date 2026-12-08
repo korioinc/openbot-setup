@@ -36,7 +36,12 @@
     "imageModel": null,
     "videoModel": null
   },
-  "claudeCompactWindow": null,
+  "contextCompactionSizes": [
+    {
+      "provider": "pi",
+      "tokens": 600000
+    }
+  ],
   "machineAlerts": {
     "diskPercent": 90,
     "memoryPercent": 90,
