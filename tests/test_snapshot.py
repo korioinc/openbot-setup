@@ -180,6 +180,7 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                     "schema_version",
                     "bindings",
                     "cached_skills",
+                    "managed_skill_updates",
                     "skill_warnings",
                     "agent_instructions",
                     "channel_ids",
@@ -254,6 +255,17 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             )
             self.assertEqual(mixed.agents[0]["skills"], ["skill-two"])
             self.assertEqual(
+                mixed.managed_skill_updates,
+                (("skill-two", ws_alpha / ".agents" / "skills" / "skill-two"),),
+            )
+            self.assertEqual(
+                mixed.skill_warnings,
+                (
+                    "managed skill 'skill-two' in agent 'alpha-planner' differs from library copy; "
+                    "library copy overwritten",
+                ),
+            )
+            self.assertEqual(
                 [(k, s) for k, s, _ in mixed.cached_skills],
                 [
                     ("alpha-planner", "skill-one"),
@@ -272,6 +284,8 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                 include_workspace_skills=False,
             )
             self.assertEqual(no_ws_skills.cached_skills, ())
+            self.assertEqual(no_ws_skills.managed_skill_updates, ())
+            self.assertEqual(no_ws_skills.skill_warnings, ())
             self.assertEqual(no_ws_skills.agents[0]["skills"], [])
             self.assertEqual(no_ws_skills.agents[1]["skills"], [])
 

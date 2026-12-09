@@ -5,21 +5,25 @@ import json
 import os
 import random
 import shutil
+import sqlite3
 import stat
 import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import load_binding_state
-from openbot_setup.constants import SKILL_OWNERSHIP_MARKER
+from openbot_setup.constants import OPENBOT_DB_FILENAME, SKILL_OWNERSHIP_MARKER
 from openbot_setup.errors import ApplyError, ExportError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
 from openbot_setup.skills import (
     classify_workspace_skills,
+    export_shared_skill_updates,
     index_shared_skills,
+    skill_tree_manifest,
     sync_agent_workspace_skills,
 )
 from test_export import _encrypt_host_secret, _seed_full_openbot_dir
@@ -713,3 +717,237 @@ class SkillsLifecycleTests(unittest.TestCase):
                 self.assertEqual(lock_file.read_bytes(), lock_bytes)
                 for dropped in set(shared_pool) - set(desired_shared):
                     self.assertFalse((meta_dir / "skills-disabled" / dropped).exists())
+
+    def test_multi_agent_shared_skill_overwrite_conflict_tie_and_convergence(self) -> None:
+        password = "multi-agent-skills-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_b = data_dir / "workspaces" / "agent-b"
+            ws_b.mkdir(parents=True)
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            raw_b = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-b'").fetchone()[0]
+            )
+            raw_b["workspacePath"] = str(ws_b)
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-b'",
+                (json.dumps(raw_b),),
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_dir = root / "repo-cfg"
+            lib_shared = _write_skill(cfg_dir / "skills" / "core", "shared-tool", "# v1\n")
+            lib_agreed = _write_skill(cfg_dir / "skills" / "core", "agreed-tool", "# v1\n")
+            lib_tied = _write_skill(cfg_dir / "skills" / "core", "tied-tool", "# v1\n")
+
+            ws_a_shared = _write_skill(ws_a / ".agents" / "skills", "shared-tool", "# v1\n")
+            ws_b_shared = _write_skill(ws_b / ".agents" / "skills", "shared-tool", "# v2 from b\n")
+            os.utime(ws_a_shared / "SKILL.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(ws_b_shared / "SKILL.md", ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
+
+            _write_skill(ws_a / ".agents" / "skills", "agreed-tool", "# v2 agreed\n")
+            _write_skill(ws_b / ".agents" / "skills", "agreed-tool", "# v2 agreed\n")
+
+            ws_a_tied = _write_skill(ws_a / ".agents" / "skills", "tied-tool", "# v2 from a\n")
+            ws_b_tied = _write_skill(ws_b / ".agents" / "skills", "tied-tool", "# v3 from b\n")
+            tie_ns = 1_700_000_200_000_000_000
+            for path in (ws_a_tied / "SKILL.md", ws_b_tied / "SKILL.md", ws_a_tied, ws_b_tied):
+                os.utime(path, ns=(tie_ns, tie_ns))
+
+            exp1 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp1.changed)
+            self.assertEqual((lib_agreed / "SKILL.md").read_text(encoding="utf-8"), "# v2 agreed\n")
+            self.assertEqual((lib_shared / "SKILL.md").read_text(encoding="utf-8"), "# v2 from b\n")
+            self.assertEqual((lib_tied / "SKILL.md").read_text(encoding="utf-8"), "# v2 from a\n")
+            self.assertEqual(
+                exp1.warnings,
+                (
+                    "managed skill 'agreed-tool' in agents 'agent-a', 'agent-b' differs from library copy; "
+                    "library copy overwritten",
+                    "managed skill 'shared-tool' differs across agents ('agent-a', 'agent-b'); "
+                    "library copy overwritten from most recently modified agent 'agent-b'",
+                    "managed skill 'tied-tool' differs across agents ('agent-a', 'agent-b'); "
+                    "library copy overwritten from agent 'agent-a' (mtime tie)",
+                ),
+            )
+
+            exp2 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(exp2.changed)
+            self.assertEqual((lib_agreed / "SKILL.md").read_text(encoding="utf-8"), "# v2 agreed\n")
+            self.assertEqual((lib_shared / "SKILL.md").read_text(encoding="utf-8"), "# v2 from b\n")
+            self.assertEqual((lib_tied / "SKILL.md").read_text(encoding="utf-8"), "# v2 from a\n")
+            self.assertEqual(
+                exp2.warnings,
+                (
+                    "managed skill 'shared-tool' differs across agents ('agent-a', 'agent-b'); "
+                    "library copy already matches most recently modified agent 'agent-b'",
+                    "managed skill 'tied-tool' differs across agents ('agent-a', 'agent-b'); "
+                    "library copy already matches agent 'agent-a' (mtime tie)",
+                ),
+            )
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            exp3 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(exp3.changed)
+            self.assertEqual(exp3.warnings, ())
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+    def test_export_shared_skill_updates_rejects_escape_and_rolls_back_on_swap_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "cfg"
+            lib_a = _write_skill(cfg_dir / "skills" / "core", "skill-a", "# orig a\n")
+            lib_b = _write_skill(cfg_dir / "skills" / "core", "skill-b", "# orig b\n")
+            src_a = _write_skill(root / "src", "skill-a", "# new a\n")
+            src_b = _write_skill(root / "src", "skill-b", "# new b\n")
+
+            outside = _write_skill(root / "outside", "escaped", "# outside\n")
+            with self.assertRaises(ExportError):
+                export_shared_skill_updates(
+                    cfg_dir,
+                    {"escaped": outside},
+                    (("escaped", src_a),),
+                )
+            self.assertEqual((outside / "SKILL.md").read_text(encoding="utf-8"), "# outside\n")
+
+            real_replace = os.replace
+            call_count = 0
+
+            def fail_on_fourth_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 4:
+                    raise OSError("simulated swap failure")
+                real_replace(src, dst)
+
+            with mock.patch("openbot_setup.skills.os.replace", side_effect=fail_on_fourth_replace):
+                with self.assertRaises(OSError):
+                    export_shared_skill_updates(
+                        cfg_dir,
+                        {"skill-a": lib_a, "skill-b": lib_b},
+                        (("skill-a", src_a), ("skill-b", src_b)),
+                    )
+
+            self.assertEqual((lib_a / "SKILL.md").read_text(encoding="utf-8"), "# orig a\n")
+            self.assertEqual((lib_b / "SKILL.md").read_text(encoding="utf-8"), "# orig b\n")
+            leftover_temp = [
+                p.name
+                for p in (cfg_dir / "skills" / "core").iterdir()
+                if p.name.startswith(".skill-")
+            ]
+            self.assertEqual(leftover_temp, [])
+
+    def test_randomized_multi_agent_export_overwrite_property_invariants(self) -> None:
+        rng = random.Random(67890)
+        password = "prop-overwrite-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_b = data_dir / "workspaces" / "agent-b"
+            ws_b.mkdir(parents=True)
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            raw_b = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-b'").fetchone()[0]
+            )
+            raw_b["workspacePath"] = str(ws_b)
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-b'",
+                (json.dumps(raw_b),),
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_dir = root / "repo-cfg"
+            slugs = ("skill-alpha", "skill-beta")
+            lib_dirs = {
+                slug: _write_skill(cfg_dir / "skills" / "core", slug, f"# {slug} init\n")
+                for slug in slugs
+            }
+            unused_lib = _write_skill(cfg_dir / "skills" / "core", "unused-skill", "# unused\n")
+            locked_lib = _write_skill(cfg_dir / "skills" / "core", "locked-skill", "# locked lib\n")
+            (ws_a / ".openbot").mkdir(parents=True, exist_ok=True)
+            (ws_a / ".openbot" / "skills-lock.json").write_text(
+                json.dumps({"version": 1, "skills": {"id-lock": {"slug": "locked-skill"}}}),
+                encoding="utf-8",
+            )
+            _write_skill(ws_a / ".agents" / "skills", "locked-skill", "# locked ws\n")
+
+            base_ns = 1_700_000_000_000_000_000
+            for step in range(15):
+                for slug in slugs:
+                    if rng.random() < 0.4:
+                        _write_skill(cfg_dir / "skills" / "core", slug, f"# {slug} lib {step}\n")
+                    for idx, ws in enumerate((ws_a, ws_b)):
+                        agents_dir = ws / ".agents" / "skills" / slug
+                        claude_dir = ws / ".claude" / "skills" / slug
+                        mode = rng.choice(("keep", "edit", "remove"))
+                        if mode == "remove":
+                            for d in (agents_dir, claude_dir):
+                                if d.exists():
+                                    shutil.rmtree(d)
+                        elif mode == "edit":
+                            text = f"# {slug} ws-{idx} step-{step} v{rng.randint(0, 2)}\n"
+                            _write_skill(ws / ".agents" / "skills", slug, text)
+                            ts = base_ns + (step * 10 + rng.randint(1, 9)) * 1_000_000_000
+                            os.utime(agents_dir / "SKILL.md", ns=(ts, ts))
+                            os.utime(agents_dir, ns=(ts, ts))
+
+                manifests_before = {
+                    slug: skill_tree_manifest(lib_dirs[slug]) for slug in slugs
+                }
+                exp1 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                manifests_after_first = {
+                    slug: skill_tree_manifest(lib_dirs[slug]) for slug in slugs
+                }
+                if manifests_after_first != manifests_before:
+                    self.assertTrue(exp1.changed, f"step={step}: library changed but changed=False")
+                    self.assertTrue(exp1.warnings, f"step={step}: library changed without warning")
+
+                exp2 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertFalse(exp2.changed, f"step={step}: second export was not idempotent")
+                self.assertEqual(
+                    {slug: skill_tree_manifest(lib_dirs[slug]) for slug in slugs},
+                    manifests_after_first,
+                )
+                self.assertEqual((unused_lib / "SKILL.md").read_text(encoding="utf-8"), "# unused\n")
+                self.assertEqual((locked_lib / "SKILL.md").read_text(encoding="utf-8"), "# locked lib\n")
+
+                if step % 3 == 0:
+                    apply_openbot(
+                        config_dir=cfg_dir,
+                        openbot_data_dir=data_dir,
+                        vault_key=password,
+                        auto_approve=True,
+                        agents_root=data_dir / "workspaces",
+                        output_stream=io.StringIO(),
+                        error_stream=io.StringIO(),
+                    )
+                    self.assertEqual(
+                        plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                        (),
+                    )
+                    exp_clean = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                    self.assertFalse(exp_clean.changed)
+                    self.assertEqual(exp_clean.warnings, ())
