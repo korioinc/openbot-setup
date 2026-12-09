@@ -35,7 +35,11 @@ from .filesystem import (
 from .openbot_db import read_database_snapshot
 from .openbot_files import read_files_snapshot
 from .safe_storage import SafeStorageResolver
-from .skills import export_cached_skills, index_shared_skills
+from .skills import (
+    export_cached_skills,
+    export_shared_skill_updates,
+    index_shared_skills,
+)
 from .snapshot import ExportSnapshot, build_export_snapshot
 
 
@@ -237,8 +241,18 @@ def export_openbot(
             snapshot.agents,
             dict(snapshot.agent_instructions),
         )
+        shared_skills_changed = export_shared_skill_updates(
+            resolved_output,
+            shared_skills,
+            snapshot.managed_skill_updates,
+        )
         skills_changed = export_cached_skills(resolved_output, snapshot.cached_skills)
-        changed = payloads_changed or agents_changed or skills_changed
+        changed = (
+            payloads_changed
+            or agents_changed
+            or shared_skills_changed
+            or skills_changed
+        )
         expected_bindings = render_bindings_bytes(
             resolved_data_dir,
             snapshot.bindings,

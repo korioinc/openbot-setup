@@ -121,7 +121,7 @@ Managed files in the repository directory (see [example/](example/) for a sample
 - `settings.json` (`sidebarSections` supports nested folders via `parent` plus `agentKeys` and `channelKeys`)
 - `vault.json`
 - `workflows.json`
-- `skills/` (shared skill library synced declaratively; OpenBot built-in and OpenBot-installed skills are left untouched; `export` copies non-shared workspace skills to `skills/.cache/` without adding them to `metadata.json`)
+- `skills/` (shared skill library synced declaratively; OpenBot built-in and OpenBot-installed skills are left untouched; `export` overwrites differing shared skills in `skills/` from agent workspaces with a warning—picking the most recently modified copy if multiple agents diverge—and copies non-shared workspace skills to `skills/.cache/` without adding them to `metadata.json`)
 - `.cache/bindings.json` (tracks local-key-to-OpenBot-ID bindings for your OpenBot data directory)
 
 > **Security note:** Exported `vault.json`, `settings.json` (custom provider/agent secrets), and `mcp.json` (headers/env values) contain decrypted plaintext secrets. Review before committing to a repository.

@@ -29,7 +29,7 @@ from .formatting import (
 from .openbot_db import OpenBotDatabaseSnapshot
 from .openbot_files import OpenBotFilesSnapshot, resolve_sidebar_folder_parents
 from .instructions import read_workspace_instructions
-from .skills import classify_workspace_skills, skill_tree_manifest
+from .skills import classify_workspace_skills, resolve_shared_skill_updates
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ class ExportSnapshot:
     schema_version: int | None
     bindings: tuple[ResourceBinding, ...] = ()
     cached_skills: tuple[tuple[str, str, Path], ...] = ()
+    managed_skill_updates: tuple[tuple[str, Path], ...] = ()
     skill_warnings: tuple[str, ...] = ()
     agent_instructions: tuple[tuple[str, str], ...] = ()
     channel_ids: tuple[str, ...] = ()
@@ -266,7 +267,8 @@ def _build_agents(
     dict[str, str],
     set[str],
     list[tuple[str, str, Path]],
-    list[str],
+    tuple[tuple[str, Path], ...],
+    tuple[str, ...],
     list[tuple[str, str]],
 ]:
     agent_keys = _build_agent_keys(db.agents, existing_bindings, error_cls=error_cls)
@@ -275,7 +277,7 @@ def _build_agents(
     routine_keys: set[str] = set()
     exported_agents: list[dict[str, Any]] = []
     cached_skills: list[tuple[str, str, Path]] = []
-    skill_warnings: list[str] = []
+    managed_occurrences: dict[str, list[tuple[str, Path]]] = {}
     agent_instructions: list[tuple[str, str]] = []
     for agent in db.agents:
         agent_id = str(agent["id"])
@@ -293,10 +295,7 @@ def _build_agents(
             managed_refs: list[str] = []
             for slug, source_dir in managed_dirs.items():
                 managed_refs.append(slug)
-                if skill_tree_manifest(source_dir) != skill_tree_manifest(shared[slug]):
-                    skill_warnings.append(
-                        f"managed skill {slug!r} in agent {key!r} differs from library copy; library copy preserved"
-                    )
+                managed_occurrences.setdefault(slug, []).append((key, source_dir))
             for slug, source_dir in cached_dirs.items():
                 cached_skills.append((key, slug, source_dir))
             skills = sorted(managed_refs)
@@ -317,11 +316,18 @@ def _build_agents(
         )
         exported_agents.append({"key": key, **metadata})
 
+    managed_skill_updates, skill_warnings = (
+        resolve_shared_skill_updates(managed_occurrences, shared, error_cls=error_cls)
+        if managed_occurrences
+        else ((), ())
+    )
+
     return (
         exported_agents,
         agent_keys,
         routine_keys,
         cached_skills,
+        managed_skill_updates,
         skill_warnings,
         sorted(agent_instructions),
     )
@@ -639,7 +645,15 @@ def build_export_snapshot(
     include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
 ) -> ExportSnapshot:
-    agents, agent_keys, routine_keys, cached_skills, skill_warnings, agent_instructions = _build_agents(
+    (
+        agents,
+        agent_keys,
+        routine_keys,
+        cached_skills,
+        managed_skill_updates,
+        skill_warnings,
+        agent_instructions,
+    ) = _build_agents(
         db,
         files,
         existing_bindings,
@@ -681,7 +695,8 @@ def build_export_snapshot(
         schema_version=db.schema_version,
         bindings=bindings,
         cached_skills=tuple(cached_skills),
-        skill_warnings=tuple(skill_warnings),
+        managed_skill_updates=managed_skill_updates,
+        skill_warnings=skill_warnings,
         agent_instructions=tuple(agent_instructions),
         channel_ids=tuple(ordered_channel_ids),
         workflow_ids=tuple(ordered_workflow_ids),

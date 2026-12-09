@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from .constants import (
@@ -62,9 +63,13 @@ def index_shared_skills(config_dir: Path) -> dict[str, Path]:
     return {slug: result[slug] for slug in sorted(result.keys())}
 
 
-def skill_tree_manifest(skill_dir: Path) -> dict[str, str]:
+def skill_tree_manifest(
+    skill_dir: Path,
+    *,
+    error_cls: type[OpenBotSetupError] = ExportError,
+) -> dict[str, str]:
     if not is_regular_directory(skill_dir):
-        raise ExportError(f"skill directory is not a regular directory: {skill_dir}")
+        raise error_cls(f"skill directory is not a regular directory: {skill_dir}")
     manifest: dict[str, str] = {}
 
     def walk(current: Path) -> None:
@@ -72,17 +77,135 @@ def skill_tree_manifest(skill_dir: Path) -> dict[str, str]:
             if entry.name == ".DS_Store":
                 continue
             if entry.is_symlink():
-                raise ExportError(f"skill directory contains symlink: {entry}")
+                raise error_cls(f"skill directory contains symlink: {entry}")
             if is_regular_directory(entry):
                 walk(entry)
             elif is_regular_file(entry):
                 rel = entry.relative_to(skill_dir).as_posix()
                 manifest[rel] = hashlib.sha256(entry.read_bytes()).hexdigest()
             else:
-                raise ExportError(f"unsupported filesystem entry in skill: {entry}")
+                raise error_cls(f"unsupported filesystem entry in skill: {entry}")
 
     walk(skill_dir)
     return {k: manifest[k] for k in sorted(manifest.keys())}
+
+
+def _skill_tree_mtime_ns(
+    skill_dir: Path,
+    *,
+    error_cls: type[OpenBotSetupError] = ExportError,
+) -> tuple[int, int]:
+    if not is_regular_directory(skill_dir):
+        raise error_cls(f"skill directory is not a regular directory: {skill_dir}")
+    max_file_ns = 0
+    max_dir_ns = skill_dir.stat().st_mtime_ns
+
+    def walk(current: Path) -> None:
+        nonlocal max_file_ns, max_dir_ns
+        for entry in sorted(current.iterdir(), key=lambda p: p.name):
+            if entry.name == ".DS_Store":
+                continue
+            if entry.is_symlink():
+                raise error_cls(f"skill directory contains symlink: {entry}")
+            if is_regular_directory(entry):
+                max_dir_ns = max(max_dir_ns, entry.stat().st_mtime_ns)
+                walk(entry)
+            elif is_regular_file(entry):
+                max_file_ns = max(max_file_ns, entry.stat().st_mtime_ns)
+            else:
+                raise error_cls(f"unsupported filesystem entry in skill: {entry}")
+
+    walk(skill_dir)
+    return max_file_ns, max_dir_ns
+
+
+@dataclass(frozen=True)
+class _ManagedSkillCandidate:
+    agent_key: str
+    source_dir: Path
+    manifest: dict[str, str]
+    mtime_key: tuple[int, int]
+
+
+def resolve_shared_skill_updates(
+    managed_occurrences: dict[str, list[tuple[str, Path]]],
+    shared_skills: dict[str, Path],
+    *,
+    error_cls: type[OpenBotSetupError] = ExportError,
+) -> tuple[tuple[tuple[str, Path], ...], tuple[str, ...]]:
+    updates: list[tuple[str, Path]] = []
+    warnings: list[str] = []
+
+    for slug in sorted(managed_occurrences.keys()):
+        raw_occurrences = sorted(managed_occurrences[slug], key=lambda item: item[0])
+        if not raw_occurrences:
+            continue
+        library_manifest = skill_tree_manifest(shared_skills[slug], error_cls=error_cls)
+        need_mtime = len(raw_occurrences) > 1
+        candidates = [
+            _ManagedSkillCandidate(
+                agent_key=agent_key,
+                source_dir=source_dir,
+                manifest=skill_tree_manifest(source_dir, error_cls=error_cls),
+                mtime_key=(
+                    _skill_tree_mtime_ns(source_dir, error_cls=error_cls)
+                    if need_mtime
+                    else (0, 0)
+                ),
+            )
+            for agent_key, source_dir in raw_occurrences
+        ]
+
+        if all(c.manifest == library_manifest for c in candidates):
+            continue
+
+        unique_manifests = {tuple(c.manifest.items()) for c in candidates}
+        if len(unique_manifests) == 1:
+            winner = min(
+                candidates,
+                key=lambda c: (-c.mtime_key[0], -c.mtime_key[1], c.agent_key),
+            )
+            updates.append((slug, winner.source_dir))
+            if len(candidates) == 1:
+                warnings.append(
+                    f"managed skill {slug!r} in agent {winner.agent_key!r} differs from library copy; "
+                    "library copy overwritten"
+                )
+            else:
+                agents_label = ", ".join(repr(c.agent_key) for c in candidates)
+                warnings.append(
+                    f"managed skill {slug!r} in agents {agents_label} differs from library copy; "
+                    "library copy overwritten"
+                )
+            continue
+
+        winner = min(
+            candidates,
+            key=lambda c: (-c.mtime_key[0], -c.mtime_key[1], c.agent_key),
+        )
+        agents_label = ", ".join(repr(c.agent_key) for c in candidates)
+        conflicting_mtimes = [
+            c.mtime_key for c in candidates if c.manifest != winner.manifest
+        ]
+        strictly_newer = all(winner.mtime_key > other for other in conflicting_mtimes)
+        winner_desc = (
+            f"most recently modified agent {winner.agent_key!r}"
+            if strictly_newer
+            else f"agent {winner.agent_key!r} (mtime tie)"
+        )
+        if winner.manifest != library_manifest:
+            updates.append((slug, winner.source_dir))
+            warnings.append(
+                f"managed skill {slug!r} differs across agents ({agents_label}); "
+                f"library copy overwritten from {winner_desc}"
+            )
+        else:
+            warnings.append(
+                f"managed skill {slug!r} differs across agents ({agents_label}); "
+                f"library copy already matches {winner_desc}"
+            )
+
+    return tuple(updates), tuple(warnings)
 
 
 def skill_manifest_digest(manifest: dict[str, str]) -> str:
@@ -362,6 +485,87 @@ def export_cached_skills(
     finally:
         shutil.rmtree(stage, ignore_errors=True)
         if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def export_shared_skill_updates(
+    output_dir: Path,
+    shared_skills: dict[str, Path],
+    updates: Sequence[tuple[str, Path]],
+) -> bool:
+    if not updates:
+        return False
+
+    skills_root = output_dir / SKILLS_DIRNAME
+    if not is_regular_directory(skills_root):
+        raise ExportError(f"skills path is not a regular directory: {skills_root}")
+    resolved_skills_root = skills_root.resolve()
+
+    resolved_targets: list[tuple[str, Path, Path]] = []
+    seen_slugs: set[str] = set()
+    for slug, source_dir in updates:
+        if slug in seen_slugs:
+            raise ExportError(f"duplicate shared skill update for {slug!r}")
+        seen_slugs.add(slug)
+        target_dir = shared_skills.get(slug)
+        if target_dir is None:
+            raise ExportError(f"shared skill {slug!r} not found in library")
+        if not is_regular_directory(target_dir):
+            raise ExportError(f"shared skill target is not a regular directory: {target_dir}")
+        if not is_regular_directory(target_dir.parent):
+            raise ExportError(f"shared skill parent is not a regular directory: {target_dir.parent}")
+        resolved_target = target_dir.resolve()
+        if resolved_target == resolved_skills_root or not resolved_target.is_relative_to(
+            resolved_skills_root
+        ):
+            raise ExportError(f"shared skill target escapes skills directory: {target_dir}")
+        if not is_regular_directory(source_dir):
+            raise ExportError(f"skill source is not a regular directory: {source_dir}")
+        if skill_tree_manifest(source_dir) == skill_tree_manifest(target_dir):
+            continue
+        resolved_targets.append((slug, source_dir, target_dir))
+
+    if not resolved_targets:
+        return False
+
+    stage_dirs: list[Path] = []
+    backup_dirs: list[Path] = []
+    staged_entries: list[tuple[Path, Path]] = []
+    swapped: list[tuple[Path, Path, Path]] = []
+    committed = False
+    try:
+        for _slug, source_dir, target_dir in resolved_targets:
+            stage = Path(tempfile.mkdtemp(prefix=".skill-stage-", dir=target_dir.parent))
+            stage_dirs.append(stage)
+            staged_skill = stage / target_dir.name
+            _copy_skill_tree(source_dir, staged_skill)
+            staged_entries.append((staged_skill, target_dir))
+
+        for staged_skill, target_dir in staged_entries:
+            backup = Path(tempfile.mkdtemp(prefix=".skill-backup-", dir=target_dir.parent))
+            backup_dirs.append(backup)
+            saved = backup / target_dir.name
+            os.replace(target_dir, saved)
+            swapped.append((backup, saved, target_dir))
+            os.replace(staged_skill, target_dir)
+
+        committed = True
+        return True
+    except Exception:
+        if not committed:
+            for backup, saved, target_dir in reversed(swapped):
+                if saved.exists():
+                    try:
+                        if target_dir.exists():
+                            os.replace(target_dir, backup / ".rollback-discard")
+                        os.replace(saved, target_dir)
+                    except OSError:
+                        pass
+        raise
+    finally:
+        for stage in stage_dirs:
+            shutil.rmtree(stage, ignore_errors=True)
+        for backup in backup_dirs:
             shutil.rmtree(backup, ignore_errors=True)
 
 

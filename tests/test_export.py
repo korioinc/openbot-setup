@@ -423,7 +423,11 @@ class ExportCliTests(unittest.TestCase):
                 cwd=root,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("library copy preserved", res.stderr)
+            self.assertIn(
+                "warning: managed skill 'shared-tool' in agent 'agent-a' differs from library copy; "
+                "library copy overwritten",
+                res.stderr,
+            )
             self.assertIn("cached_skills=2,", res.stdout)
 
             agent_a = json.loads(
@@ -432,7 +436,11 @@ class ExportCliTests(unittest.TestCase):
             self.assertEqual(agent_a["skills"], ["shared-tool"])
             self.assertEqual(
                 (shared_skill / "SKILL.md").read_text(encoding="utf-8"),
-                "# library copy\n",
+                "# workspace copy\n",
+            )
+            self.assertEqual(
+                (locked_named_shared / "SKILL.md").read_text(encoding="utf-8"),
+                "# shared x-research\n",
             )
             cache_agent_skills = out_dir / "skills" / ".cache" / "agent-a" / "skills"
             self.assertFalse((cache_agent_skills / "shared-tool").exists())
@@ -442,17 +450,17 @@ class ExportCliTests(unittest.TestCase):
                 "# openbot installed\n",
             )
 
-            shared_copy = out_dir / "skills" / "category-a" / "shared-tool" / "SKILL.md"
-            (ws_shared / "SKILL.md").write_text(
-                shared_copy.read_text(encoding="utf-8"),
-                encoding="utf-8",
+            res_repeat = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
             )
+            self.assertEqual(res_repeat.returncode, 0, res_repeat.stderr)
+            self.assertIn("(already current)", res_repeat.stdout)
+            self.assertEqual(res_repeat.stderr, "")
+
             ws_shared_claude = ws_a / ".claude" / "skills" / "shared-tool"
             ws_shared_claude.mkdir(parents=True)
-            (ws_shared_claude / "SKILL.md").write_text(
-                shared_copy.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
+            (ws_shared_claude / "SKILL.md").write_text("# workspace copy\n", encoding="utf-8")
             self.assertEqual(
                 plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                 (),
@@ -462,6 +470,74 @@ class ExportCliTests(unittest.TestCase):
                 plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                 (),
             )
+
+    def test_export_overwrites_library_skill_tree_preserves_modes_and_reports_updated(self) -> None:
+        password = "skills-overwrite-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_shared = ws_a / ".agents" / "skills" / "shared-tool"
+            ws_shared.mkdir(parents=True)
+            (ws_shared / "SKILL.md").write_text("# v1\n", encoding="utf-8")
+
+            out_dir = root / "repo-export"
+            shared_skill = out_dir / "skills" / "nested" / "group" / "shared-tool"
+            shared_skill.mkdir(parents=True)
+            (shared_skill / "SKILL.md").write_text("# v1\n", encoding="utf-8")
+            (shared_skill / "stale.txt").write_text("remove me\n", encoding="utf-8")
+
+            unused_skill = out_dir / "skills" / "nested" / "unused-skill"
+            unused_skill.mkdir(parents=True)
+            (unused_skill / "SKILL.md").write_text("# untouched\n", encoding="utf-8")
+
+            (ws_shared / "stale.txt").write_text("remove me\n", encoding="utf-8")
+            res1 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(res1.stderr, "")
+
+            (ws_shared / "SKILL.md").write_text("# v2\n", encoding="utf-8")
+            (ws_shared / "stale.txt").unlink()
+            (ws_shared / ".DS_Store").write_bytes(b"ignored")
+            script_path = ws_shared / "scripts" / "run.sh"
+            script_path.parent.mkdir(parents=True)
+            script_path.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(script_path, 0o755)
+
+            res2 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("(updated)", res2.stdout)
+            self.assertIn(
+                "warning: managed skill 'shared-tool' in agent 'agent-a' differs from library copy; "
+                "library copy overwritten",
+                res2.stderr,
+            )
+            self.assertEqual((shared_skill / "SKILL.md").read_text(encoding="utf-8"), "# v2\n")
+            self.assertFalse((shared_skill / "stale.txt").exists())
+            self.assertFalse((shared_skill / ".DS_Store").exists())
+            lib_script = shared_skill / "scripts" / "run.sh"
+            self.assertEqual(lib_script.read_text(encoding="utf-8"), "#!/bin/sh\necho v2\n")
+            if os.name == "posix":
+                self.assertTrue(stat.S_IMODE(lib_script.stat().st_mode) & stat.S_IXUSR)
+            self.assertEqual((unused_skill / "SKILL.md").read_text(encoding="utf-8"), "# untouched\n")
+
+            res3 = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertIn("(already current)", res3.stdout)
+            self.assertEqual(res3.stderr, "")
 
     def test_export_writes_optional_agents_md_and_removes_when_deleted_or_emptied(self) -> None:
         password = "instructions-export-pw"
