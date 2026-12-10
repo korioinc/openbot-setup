@@ -9,10 +9,10 @@ from typing import Any, TextIO
 
 from .bindings import binding_path, load_binding_state, render_bindings_bytes, write_bindings
 from .constants import OPENBOT_DB_FILENAME
-from .context import current_repository_root, default_openbot_data_dir
+from .context import current_repository_root, default_agents_root, default_openbot_data_dir
 from .domain import DesiredState, Plan, ResourceBinding
 from .errors import ApplyCancelled, ApplyError
-from .filesystem import is_regular_file
+from .filesystem import is_regular_file, resolve_target_ownership
 from .instructions import sync_agent_workspace_instructions
 from .local_state import load_desired_state
 from .openbot_db import read_database_snapshot
@@ -222,14 +222,31 @@ def apply_openbot(
     _, prev_managed_skills = load_binding_state(resolved_config, resolved_data_dir)
     desired = load_desired_state(resolved_config)
     shared_skills = index_shared_skills(resolved_config)
-    storage = SafeStorageResolver(vault_key, data_dir=resolved_data_dir)
+    target_owner = resolve_target_ownership(resolved_data_dir)
+    effective_agents_root = (
+        agents_root if agents_root is not None else default_agents_root(resolved_data_dir)
+    )
+    storage = SafeStorageResolver(
+        vault_key,
+        data_dir=resolved_data_dir,
+        file_owner=target_owner,
+    )
     agent_ids, channel_ids, mcp_ids, workflow_ids = apply_database_changes(
         resolved_data_dir / OPENBOT_DB_FILENAME,
         desired,
         plan,
-        agents_root=agents_root,
+        agents_root=effective_agents_root,
+        owner=target_owner,
     )
-    apply_files_changes(resolved_data_dir, desired, agent_ids, channel_ids, mcp_ids, storage)
+    apply_files_changes(
+        resolved_data_dir,
+        desired,
+        agent_ids,
+        channel_ids,
+        mcp_ids,
+        storage,
+        owner=target_owner,
+    )
 
     db_after = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     workspace_by_id = {
@@ -253,10 +270,12 @@ def apply_openbot(
             workspace_path,
             desired_managed,
             set(prev_managed_skills.get(agent_key, ())),
+            owner=target_owner,
         )
         sync_agent_workspace_instructions(
             workspace_path,
             desired_instructions.get(agent_key),
+            owner=target_owner,
         )
 
     applied_bindings = _build_applied_bindings(

@@ -22,13 +22,13 @@ def _add_common_source_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         metavar="DIR",
-        help="OpenBot data directory (defaults to OPENBOT_DATA_DIR or OS Application Support path)",
+        help="OpenBot data directory (defaults to OPENBOT_DATA_DIR or OS default path)",
     )
     parser.add_argument(
         "--vault-key",
         default=None,
         metavar="KEY",
-        help="override keyring password for v10/v11 payloads (defaults to OPENBOT_VAULT_KEY, macOS Keychain, or Linux keyring; obk1 uses secret-storage.key)",
+        help="override keyring password for v10/v11 payloads (defaults to OPENBOT_VAULT_KEY, macOS Keychain, or Linux OpenBot keyring; obk1 uses secret-storage.key)",
     )
 
 

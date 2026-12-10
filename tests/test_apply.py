@@ -15,7 +15,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import binding_path, load_bindings
@@ -41,6 +43,7 @@ from openbot_setup.constants import (
 )
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
+from openbot_setup.filesystem import ensure_directory, resolve_target_ownership
 from openbot_setup.openbot_db_writer import check_openbot_not_running
 from openbot_setup.openbot_files import (
     is_uuid_v4,
@@ -275,9 +278,10 @@ class ApplyTests(unittest.TestCase):
             with self.assertRaises(ApplyError) as linux_ctx:
                 check_openbot_not_running(data_dir, now_ms=now_ms, platform="linux")
             linux_msg = str(linux_ctx.exception)
-            self.assertIn("systemctl --user stop openbot", linux_msg)
+            self.assertIn("sudo openbot stop", linux_msg)
             self.assertIn("sudo systemctl stop openbot", linux_msg)
-            self.assertIn("pkill -TERM -x openbot", linux_msg)
+            self.assertNotIn("systemctl --user", linux_msg)
+            self.assertNotIn("pkill", linux_msg)
 
             with self.assertRaises(ApplyError) as darwin_ctx:
                 check_openbot_not_running(data_dir, now_ms=now_ms, platform="darwin")
@@ -3130,4 +3134,157 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(sizes_file.read_text(encoding="utf-8")),
                 {"version": 1, "sizes": {}},
+            )
+
+    def test_root_apply_preserves_service_user_ownership_and_workspace_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service_home = root / "var" / "lib" / "openbot"
+            data_dir = service_home / ".config" / "OpenBot"
+            cfg_dir = root / "config"
+            password = "hosted-v11-password"
+
+            data_dir.mkdir(parents=True)
+            create_empty_v73_db(data_dir / OPENBOT_DB_FILENAME)
+            (data_dir / f"{OPENBOT_DB_FILENAME}-wal").write_bytes(b"")
+
+            export_openbot(
+                output_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+            )
+
+            skill_dir = cfg_dir / "skills" / "ops-skill"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# Ops Skill\n", encoding="utf-8")
+
+            agent_dir = cfg_dir / "agents" / "ops-bot"
+            agent_dir.mkdir(parents=True)
+            (agent_dir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Ops Bot",
+                        "title": "Ops",
+                        "description": "Linux server ops",
+                        "avatarSeed": "ops",
+                        "avatarHue": 120,
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "reasoningEffort": "medium",
+                        "notifications": True,
+                        "skills": ["ops-skill"],
+                        "mcpServers": [],
+                        "routines": [],
+                        "oneTimeRoutines": [],
+                        "preferences": {
+                            "autoApprove": True,
+                            "pinned": True,
+                            "apiKeyNames": ["OPS_API_KEY"],
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (agent_dir / "AGENTS.md").write_text("Follow ops runbook.\n", encoding="utf-8")
+            (cfg_dir / "vault.json").write_text(
+                json.dumps(
+                    {
+                        "logins": [],
+                        "cards": [],
+                        "contact_info": [],
+                        "api_keys": {"OPS_API_KEY": "secret-ops-value"},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            lchown_calls: list[tuple[Path, int, int]] = []
+
+            def record_lchown(path: os.PathLike[str] | str, uid: int, gid: int) -> None:
+                lchown_calls.append((Path(path).resolve(), uid, gid))
+
+            with (
+                patch("openbot_setup.filesystem.os.geteuid", return_value=1000),
+            ):
+                self.assertIsNone(resolve_target_ownership(data_dir))
+
+            with (
+                patch("openbot_setup.filesystem.os.geteuid", return_value=0),
+                patch.object(
+                    Path,
+                    "lstat",
+                    return_value=SimpleNamespace(st_uid=0, st_gid=0),
+                ),
+            ):
+                self.assertIsNone(resolve_target_ownership(data_dir))
+
+            with (
+                patch("openbot_setup.apply.resolve_target_ownership", return_value=(999, 998)),
+                patch("openbot_setup.filesystem.os.lchown", side_effect=record_lchown),
+            ):
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+            conn = sqlite3.connect(str(data_dir / OPENBOT_DB_FILENAME))
+            try:
+                rows = conn.execute("SELECT agent_id, agent_json FROM projection_agents").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(rows), 1)
+            agent_id, agent_json = rows[0]
+            agent_payload = json.loads(agent_json)
+            expected_ws = (service_home.resolve() / "OpenBot" / "Agents" / agent_id).resolve()
+            self.assertEqual(Path(agent_payload["workspacePath"]).resolve(), expected_ws)
+            self.assertTrue((expected_ws / "AGENTS.md").is_file())
+            self.assertTrue((expected_ws / ".agents" / "skills" / "ops-skill" / "SKILL.md").is_file())
+
+            self.assertTrue(all((uid, gid) == (999, 998) for _, uid, gid in lchown_calls))
+            chowned_paths = {p for p, _, _ in lchown_calls}
+            self.assertIn((data_dir / OPENBOT_DB_FILENAME).resolve(), chowned_paths)
+            self.assertIn(expected_ws, chowned_paths)
+            self.assertIn(expected_ws.parent, chowned_paths)
+            self.assertIn(expected_ws.parent.parent, chowned_paths)
+            self.assertNotIn(service_home.resolve(), chowned_paths)
+            self.assertNotIn(binding_path(cfg_dir).resolve(), chowned_paths)
+            self.assertTrue(
+                any(
+                    p.parent == data_dir.resolve() and p.name.startswith(f".{VAULT_FILENAME}.")
+                    for p in chowned_paths
+                )
+            )
+            self.assertTrue(
+                any(
+                    p.parent == expected_ws and p.name.startswith(".AGENTS.md.")
+                    for p in chowned_paths
+                )
+            )
+            self.assertTrue(
+                any(
+                    p.name == "SKILL.md" and expected_ws in p.parents
+                    for p in chowned_paths
+                )
+            )
+
+            existing_dir = root / "preexisting"
+            existing_dir.mkdir()
+            nested_new = existing_dir / "a" / "b"
+            ensured_calls: list[Path] = []
+            with patch(
+                "openbot_setup.filesystem.os.lchown",
+                side_effect=lambda p, _u, _g: ensured_calls.append(Path(p).resolve()),
+            ):
+                ensure_directory(nested_new, owner=(999, 998))
+            self.assertEqual(
+                ensured_calls,
+                [(existing_dir / "a").resolve(), nested_new.resolve()],
             )

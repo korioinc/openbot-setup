@@ -20,7 +20,12 @@ from .constants import (
     SKILL_OWNERSHIP_MARKER,
 )
 from .errors import ApplyError, ExportError, OpenBotSetupError, PlanError
-from .filesystem import is_regular_directory, is_regular_file
+from .filesystem import (
+    apply_ownership_tree,
+    ensure_directory,
+    is_regular_directory,
+    is_regular_file,
+)
 
 
 def index_shared_skills(config_dir: Path) -> dict[str, Path]:
@@ -569,7 +574,13 @@ def export_shared_skill_updates(
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def _replace_skill_dir_atomic(skills_root: Path, slug: str, source_dir: Path) -> None:
+def _replace_skill_dir_atomic(
+    skills_root: Path,
+    slug: str,
+    source_dir: Path,
+    *,
+    owner: tuple[int, int] | None = None,
+) -> None:
     target = skills_root / slug
     stage = Path(tempfile.mkdtemp(prefix=".skill-stage-", dir=skills_root))
     backup: Path | None = None
@@ -578,6 +589,7 @@ def _replace_skill_dir_atomic(skills_root: Path, slug: str, source_dir: Path) ->
     try:
         staged_skill = stage / slug
         _copy_skill_tree(source_dir, staged_skill)
+        apply_ownership_tree(staged_skill, owner)
         if target.exists():
             backup = Path(tempfile.mkdtemp(prefix=".skill-backup-", dir=skills_root))
             os.replace(target, backup / slug)
@@ -603,6 +615,8 @@ def sync_agent_workspace_skills(
     workspace_path: Path,
     desired_managed: dict[str, Path],
     prev_managed_slugs: set[str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     if workspace_path.exists() or workspace_path.is_symlink():
         if not is_regular_directory(workspace_path):
@@ -610,7 +624,7 @@ def sync_agent_workspace_skills(
     else:
         if not desired_managed:
             return
-        workspace_path.mkdir(parents=True, exist_ok=True)
+        ensure_directory(workspace_path, owner=owner)
 
     if not desired_managed and not prev_managed_slugs:
         return
@@ -645,14 +659,14 @@ def sync_agent_workspace_skills(
             continue
 
         for slug, source_dir in sorted(desired_managed.items()):
-            skills_root.mkdir(parents=True, exist_ok=True)
+            ensure_directory(skills_root, owner=owner)
             target = skills_root / slug
             if target.exists() or target.is_symlink():
                 if not is_regular_directory(target):
                     raise ApplyError(f"target skill path is not a regular directory: {target}")
                 if skill_tree_manifest(target) == skill_tree_manifest(source_dir):
                     continue
-            _replace_skill_dir_atomic(skills_root, slug, source_dir)
+            _replace_skill_dir_atomic(skills_root, slug, source_dir, owner=owner)
 
         for stale_slug in sorted(removable_slugs):
             target = skills_root / stale_slug

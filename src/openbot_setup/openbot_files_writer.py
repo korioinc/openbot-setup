@@ -30,7 +30,13 @@ from .constants import (
     WRITTEN_KEYS_FILENAME,
 )
 from .domain import DesiredState
-from .filesystem import is_regular_directory, is_regular_file, read_json_file, write_bytes_atomic
+from .filesystem import (
+    ensure_directory,
+    is_regular_directory,
+    is_regular_file,
+    read_json_file,
+    write_bytes_atomic,
+)
 from .local_state import normalize_custom_agent, normalize_custom_provider
 from .openbot_files import (
     is_uuid_v4,
@@ -59,6 +65,7 @@ def _write_json_if_changed(
     payload_obj: Any,
     *,
     mode: int | None = None,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     encoded = (json.dumps(payload_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if is_regular_file(path):
@@ -67,57 +74,74 @@ def _write_json_if_changed(
                 return
         except OSError:
             pass
-    write_bytes_atomic(path, encoded, mode=mode)
+    write_bytes_atomic(path, encoded, mode=mode, owner=owner)
 
 
-def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
+def _write_server_preferences(
+    data_dir: Path,
+    server: dict[str, Any],
+    *,
+    owner: tuple[int, int] | None = None,
+) -> None:
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["timezone"],
         {"version": 1, "timezone": server.get("timezone")},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["personality"],
         {"version": 1, "responseStyle": server["personality"]["responseStyle"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["busyMessageMode"],
         {"version": 1, "mode": server["busyMessageMode"]["mode"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["agentDefaults"],
         {"version": 1, **copy.deepcopy(server["agentDefaults"])},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["memoryLimit"],
         {"version": 1, "limit": server["memoryLimit"]["limit"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["memoryReview"],
         {"version": 1, "interval": server["memoryReview"]["interval"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["skillLearning"],
         {"version": 1, "mode": server["skillLearning"]["mode"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["promptCacheTtl"],
         {"version": 1, "ttl": server["promptCacheTtl"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["browsingMemory"],
         {"version": 1, "enabled": server["browsingMemory"]["enabled"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["claudeUserSetup"],
         {"version": 1, "enabled": server["claudeUserSetup"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["cacheExpiryCompaction"],
         {"version": 1, "enabled": server["cacheExpiryCompaction"]},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["mediaApprovalCredits"],
         {"version": 1, **copy.deepcopy(server["mediaApprovalCredits"])},
+        owner=owner,
     )
     compaction_by_provider = {
         str(item["provider"]): item["tokens"]
@@ -132,6 +156,7 @@ def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
             "version": 1,
             "tokens": compaction_by_provider.get("claude", DEFAULT_CONTEXT_COMPACTION_SIZE),
         },
+        owner=owner,
     )
     non_claude_compaction_sizes = {
         provider: compaction_by_provider[provider]
@@ -143,10 +168,12 @@ def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"],
         {"version": 1, "sizes": non_claude_compaction_sizes},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["machineAlerts"],
         {"version": 1, **copy.deepcopy(server["machineAlerts"])},
+        owner=owner,
     )
     providers_map = {
         str(item["provider"]): {"hidden": sorted({str(m) for m in item["hidden"]})}
@@ -162,10 +189,12 @@ def _write_server_preferences(data_dir: Path, server: dict[str, Any]) -> None:
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["modelVisibility"],
         {"version": 1, "providers": providers_map},
+        owner=owner,
     )
     _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["turnLimits"],
         {"version": 1, **copy.deepcopy(server["turnLimits"])},
+        owner=owner,
     )
 
 
@@ -173,6 +202,8 @@ def _write_notification_levels(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME
     existing = _read_existing_dict(path, AGENT_NOTIFICATION_LEVELS_FILENAME)
@@ -186,13 +217,15 @@ def _write_notification_levels(
         "server": desired.server.get("ownerNotificationLevel"),
         "agents": agents_map,
     }
-    _write_json_if_changed(path, {"version": 2, "members": members})
+    _write_json_if_changed(path, {"version": 2, "members": members}, owner=owner)
 
 
 def _write_approval_automation(
     data_dir: Path,
     desired: DesiredState,
     agent_ids: dict[str, str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     auto_values = [
         bool(agent.get("preferences", {}).get("autoApprove", True))
@@ -215,6 +248,7 @@ def _write_approval_automation(
             "defaultAutoApprove": default_auto,
             "autoApproveOverrides": overrides,
         },
+        owner=owner,
     )
 
 
@@ -223,6 +257,8 @@ def _write_sidebar_pins(
     desired: DesiredState,
     agent_ids: dict[str, str],
     channel_ids: dict[str, str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / SIDEBAR_PINS_FILENAME
     existing = _read_existing_dict(path, SIDEBAR_PINS_FILENAME)
@@ -298,7 +334,7 @@ def _write_sidebar_pins(
         "items": new_items,
         "updatedAt": _utc_now_iso(),
     }
-    _write_json_if_changed(path, {"version": 1, "members": members}, mode=0o600)
+    _write_json_if_changed(path, {"version": 1, "members": members}, mode=0o600, owner=owner)
 
 
 def _write_sidebar_layout(
@@ -306,6 +342,8 @@ def _write_sidebar_layout(
     desired: DesiredState,
     agent_ids: dict[str, str],
     channel_ids: dict[str, str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / SIDEBAR_LAYOUT_FILENAME
     existing = _read_existing_dict(path, SIDEBAR_LAYOUT_FILENAME)
@@ -441,6 +479,7 @@ def _write_sidebar_layout(
             "agentOrder": agent_order_out,
         },
         mode=0o600,
+        owner=owner,
     )
 
 
@@ -448,6 +487,8 @@ def _write_custom_providers(
     data_dir: Path,
     desired: DesiredState,
     storage: SafeStorageResolver,
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / CUSTOM_PROVIDERS_FILENAME
     existing = _read_existing_dict(path, CUSTOM_PROVIDERS_FILENAME)
@@ -494,6 +535,7 @@ def _write_custom_providers(
         path,
         {"version": 1, "providers": providers_out},
         mode=0o600,
+        owner=owner,
     )
 
 
@@ -501,6 +543,8 @@ def _write_custom_agents(
     data_dir: Path,
     desired: DesiredState,
     storage: SafeStorageResolver,
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / CUSTOM_AGENTS_FILENAME
     existing = _read_existing_dict(path, CUSTOM_AGENTS_FILENAME)
@@ -543,6 +587,7 @@ def _write_custom_agents(
         path,
         {"version": 1, "agents": agents_out},
         mode=0o600,
+        owner=owner,
     )
 
 
@@ -596,6 +641,8 @@ def _write_vault(
     desired: DesiredState,
     agent_ids: dict[str, str],
     storage: SafeStorageResolver,
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     vault_path = data_dir / VAULT_FILENAME
     existing_vault = read_vault_record(data_dir, storage)
@@ -654,6 +701,7 @@ def _write_vault(
         vault_path,
         {"version": 1, "record": encrypted},
         mode=0o600,
+        owner=owner,
     )
 
 
@@ -662,6 +710,8 @@ def _write_mcp_access(
     desired: DesiredState,
     agent_ids: dict[str, str],
     mcp_ids: dict[str, str],
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     path = data_dir / MCP_ACCESS_FILENAME
     existing = _read_existing_dict(path, MCP_ACCESS_FILENAME)
@@ -751,7 +801,7 @@ def _write_mcp_access(
     }
     if member_servers_limited:
         payload["memberServersLimited"] = True
-    _write_json_if_changed(path, payload, mode=0o600)
+    _write_json_if_changed(path, payload, mode=0o600, owner=owner)
 
 
 def apply_files_changes(
@@ -761,14 +811,16 @@ def apply_files_changes(
     channel_ids: dict[str, str],
     mcp_ids: dict[str, str],
     storage: SafeStorageResolver,
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
-    data_dir.mkdir(parents=True, exist_ok=True)
-    _write_server_preferences(data_dir, desired.server)
-    _write_notification_levels(data_dir, desired, agent_ids)
-    _write_approval_automation(data_dir, desired, agent_ids)
-    _write_sidebar_pins(data_dir, desired, agent_ids, channel_ids)
-    _write_sidebar_layout(data_dir, desired, agent_ids, channel_ids)
-    _write_custom_providers(data_dir, desired, storage)
-    _write_custom_agents(data_dir, desired, storage)
-    _write_vault(data_dir, desired, agent_ids, storage)
-    _write_mcp_access(data_dir, desired, agent_ids, mcp_ids)
+    ensure_directory(data_dir, owner=owner)
+    _write_server_preferences(data_dir, desired.server, owner=owner)
+    _write_notification_levels(data_dir, desired, agent_ids, owner=owner)
+    _write_approval_automation(data_dir, desired, agent_ids, owner=owner)
+    _write_sidebar_pins(data_dir, desired, agent_ids, channel_ids, owner=owner)
+    _write_sidebar_layout(data_dir, desired, agent_ids, channel_ids, owner=owner)
+    _write_custom_providers(data_dir, desired, storage, owner=owner)
+    _write_custom_agents(data_dir, desired, storage, owner=owner)
+    _write_vault(data_dir, desired, agent_ids, storage, owner=owner)
+    _write_mcp_access(data_dir, desired, agent_ids, mcp_ids, owner=owner)

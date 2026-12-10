@@ -51,6 +51,14 @@ APPROVAL_AUTOMATION_FILES = (
 AGENT_API_KEYS_DIRNAME = "agent-api-keys"
 WRITTEN_KEYS_FILENAME = ".openbot-keys"
 SECRET_STORAGE_KEY_FILENAME = "secret-storage.key"
+LINUX_HOSTED_SERVICE_USER_PATH = "/opt/OpenBot/hosted/service-user"
+LINUX_DEFAULT_SERVICE_USER = "openbot"
+LINUX_SERVICE_USER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*$")
+LINUX_HOSTED_STATE_DIRNAME = "openbot-hosted"
+LINUX_CONTAINER_STATE_DIRNAME = "openbot-container"
+LINUX_KEYRING_PASSWORD_FILENAME = "keyring-password"
+LINUX_HOSTED_KEYRING_PATH = "/srv/openbot-hosted/keyrings/login.keyring"
+LINUX_KEYRING_FILENAME = "login.keyring"
 
 BINDING_SCHEMA_VERSION = 1
 BINDING_RESOURCE_TYPES = ("agent", "channel", "mcp", "workflow")
