@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from .constants import RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
+from .context import default_agents_root
 from .domain import DesiredState, Plan
 from .errors import ApplyError
-from .filesystem import is_regular_file, read_json_file
+from .filesystem import apply_ownership, ensure_directory, is_regular_file, read_json_file
 
 
 def _utc_now_iso() -> str:
@@ -31,9 +32,8 @@ def _running_openbot_error_message(platform: str | None = None) -> str:
         return (
             f"{base}\n"
             "Stop OpenBot on Linux first, for example:\n"
-            "  systemctl --user stop openbot\n"
-            "  sudo systemctl stop openbot\n"
-            "  pkill -TERM -x openbot"
+            "  sudo openbot stop\n"
+            "  sudo systemctl stop openbot"
         )
     return base
 
@@ -890,12 +890,29 @@ def _sync_workflows(
                 )
 
 
+def _apply_database_sidecar_ownership(
+    db_path: Path,
+    owner: tuple[int, int] | None,
+) -> None:
+    if owner is None:
+        return
+    for candidate in (
+        db_path,
+        db_path.parent / f"{db_path.name}-wal",
+        db_path.parent / f"{db_path.name}-shm",
+        db_path.parent / f"{db_path.name}-journal",
+    ):
+        if is_regular_file(candidate):
+            apply_ownership(candidate, owner)
+
+
 def apply_database_changes(
     db_path: Path,
     desired: DesiredState,
     plan: Plan,
     *,
     agents_root: Path | None = None,
+    owner: tuple[int, int] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
     if not is_regular_file(db_path):
         raise ApplyError(f"OpenBot database not found or not a regular file: {db_path}")
@@ -922,7 +939,7 @@ def apply_database_changes(
     }
 
     now_iso = _utc_now_iso()
-    base_agents_root = agents_root or (Path.home() / "OpenBot" / "Agents")
+    base_agents_root = agents_root or default_agents_root(db_path.parent)
 
     try:
         conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -1011,6 +1028,11 @@ def apply_database_changes(
         )
 
         conn.commit()
+        if owner is not None:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
     except sqlite3.Error as exc:
         conn.rollback()
         raise ApplyError(f"failed applying database changes at {db_path}: {exc}") from exc
@@ -1019,8 +1041,9 @@ def apply_database_changes(
         raise
     finally:
         conn.close()
+        _apply_database_sidecar_ownership(db_path, owner)
 
     for ws_dir in created_workspaces:
-        ws_dir.mkdir(parents=True, exist_ok=True)
+        ensure_directory(ws_dir, owner=owner)
 
     return agent_ids, channel_ids, mcp_ids, workflow_ids

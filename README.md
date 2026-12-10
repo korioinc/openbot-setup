@@ -8,7 +8,7 @@ Declarative configuration management for OpenBot. Export local OpenBot agents, c
 - No third-party Python runtime dependencies
 - Platform crypto backend:
   - **macOS**: Uses system CommonCrypto (`/usr/lib/libSystem.B.dylib`) and macOS Keychain (`/usr/bin/security`).
-  - **Linux**: Uses OpenSSL `libcrypto` (`libcrypto.so.3`, `libcrypto.so.1.1`, or `libcrypto.so`, required for `obk1` AES-256-GCM; falls back to the `openssl` CLI for `v10`/`v11` CBC). Ensure `libssl` / `openssl` is installed in minimal container images.
+  - **Linux**: Uses OpenSSL `libcrypto` (`libcrypto.so.3`, `libcrypto.so.1.1`, or `libcrypto.so`, required for `obk1` AES-256-GCM; falls back to the `openssl` CLI for `v10`/`v11` CBC), plus `dbus-run-session`, `gnome-keyring-daemon`, and `libsecret-1-0` (installed by OpenBot's Linux server installer) to unlock OpenBot's `v11` GNOME Keyring. Ensure `libssl` / `openssl` is installed in minimal container images.
 
 ## Installation
 
@@ -96,18 +96,19 @@ brew install korioinc/tap/openbot-setup
 
 #### Linux runtime notes
 
-- **OpenBot data directory**: Resolved in order from `OPENBOT_DATA_DIR`, `$XDG_CONFIG_HOME/OpenBot`, and `~/.config/OpenBot` (or `--openbot-dir DIR`).
+- **OpenBot data directory**: Resolved from `--openbot-dir`, `OPENBOT_DATA_DIR`, or the official Linux self-hosted server path `<service-user-home>/.config/OpenBot` (using the service user in `/opt/OpenBot/hosted/service-user`, default `openbot` -> `/var/lib/openbot/.config/OpenBot`). For Docker volumes or custom directories, pass `--openbot-dir DIR` or set `OPENBOT_DATA_DIR`.
 - **Vault key handling**:
-  - **Headless servers (`obk1`)**: Uses `secret-storage.key` inside the OpenBot data directory; if absent during `apply`, it is created with `0600` permissions.
-  - **Desktop Linux (`v11`)**: Queries `secret-tool` (GNOME Keyring) or `kwallet-query` (KWallet). If a keyring is unavailable, pass `--vault-key` or set `OPENBOT_VAULT_KEY`.
+  - **Self-hosted server & container (`v11`)**: Unlocks an isolated read-only copy of `/srv/openbot-hosted/keyrings/login.keyring` (with `<service-user-home>/.config/openbot-hosted/keyring-password`) or container `<home>/.local/share/keyrings/login.keyring` (with `<home>/.config/openbot-container/keyring-password`) via `dbus-run-session` + `gnome-keyring-daemon` and reads the OpenBot Safe Storage key via `libsecret-1.so.0`. Override with `--vault-key` or `OPENBOT_VAULT_KEY` if needed.
+  - **Key-file fallback (`obk1`)**: Uses `secret-storage.key` inside the OpenBot data directory; when no keyring is configured during `apply`, it is created with `0600` permissions.
   - **Legacy `v10` payloads**: Uses the Linux basic password (`peanuts`) by default unless overridden with `--vault-key` or `OPENBOT_VAULT_KEY`.
+- **Running `apply` as `root`**: New agent workspaces default to `<service-user-home>/OpenBot/Agents` (e.g., `/var/lib/openbot/OpenBot/Agents`), and ownership (`uid:gid`) of updated config files, SQLite sidecars, and workspace files is preserved to match the OpenBot data directory owner.
 
 ## Usage
 
 By default, `export`, `fmt`, `plan`, and `apply` read and write configuration files in the **current working directory** and (when accessing local OpenBot state) locate the OpenBot data directory from `OPENBOT_DATA_DIR` or the platform default:
 
 - **macOS**: `~/Library/Application Support/OpenBot`
-- **Linux**: `$XDG_CONFIG_HOME/OpenBot` or `~/.config/OpenBot`
+- **Linux**: `<service-user-home>/.config/OpenBot` (from `/opt/OpenBot/hosted/service-user`, default `/var/lib/openbot/.config/OpenBot`)
 - **Windows**: `%APPDATA%\OpenBot`
 
 ### Configuration layout
@@ -189,7 +190,7 @@ Display the plan and apply declarative changes to local OpenBot state. Unless `-
 > On Linux, stop OpenBot first if it runs as a service or background process:
 >
 > ```bash
-> systemctl --user stop openbot   # or: sudo systemctl stop openbot / pkill -TERM -x openbot
+> sudo openbot stop   # or: sudo systemctl stop openbot
 > ```
 
 ```bash
@@ -210,7 +211,6 @@ Options:
 
 - `OPENBOT_DATA_DIR`: Default OpenBot data directory when `--openbot-dir` is omitted.
 - `OPENBOT_VAULT_KEY`: Default Safe Storage password when `--vault-key` is omitted.
-- `XDG_CONFIG_HOME`: Base config directory on Linux when `OPENBOT_DATA_DIR` is not set.
 - `NO_COLOR`, `CI`, `TERM=dumb`: Disable automatic ANSI colors when set (`NO_COLOR` non-empty, `CI` truthy, `TERM=dumb`).
 
 ### Exit codes

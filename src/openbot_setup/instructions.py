@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .constants import AGENT_INSTRUCTIONS_FILENAME, AGENT_INSTRUCTION_FILENAMES
 from .errors import ApplyError, OpenBotSetupError, PlanError
-from .filesystem import is_regular_directory, is_regular_file, write_bytes_atomic
+from .filesystem import ensure_directory, is_regular_directory, is_regular_file, write_bytes_atomic
 
 
 def read_workspace_instructions(
@@ -50,6 +50,8 @@ def read_workspace_instructions(
 def sync_agent_workspace_instructions(
     workspace_path: Path,
     desired_text: str | None,
+    *,
+    owner: tuple[int, int] | None = None,
 ) -> None:
     if workspace_path.exists() or workspace_path.is_symlink():
         if not is_regular_directory(workspace_path):
@@ -57,7 +59,7 @@ def sync_agent_workspace_instructions(
     else:
         if not desired_text:
             return
-        workspace_path.mkdir(parents=True, exist_ok=True)
+        ensure_directory(workspace_path, owner=owner)
 
     if desired_text:
         target = workspace_path / AGENT_INSTRUCTIONS_FILENAME
@@ -71,7 +73,7 @@ def sync_agent_workspace_instructions(
             if target.read_bytes() == desired_bytes:
                 return
             mode = stat.S_IMODE(target.stat().st_mode)
-        write_bytes_atomic(target, desired_bytes, mode=mode)
+        write_bytes_atomic(target, desired_bytes, mode=mode, owner=owner)
     else:
         for filename in AGENT_INSTRUCTION_FILENAMES:
             target = workspace_path / filename
