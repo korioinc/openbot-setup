@@ -27,6 +27,7 @@ from .constants import (
     MCP_ACCESS_ROLE_LIMIT,
     MCP_ACCESS_SERVER_LIMIT,
     OWNER_KEY,
+    RESERVED_AGENT_IDS,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_IDENTIFIER_LIMIT,
     SIDEBAR_LAYOUT_FILENAME,
@@ -865,7 +866,11 @@ def read_plain_agent_api_keys(data_dir: Path) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
     for agent_dir in sorted(root.iterdir(), key=lambda p: p.name):
         agent_id = agent_dir.name
-        if not AGENT_ID_PATTERN.match(agent_id) or not is_regular_directory(agent_dir):
+        if (
+            agent_id in RESERVED_AGENT_IDS
+            or not AGENT_ID_PATTERN.match(agent_id)
+            or not is_regular_directory(agent_dir)
+        ):
             continue
         written_names: set[str] = set()
         written_file = agent_dir / WRITTEN_KEYS_FILENAME

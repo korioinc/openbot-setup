@@ -26,6 +26,7 @@ from openbot_setup.constants import (
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PINS_FILENAME,
     VAULT_FILENAME,
+    WORKFLOW_BUILDER_AGENT_ID,
 )
 from openbot_setup.domain import ResourceBinding
 from openbot_setup.planning import plan_openbot
@@ -741,3 +742,90 @@ class ExportCliTests(unittest.TestCase):
             )
             self.assertEqual(res_agents.returncode, 1)
             self.assertIn("not a regular directory", res_agents.stderr)
+
+    def test_export_excludes_workflow_builder_and_cleans_legacy_export(self) -> None:
+        password = "wb-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            wb_ws = data_dir / "workspaces" / WORKFLOW_BUILDER_AGENT_ID
+            wb_ws.mkdir(parents=True)
+            (wb_ws / AGENT_INSTRUCTIONS_FILENAME).write_text(
+                "# Workflow builder\n\nBuilt-in instructions.\n",
+                encoding="utf-8",
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "INSERT INTO projection_agents VALUES (?, NULL, 'gpt-6-luna', NULL, 99, ?, 1)",
+                (
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    json.dumps(
+                        {
+                            "id": WORKFLOW_BUILDER_AGENT_ID,
+                            "name": "Workflow builder",
+                            "title": "Workflow builder",
+                            "description": "",
+                            "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                            "avatarHue": None,
+                            "avatarUrl": None,
+                            "provider": "codex",
+                            "model": "gpt-6-luna",
+                            "reasoningEffort": "low",
+                            "notifications": False,
+                            "access": "full",
+                            "computerUse": False,
+                            "memory": False,
+                            "threadId": None,
+                            "workspacePath": str(wb_ws),
+                            "preview": "No messages yet",
+                            "updatedAt": None,
+                        }
+                    ),
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            out_dir = root / "repo-export"
+            legacy_wb_dir = out_dir / AGENTS_DIRNAME / "workflow-builder"
+            legacy_wb_dir.mkdir(parents=True)
+            (legacy_wb_dir / AGENT_METADATA_FILENAME).write_text(
+                json.dumps({"name": "Workflow builder", "avatarSeed": WORKFLOW_BUILDER_AGENT_ID}) + "\n",
+                encoding="utf-8",
+            )
+            write_bindings(
+                out_dir,
+                data_dir,
+                (
+                    ResourceBinding(
+                        resource_type="agent",
+                        key="workflow-builder",
+                        remote_id=WORKFLOW_BUILDER_AGENT_ID,
+                        last_known_name="Workflow builder",
+                    ),
+                ),
+            )
+
+            res = self._run_cli(
+                [
+                    "export",
+                    "--output",
+                    str(out_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                ],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            exported_dirs = sorted(p.name for p in (out_dir / AGENTS_DIRNAME).iterdir() if p.is_dir())
+            self.assertEqual(exported_dirs, ["agent-a", "agent-b"])
+            self.assertFalse(legacy_wb_dir.exists())
+            bindings = load_bindings(out_dir, data_dir)
+            self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, {b.remote_id for b in bindings})
+            plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan.operations, ())

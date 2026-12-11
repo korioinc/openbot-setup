@@ -67,6 +67,8 @@ BINDING_FILENAME = "bindings.json"
 RUN_MARKER_FILENAME = "openbot-run-marker-v1.json"
 RUN_MARKER_STALE_SECONDS = 180
 RESERVED_MCP_SERVER_NAMES = frozenset({"computer_use"})
+WORKFLOW_BUILDER_AGENT_ID = "openbot-workflow-builder"
+RESERVED_AGENT_IDS = frozenset({WORKFLOW_BUILDER_AGENT_ID})
 
 MANAGED_SKILL_FOLDERS = (
     (".agents", "skills"),

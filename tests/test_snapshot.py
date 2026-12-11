@@ -9,8 +9,8 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from openbot_setup.constants import DEFAULT_SERVER_PREFERENCES
-from openbot_setup.domain import is_valid_agent_key
+from openbot_setup.constants import DEFAULT_SERVER_PREFERENCES, WORKFLOW_BUILDER_AGENT_ID
+from openbot_setup.domain import ResourceBinding, is_valid_agent_key
 from openbot_setup.openbot_db import OpenBotDatabaseSnapshot
 from openbot_setup.openbot_files import OpenBotFilesSnapshot
 from openbot_setup.snapshot import (
@@ -700,3 +700,38 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         self.assertEqual(set(by_key.keys()), {"ch-pinned", "ch-plain"})
         self.assertTrue(by_key["ch-pinned"]["pinned"])
         self.assertNotIn("pinned", by_key["ch-plain"])
+
+    def test_snapshot_excludes_reserved_workflow_builder_agent(self) -> None:
+        db = OpenBotDatabaseSnapshot(
+            schema_version=77,
+            agents=(
+                {"id": "agent-a", "name": "Alpha"},
+                {
+                    "id": WORKFLOW_BUILDER_AGENT_ID,
+                    "name": "Workflow builder",
+                    "title": "Workflow builder",
+                    "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                },
+            ),
+            agent_routines={},
+            channels=(),
+            channel_routines={},
+            mcp_servers=(),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        stale_bindings = (
+            ResourceBinding(
+                resource_type="agent",
+                key="workflow-builder",
+                remote_id=WORKFLOW_BUILDER_AGENT_ID,
+                last_known_name="Workflow builder",
+            ),
+        )
+        snap = build_export_snapshot(db, _empty_files_snapshot(), existing_bindings=stale_bindings)
+        self.assertEqual([a["key"] for a in snap.agents], ["alpha"])
+        self.assertNotIn(
+            WORKFLOW_BUILDER_AGENT_ID,
+            {b.remote_id for b in snap.bindings},
+        )

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from openbot_setup.constants import WORKFLOW_BUILDER_AGENT_ID
 from openbot_setup.errors import ExportError
 from openbot_setup.openbot_db import open_readonly_database, read_database_snapshot
 
@@ -634,3 +635,50 @@ class OpenBotDatabaseTests(unittest.TestCase):
             self.assertEqual([l["routineId"] for l in snap.routine_flow_links], ["r-alpha", "r-zeta"])
             self.assertEqual([w["title"] for w in snap.workflows], ["Alpha Flow", "Zeta Flow"])
             self.assertEqual(snap.workflow_ids, ("wf-a", "wf-z"))
+
+    def test_read_database_snapshot_excludes_workflow_builder_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "openbot.db"
+            create_fixture_db(db_path)
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO projection_agents VALUES (?, NULL, 'gpt-6-luna', NULL, 0, ?, 1)",
+                (
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    json.dumps(
+                        {
+                            "id": WORKFLOW_BUILDER_AGENT_ID,
+                            "name": "Workflow builder",
+                            "title": "Workflow builder",
+                            "description": "",
+                            "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                            "avatarHue": None,
+                            "avatarUrl": None,
+                            "provider": "codex",
+                            "model": "gpt-6-luna",
+                            "reasoningEffort": "low",
+                            "notifications": False,
+                            "access": "full",
+                            "computerUse": False,
+                            "memory": False,
+                            "threadId": None,
+                            "workspacePath": str(Path(tmp) / WORKFLOW_BUILDER_AGENT_ID),
+                            "preview": "No messages yet",
+                            "updatedAt": None,
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wb', ?, 'Hidden', 'noop', 1, 'UTC', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z', 1, 'wait', 'skip', 'chat')",
+                (WORKFLOW_BUILDER_AGENT_ID,),
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-wb', 'r-wb', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '', '', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            snap = read_database_snapshot(db_path)
+            self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, [a["id"] for a in snap.agents])
+            self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, snap.agent_routines)

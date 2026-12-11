@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .bindings import load_binding_state
-from .constants import MAX_CHANNELS, MAX_WORKFLOWS, OPENBOT_DB_FILENAME
+from .constants import MAX_CHANNELS, MAX_WORKFLOWS, OPENBOT_DB_FILENAME, RESERVED_AGENT_IDS
 from .domain import (
     DesiredState,
     FieldChange,
@@ -228,6 +228,7 @@ def _current_id_items(
     agent_items = [
         (str(agent["id"]), str(agent.get("name", "")))
         for agent in db.agents
+        if str(agent["id"]) not in RESERVED_AGENT_IDS
     ]
     agent_id_set = {aid for aid, _ in agent_items}
     channel_items: list[tuple[str, str]] = []
@@ -436,7 +437,11 @@ def build_plan(
             )
         )
 
-    raw_agent_by_id = {str(a["id"]): a for a in db.agents}
+    raw_agent_by_id = {
+        str(a["id"]): a
+        for a in db.agents
+        if str(a["id"]) not in RESERVED_AGENT_IDS
+    }
     raw_channel_by_id = {str(c["id"]): c for c in db.channels}
     desired_skill_digest_map = dict(desired.managed_skill_digests)
     desired_instructions = dict(desired.agent_instructions)

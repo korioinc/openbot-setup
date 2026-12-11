@@ -14,6 +14,7 @@ from .constants import (
     MAX_API_KEY_NAMES,
     MAX_CHANNELS,
     MAX_WORKFLOWS,
+    RESERVED_AGENT_IDS,
 )
 from .domain import ResourceBinding, is_valid_agent_key
 from .errors import ExportError, OpenBotSetupError
@@ -271,7 +272,10 @@ def _build_agents(
     tuple[str, ...],
     list[tuple[str, str]],
 ]:
-    agent_keys = _build_agent_keys(db.agents, existing_bindings, error_cls=error_cls)
+    managed_agents = tuple(
+        agent for agent in db.agents if str(agent["id"]) not in RESERVED_AGENT_IDS
+    )
+    agent_keys = _build_agent_keys(managed_agents, existing_bindings, error_cls=error_cls)
     shared = shared_skills or {}
 
     routine_keys: set[str] = set()
@@ -279,7 +283,7 @@ def _build_agents(
     cached_skills: list[tuple[str, str, Path]] = []
     managed_occurrences: dict[str, list[tuple[str, Path]]] = {}
     agent_instructions: list[tuple[str, str]] = []
-    for agent in db.agents:
+    for agent in managed_agents:
         agent_id = str(agent["id"])
         key = agent_keys[agent_id]
         instr_text = read_workspace_instructions(agent.get("workspacePath"), error_cls=error_cls)

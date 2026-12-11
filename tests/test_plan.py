@@ -19,6 +19,7 @@ from openbot_setup.constants import (
     SIDEBAR_PIN_LIMIT,
     SIDEBAR_PINS_FILENAME,
     VAULT_FILENAME,
+    WORKFLOW_BUILDER_AGENT_ID,
 )
 from openbot_setup.errors import PlanError
 from openbot_setup.instructions import read_workspace_instructions
@@ -892,3 +893,93 @@ class PlanTests(unittest.TestCase):
             synced_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(synced_plan.operations, ())
             self.assertEqual(synced_plan.local_fingerprint, synced_plan.remote_fingerprint)
+
+    def test_plan_ignores_workflow_builder_and_allows_user_agent_with_same_name(self) -> None:
+        password = "plan-wb-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "INSERT INTO projection_agents VALUES (?, 'thr-wb', 'gpt-6-sol', '2026-12-11T10:00:00Z', 99, ?, 2)",
+                (
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    json.dumps(
+                        {
+                            "id": WORKFLOW_BUILDER_AGENT_ID,
+                            "name": "Workflow builder",
+                            "title": "Workflow builder",
+                            "description": "",
+                            "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                            "avatarHue": None,
+                            "avatarUrl": None,
+                            "provider": "codex",
+                            "model": "gpt-6-sol",
+                            "reasoningEffort": "high",
+                            "notifications": False,
+                            "access": "full",
+                            "computerUse": False,
+                            "memory": False,
+                            "threadId": "thr-wb",
+                            "workspacePath": str(data_dir / "workspaces" / WORKFLOW_BUILDER_AGENT_ID),
+                            "preview": "No messages yet",
+                            "updatedAt": "2026-12-11T10:00:00Z",
+                        }
+                    ),
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            noop_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(noop_plan.operations, ())
+
+            user_wb_dir = cfg_dir / "agents" / "custom-workflow-builder"
+            user_wb_dir.mkdir(parents=True)
+            (user_wb_dir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Workflow builder",
+                        "title": "User Workflow Builder",
+                        "description": "",
+                        "avatarSeed": "custom-wb-seed",
+                        "avatarHue": None,
+                        "avatar": None,
+                        "provider": "codex",
+                        "model": "gpt-6-luna",
+                        "reasoningEffort": "low",
+                        "notifications": True,
+                        "skills": [],
+                        "mcpServers": [],
+                        "files": None,
+                        "routines": [],
+                        "preferences": {
+                            "access": "full",
+                            "computerUse": True,
+                            "autoApprove": True,
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            create_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(len(create_plan.operations), 1)
+            op = create_plan.operations[0]
+            self.assertEqual(op.action, "create")
+            self.assertEqual(op.resource_type, "agent")
+            self.assertEqual(op.key, "custom-workflow-builder")
+            self.assertIsNone(op.remote_id)
