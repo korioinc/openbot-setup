@@ -17,7 +17,7 @@ from .domain import (
     ResourceBinding,
     ResourceMatch,
 )
-from .errors import PlanError
+from .errors import PlanError, raise_if_errors
 from .local_state import (
     load_desired_state,
     normalize_agent_for_plan,
@@ -42,7 +42,9 @@ def _resolve_matches(
     bindings: Sequence[ResourceBinding],
     *,
     allow_id_equals_key: bool = False,
+    errors: list[str] | None = None,
 ) -> tuple[ResourceMatch, ...]:
+    collected = errors if errors is not None else []
     current_by_id = {
         remote_id: unicodedata.normalize("NFC", name)
         for remote_id, name in current_items
@@ -61,10 +63,11 @@ def _resolve_matches(
         if binding is not None and binding.remote_id in current_by_id:
             prev_key = claimed_ids.get(binding.remote_id)
             if prev_key is not None:
-                raise PlanError(
+                collected.append(
                     f"{resource_type}: existing id {binding.remote_id!r} matched both "
                     f"{prev_key!r} and {local_key!r}"
                 )
+                continue
             claimed_ids[binding.remote_id] = local_key
             matches.append(
                 ResourceMatch(
@@ -85,6 +88,7 @@ def _resolve_matches(
         unclaimed_ids_by_name.setdefault(nfc_name, []).append(remote_id)
         unclaimed_ids_by_folded_name.setdefault(nfc_name.casefold(), []).append((remote_id, nfc_name))
 
+    failed_desired_keys: set[str] = set()
     for local_key, desired_name in remaining_desired:
         nfc_desired_name = unicodedata.normalize("NFC", desired_name)
         matched_id: str | None = None
@@ -97,10 +101,12 @@ def _resolve_matches(
                 if rid not in claimed_ids
             ]
             if len(exact) > 1:
-                raise PlanError(
+                collected.append(
                     f"{resource_type} {local_key!r}: desired name {nfc_desired_name!r} "
                     "matches multiple existing OpenBot entries"
                 )
+                failed_desired_keys.add(local_key)
+                continue
             if exact:
                 matched_id = exact[0]
             else:
@@ -110,10 +116,12 @@ def _resolve_matches(
                     if rid not in claimed_ids
                 ]
                 if folded:
-                    raise PlanError(
+                    collected.append(
                         f"{resource_type} {local_key!r}: desired name {nfc_desired_name!r} "
                         f"collides case-insensitively with existing {folded[0][1]!r}"
                     )
+                    failed_desired_keys.add(local_key)
+                    continue
         if matched_id is None:
             continue
         claimed_ids[matched_id] = local_key
@@ -127,6 +135,8 @@ def _resolve_matches(
 
     match_by_key = {m.key: m.remote_id for m in matches}
     for local_key, desired_name in desired_items:
+        if local_key in failed_desired_keys:
+            continue
         nfc_desired_name = unicodedata.normalize("NFC", desired_name)
         matched_id = match_by_key.get(local_key)
         if matched_id is not None:
@@ -138,10 +148,14 @@ def _resolve_matches(
                 and nfc_current.casefold() == nfc_desired_name.casefold()
                 and remote_id not in claimed_ids
             ):
-                raise PlanError(
+                collected.append(
                     f"{resource_type} {local_key!r}: name {nfc_desired_name!r} is already "
                     f"used by unmatched id {remote_id!r}"
                 )
+                break
+
+    if errors is None:
+        raise_if_errors(collected, error_cls=PlanError)
 
     return tuple(sorted(matches, key=lambda m: (m.resource_type, m.key)))
 
@@ -350,11 +364,13 @@ def build_plan(
         include_empty_channel_ids=preserved_empty_channel_ids,
     )
 
+    match_errors: list[str] = []
     agent_matches = _resolve_matches(
         [(str(a["key"]), str(a.get("name", ""))) for a in desired.agents],
         agent_items,
         "agent",
         bindings,
+        errors=match_errors,
     )
     channel_matches = _resolve_matches(
         [(str(c["key"]), str(c.get("name", ""))) for c in desired.channels],
@@ -362,19 +378,23 @@ def build_plan(
         "channel",
         bindings,
         allow_id_equals_key=True,
+        errors=match_errors,
     )
     mcp_matches = _resolve_matches(
         [(str(m["name"]), str(m["name"])) for m in desired.mcp],
         mcp_items,
         "mcp",
         bindings,
+        errors=match_errors,
     )
     workflow_matches = _resolve_matches(
         [(str(w["title"]), str(w["title"])) for w in desired.workflows],
         workflow_items,
         "workflow",
         bindings,
+        errors=match_errors,
     )
+    raise_if_errors(match_errors, error_cls=PlanError)
     all_matches = (
         *agent_matches,
         *channel_matches,
@@ -452,6 +472,7 @@ def build_plan(
     desired_agent_norms: dict[str, dict[str, Any]] = {}
     desired_managed_by_agent: dict[str, tuple[str, ...]] = {}
     matched_agent_ids: set[str] = set()
+    workspace_skill_errors: list[str] = []
     for agent in desired.agents:
         key = str(agent["key"])
         name = unicodedata.normalize("NFC", str(agent.get("name", "")))
@@ -493,11 +514,15 @@ def build_plan(
         workspace_path = raw_agent_by_id[remote_id].get("workspacePath")
         projected_key = str(current_agents_by_id[remote_id]["key"])
         agent_prev_managed = set(prev_managed.get(key, ())) | set(prev_managed.get(projected_key, ()))
-        current_skills, desired_skills = resolve_agent_workspace_skills(
-            workspace_path if isinstance(workspace_path, str) else None,
-            managed_desired_digests=desired_managed_map,
-            prev_managed_slugs=agent_prev_managed,
-        )
+        try:
+            current_skills, desired_skills = resolve_agent_workspace_skills(
+                workspace_path if isinstance(workspace_path, str) else None,
+                managed_desired_digests=desired_managed_map,
+                prev_managed_slugs=agent_prev_managed,
+            )
+        except PlanError as exc:
+            workspace_skill_errors.extend(exc.errors)
+            continue
         current_agent_skills[remote_id] = current_skills
         cur_instr = current_agent_instructions.get(remote_id)
         desired_norm = normalize_agent_for_plan(
@@ -541,6 +566,7 @@ def build_plan(
                     desired=agent,
                 )
             )
+    raise_if_errors(workspace_skill_errors, error_cls=PlanError)
 
     matched_channel_ids: set[str] = set()
     for channel in desired.channels:

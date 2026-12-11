@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -983,3 +985,275 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(op.resource_type, "agent")
             self.assertEqual(op.key, "custom-workflow-builder")
             self.assertIsNone(op.remote_id)
+
+    def test_plan_aggregates_multiple_missing_skills_and_cross_file_validation_errors(self) -> None:
+        password = "plan-multi-err-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["skills"] = ["chat-followups", "missing-alpha"]
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            meta_b_path = cfg_dir / "agents" / "agent-b" / "metadata.json"
+            meta_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+            meta_b["skills"] = ["deep-research-team"]
+            meta_b["mcpServers"] = ["ghost-mcp"]
+            meta_b["preferences"]["apiKeyNames"] = ["MISSING_KEY"]
+            meta_b_path.write_text(json.dumps(meta_b, indent=2) + "\n", encoding="utf-8")
+
+            channels_path = cfg_dir / "channels.json"
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            ghost_member_idx = len(channels[0]["members"])
+            channels[0]["members"].append("ghost-agent")
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+            server_path = cfg_dir / "server.json"
+            server = json.loads(server_path.read_text(encoding="utf-8"))
+            server["bogusKey"] = True
+            server["contextCompactionSizes"] = [{"provider": "bogus-provider", "tokens": 300_000}]
+            server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(PlanError) as ctx:
+                load_desired_state(cfg_dir)
+
+            expected_fragments = [
+                "agents/agent-a/metadata.json.skills[0]: shared skill 'chat-followups' not found under skills/",
+                "agents/agent-a/metadata.json.skills[1]: shared skill 'missing-alpha' not found under skills/",
+                "agents/agent-b/metadata.json.skills[0]: shared skill 'deep-research-team' not found under skills/",
+                f"channels.json[0].members[{ghost_member_idx}]: unknown agent key 'ghost-agent'",
+                "agents/agent-b/metadata.json.mcpServers: unknown MCP server 'ghost-mcp'",
+                "server.json: unknown preference key 'bogusKey'",
+                "server.json.contextCompactionSizes: unknown provider 'bogus-provider'",
+                "agents/agent-b/metadata.json.preferences.apiKeyNames: 'MISSING_KEY' is missing from vault.json api_keys",
+            ]
+            self.assertEqual(list(ctx.exception.errors), expected_fragments)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertTrue(plan_res.stderr.startswith(f"error: found {len(expected_fragments)} errors:\n"))
+            for fragment in expected_fragments:
+                self.assertIn(f"  - {fragment}\n", plan_res.stderr)
+
+            fmt_res = self._run_cli(["fmt", "--dir", str(cfg_dir), "--check"], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertTrue(fmt_res.stderr.startswith(f"error: found {len(expected_fragments)} errors:\n"))
+
+            shutil.rmtree(cfg_dir / "agents")
+            with self.assertRaises(PlanError) as missing_agents_ctx:
+                load_desired_state(cfg_dir)
+            self.assertTrue(
+                any("missing required agents directory" in err for err in missing_agents_ctx.exception.errors)
+            )
+            self.assertFalse(
+                any("unknown agent key" in err for err in missing_agents_ctx.exception.errors)
+            )
+
+            single_cfg = root / "single-err-cfg"
+            single_cfg.mkdir()
+            self._run_cli(
+                ["export", "--output", str(single_cfg), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            single_meta_path = single_cfg / "agents" / "agent-a" / "metadata.json"
+            single_meta = json.loads(single_meta_path.read_text(encoding="utf-8"))
+            single_meta["skills"] = ["chat-followups"]
+            single_meta_path.write_text(json.dumps(single_meta, indent=2) + "\n", encoding="utf-8")
+            single_res = self._run_cli(
+                ["plan", "--dir", str(single_cfg), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(single_res.returncode, 1)
+            self.assertEqual(
+                single_res.stderr,
+                "error: agents/agent-a/metadata.json.skills[0]: shared skill 'chat-followups' not found under skills/\n",
+            )
+
+    def test_plan_aggregates_multiple_match_and_workspace_skill_collision_errors(self) -> None:
+        password = "plan-multi-match-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            shared_a = cfg_dir / "skills" / "skill-one"
+            shared_a.mkdir(parents=True)
+            (shared_a / "SKILL.md").write_text("# skill-one\n", encoding="utf-8")
+            shared_b = cfg_dir / "skills" / "skill-two"
+            shared_b.mkdir(parents=True)
+            (shared_b / "SKILL.md").write_text("# skill-two\n", encoding="utf-8")
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_b = data_dir / "workspaces" / "agent-b"
+            ws_b.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            raw_b = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-b'").fetchone()[0]
+            )
+            raw_b["workspacePath"] = str(ws_b)
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-b'",
+                (json.dumps(raw_b),),
+            )
+            conn.commit()
+            conn.close()
+
+            for ws, slug in ((ws_a, "skill-one"), (ws_b, "skill-two")):
+                sdir = ws / ".agents" / "skills" / slug
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "SKILL.md").write_text(f"# {slug}\n", encoding="utf-8")
+                (sdir / ".openbot-managed.json").write_text('{"managed": true}\n', encoding="utf-8")
+
+            for key, slug in (("agent-a", "skill-one"), ("agent-b", "skill-two")):
+                meta_path = cfg_dir / "agents" / key / "metadata.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["skills"] = [slug]
+                meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(PlanError) as ws_ctx:
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(len(ws_ctx.exception.errors), 2)
+            self.assertIn("skill 'skill-one' collides with OpenBot-managed skill", ws_ctx.exception.errors[0])
+            self.assertIn("skill 'skill-two' collides with OpenBot-managed skill", ws_ctx.exception.errors[1])
+
+            for key in ("agent-a", "agent-b"):
+                meta_path = cfg_dir / "agents" / key / "metadata.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["skills"] = []
+                meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+            binding_path(cfg_dir).unlink()
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "INSERT INTO projection_agents VALUES ('agent-a-dup', NULL, 'gpt-6-luna', '2026-12-05T01:00:00Z', 10, ?, 1)",
+                (json.dumps({"id": "agent-a-dup", "name": "Agent A"}),),
+            )
+            conn.execute(
+                "INSERT INTO projection_agents VALUES ('agent-b-dup', NULL, 'gpt-6-luna', '2026-12-05T01:00:00Z', 11, ?, 1)",
+                (json.dumps({"id": "agent-b-dup", "name": "Agent B"}),),
+            )
+            conn.commit()
+            conn.close()
+
+            with self.assertRaises(PlanError) as match_ctx:
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(len(match_ctx.exception.errors), 2)
+            self.assertIn("agent 'agent-a'", match_ctx.exception.errors[0])
+            self.assertIn("agent 'agent-b'", match_ctx.exception.errors[1])
+
+    def test_property_validation_error_aggregation_exact_count_and_no_fail_fast(self) -> None:
+        rng = random.Random(20261212)
+        password = "plan-prop-err-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            base_cfg = root / "base-cfg"
+            base_cfg.mkdir()
+            exp = self._run_cli(
+                ["export", "--output", str(base_cfg), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            for trial in range(15):
+                cfg_dir = root / f"trial-{trial}"
+                shutil.copytree(base_cfg, cfg_dir)
+                expected_substrings: list[str] = []
+
+                missing_a = [f"missing-a-{trial}-{i}" for i in range(rng.randint(0, 3))]
+                missing_b = [f"missing-b-{trial}-{i}" for i in range(rng.randint(0, 3))]
+                bad_mcp = rng.choice([True, False])
+                bad_api_key = rng.choice([True, False])
+                bad_channel_member = rng.choice([True, False])
+                bad_server_key = rng.choice([True, False])
+
+                if not any([missing_a, missing_b, bad_mcp, bad_api_key, bad_channel_member, bad_server_key]):
+                    missing_a = [f"missing-a-{trial}-0"]
+
+                meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+                meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                meta_a["skills"] = list(missing_a)
+                for idx, slug in enumerate(missing_a):
+                    expected_substrings.append(
+                        f"agents/agent-a/metadata.json.skills[{idx}]: shared skill {slug!r} not found under skills/"
+                    )
+                meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+                meta_b_path = cfg_dir / "agents" / "agent-b" / "metadata.json"
+                meta_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+                meta_b["skills"] = list(missing_b)
+                for idx, slug in enumerate(missing_b):
+                    expected_substrings.append(
+                        f"agents/agent-b/metadata.json.skills[{idx}]: shared skill {slug!r} not found under skills/"
+                    )
+                if bad_mcp:
+                    meta_b["mcpServers"] = [f"unknown-mcp-{trial}"]
+                    expected_substrings.append(
+                        f"agents/agent-b/metadata.json.mcpServers: unknown MCP server 'unknown-mcp-{trial}'"
+                    )
+                if bad_api_key:
+                    meta_b["preferences"]["apiKeyNames"] = [f"MISSING_KEY_{trial}"]
+                    expected_substrings.append(
+                        f"agents/agent-b/metadata.json.preferences.apiKeyNames: 'MISSING_KEY_{trial}' is missing from vault.json api_keys"
+                    )
+                meta_b_path.write_text(json.dumps(meta_b, indent=2) + "\n", encoding="utf-8")
+
+                if bad_channel_member:
+                    channels_path = cfg_dir / "channels.json"
+                    channels = json.loads(channels_path.read_text(encoding="utf-8"))
+                    member_idx = len(channels[0]["members"])
+                    channels[0]["members"].append(f"ghost-{trial}")
+                    channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+                    expected_substrings.append(
+                        f"channels.json[0].members[{member_idx}]: unknown agent key 'ghost-{trial}'"
+                    )
+
+                if bad_server_key:
+                    server_path = cfg_dir / "server.json"
+                    server = json.loads(server_path.read_text(encoding="utf-8"))
+                    server[f"badPref{trial}"] = 123
+                    server_path.write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
+                    expected_substrings.append(
+                        f"server.json: unknown preference key 'badPref{trial}'"
+                    )
+
+                with self.assertRaises(PlanError) as ctx:
+                    load_desired_state(cfg_dir)
+
+                self.assertEqual(len(ctx.exception.errors), len(expected_substrings))
+                self.assertEqual(set(ctx.exception.errors), set(expected_substrings))
+                rendered_error = str(ctx.exception)
+                if len(expected_substrings) == 1:
+                    self.assertEqual(rendered_error, expected_substrings[0])
+                else:
+                    self.assertTrue(
+                        rendered_error.startswith(f"found {len(expected_substrings)} errors:\n")
+                    )
+                    for item in expected_substrings:
+                        self.assertIn(f"  - {item}", rendered_error)

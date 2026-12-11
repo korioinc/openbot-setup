@@ -29,7 +29,7 @@ from .constants import (
     SIDEBAR_SECTION_NAME_LIMIT,
 )
 from .domain import DesiredState, is_valid_agent_key
-from .errors import ExportError, PlanError
+from .errors import ExportError, PlanError, raise_if_errors
 from .filesystem import is_regular_directory, is_regular_file, read_utf8_text
 from .skills import (
     index_shared_skills,
@@ -38,69 +38,89 @@ from .skills import (
 )
 
 
-def _read_plan_json(path: Path, label: str) -> Any:
+def _read_plan_json(path: Path, label: str, errors: list[str]) -> tuple[bool, Any]:
     if not is_regular_file(path):
-        raise PlanError(f"{label}: expected regular file at {path}")
-    text = read_utf8_text(path, label)
+        errors.append(f"{label}: expected regular file at {path}")
+        return False, None
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise PlanError(f"{label}: invalid JSON at {path}") from exc
+        text = read_utf8_text(path, label)
+    except ExportError as exc:
+        errors.extend(exc.errors)
+        return False, None
+    try:
+        return True, json.loads(text)
+    except json.JSONDecodeError:
+        errors.append(f"{label}: invalid JSON at {path}")
+        return False, None
 
 
-def _require_dict(value: Any, label: str) -> dict[str, Any]:
+def _check_dict(value: Any, label: str, errors: list[str]) -> dict[str, Any] | None:
     if not isinstance(value, dict):
-        raise PlanError(f"{label}: expected JSON object")
+        errors.append(f"{label}: expected JSON object")
+        return None
     return value
 
 
-def _require_list(value: Any, label: str) -> list[Any]:
+def _check_list(value: Any, label: str, errors: list[str]) -> list[Any] | None:
     if not isinstance(value, list):
-        raise PlanError(f"{label}: expected JSON array")
+        errors.append(f"{label}: expected JSON array")
+        return None
     return value
 
 
-def _require_str(value: Any, label: str) -> str:
+def _check_str(value: Any, label: str, errors: list[str]) -> str | None:
     if not isinstance(value, str):
-        raise PlanError(f"{label}: expected string")
+        errors.append(f"{label}: expected string")
+        return None
     return value
 
 
-def _require_nonempty_nfc_str(value: Any, label: str) -> str:
-    text = _require_str(value, label)
+def _check_nonempty_nfc_str(value: Any, label: str, errors: list[str]) -> str | None:
+    text = _check_str(value, label, errors)
+    if text is None:
+        return None
     if not text or not text.strip():
-        raise PlanError(f"{label}: expected non-empty string")
+        errors.append(f"{label}: expected non-empty string")
+        return None
     if unicodedata.normalize("NFC", text) != text:
-        raise PlanError(f"{label}: expected NFC-normalized string")
+        errors.append(f"{label}: expected NFC-normalized string")
+        return None
     return text
 
 
-def _require_bool(value: Any, label: str) -> bool:
+def _check_bool(value: Any, label: str, errors: list[str]) -> bool | None:
     if not isinstance(value, bool):
-        raise PlanError(f"{label}: expected boolean")
+        errors.append(f"{label}: expected boolean")
+        return None
     return value
 
 
-def _require_number(value: Any, label: str) -> float:
+def _check_number(value: Any, label: str, errors: list[str]) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise PlanError(f"{label}: expected number")
+        errors.append(f"{label}: expected number")
+        return None
     return float(value)
 
 
-def _validate_context_compaction_tokens(value: Any, label: str) -> int | None:
+def _check_context_compaction_tokens(
+    value: Any,
+    label: str,
+    errors: list[str],
+) -> tuple[bool, int | None]:
     if value is None:
-        return None
+        return True, None
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
         or value < CONTEXT_COMPACTION_SIZE_MIN_TOKENS
         or value > CONTEXT_COMPACTION_SIZE_MAX_TOKENS
     ):
-        raise PlanError(
+        errors.append(
             f"{label}: expected null or integer between "
             f"{CONTEXT_COMPACTION_SIZE_MIN_TOKENS} and {CONTEXT_COMPACTION_SIZE_MAX_TOKENS}"
         )
-    return value
+        return False, None
+    return True, value
 
 
 def normalize_routine(routine: dict[str, Any], *, is_agent: bool) -> dict[str, Any]:
@@ -435,86 +455,112 @@ def normalize_settings_for_plan(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
+    errors: list[str] = []
     merged = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
     has_legacy_claude = "claudeCompactWindow" in server
     explicit_claude_in_sizes = False
     compaction_by_provider: dict[str, int | None] = {}
-    for key, value in server.items():
+    for key, value in sorted(server.items()):
         if key not in DEFAULT_SERVER_PREFERENCES and key != "claudeCompactWindow":
-            raise PlanError(f"server.json: unknown preference key {key!r}")
+            errors.append(f"server.json: unknown preference key {key!r}")
+            continue
         if key == "claudeCompactWindow":
             continue
         if key == "modelVisibility":
             if not isinstance(value, list):
-                raise PlanError("server.json.modelVisibility: expected JSON array")
+                errors.append("server.json.modelVisibility: expected JSON array")
+                continue
             entries: list[dict[str, Any]] = []
             for item in value:
-                entry = _require_dict(item, "server.json.modelVisibility[]")
-                provider = _require_nonempty_nfc_str(
+                entry = _check_dict(item, "server.json.modelVisibility[]", errors)
+                if entry is None:
+                    continue
+                provider = _check_nonempty_nfc_str(
                     entry.get("provider"),
                     "server.json.modelVisibility[].provider",
+                    errors,
                 )
-                hidden = sorted(
-                    {
-                        _require_str(model_id, "server.json.modelVisibility[].hidden[]")
-                        for model_id in _require_list(
-                            entry.get("hidden"),
-                            "server.json.modelVisibility[].hidden",
+                raw_hidden = _check_list(
+                    entry.get("hidden"),
+                    "server.json.modelVisibility[].hidden",
+                    errors,
+                )
+                hidden_items: list[str] = []
+                if raw_hidden is not None:
+                    for model_id in raw_hidden:
+                        model_str = _check_str(
+                            model_id,
+                            "server.json.modelVisibility[].hidden[]",
+                            errors,
                         )
-                    }
-                )
-                if hidden:
+                        if model_str is not None:
+                            hidden_items.append(model_str)
+                hidden = sorted(set(hidden_items))
+                if provider is not None and hidden:
                     entries.append({"provider": provider, "hidden": hidden})
             entries.sort(key=lambda item: str(item["provider"]))
             merged[key] = entries
         elif key == "contextCompactionSizes":
             if not isinstance(value, list):
-                raise PlanError("server.json.contextCompactionSizes: expected JSON array")
+                errors.append("server.json.contextCompactionSizes: expected JSON array")
+                continue
             seen_providers: set[str] = set()
             for item in value:
-                entry = _require_dict(item, "server.json.contextCompactionSizes[]")
+                entry = _check_dict(item, "server.json.contextCompactionSizes[]", errors)
+                if entry is None:
+                    continue
                 if set(entry.keys()) != {"provider", "tokens"}:
-                    raise PlanError(
+                    errors.append(
                         "server.json.contextCompactionSizes[]: expected exact keys 'provider' and 'tokens'"
                     )
-                provider = _require_str(
+                    continue
+                provider = _check_str(
                     entry["provider"],
                     "server.json.contextCompactionSizes[].provider",
+                    errors,
                 )
+                if provider is None:
+                    continue
                 if provider not in CONTEXT_COMPACTION_SIZE_PROVIDER_SET:
-                    raise PlanError(
+                    errors.append(
                         f"server.json.contextCompactionSizes: unknown provider {provider!r}"
                     )
+                    continue
                 if provider in seen_providers:
-                    raise PlanError(
+                    errors.append(
                         f"server.json.contextCompactionSizes: duplicate provider {provider!r}"
                     )
+                    continue
                 seen_providers.add(provider)
-                tokens = _validate_context_compaction_tokens(
+                tokens_ok, tokens = _check_context_compaction_tokens(
                     entry["tokens"],
                     f"server.json.contextCompactionSizes[{provider!r}].tokens",
+                    errors,
                 )
                 if provider == "claude":
                     explicit_claude_in_sizes = True
-                if tokens != DEFAULT_CONTEXT_COMPACTION_SIZE:
+                if tokens_ok and tokens != DEFAULT_CONTEXT_COMPACTION_SIZE:
                     compaction_by_provider[provider] = tokens
         elif isinstance(DEFAULT_SERVER_PREFERENCES[key], dict):
             if not isinstance(value, dict):
-                raise PlanError(f"server.json.{key}: expected JSON object")
+                errors.append(f"server.json.{key}: expected JSON object")
+                continue
             merged[key] = {**merged[key], **copy.deepcopy(value)}
         else:
             merged[key] = copy.deepcopy(value)
     if has_legacy_claude:
-        legacy_claude = _validate_context_compaction_tokens(
+        legacy_ok, legacy_claude = _check_context_compaction_tokens(
             server["claudeCompactWindow"],
             "server.json.claudeCompactWindow",
+            errors,
         )
         if explicit_claude_in_sizes:
-            raise PlanError(
+            errors.append(
                 "server.json: cannot set both claudeCompactWindow and contextCompactionSizes entry for 'claude'"
             )
-        if legacy_claude != DEFAULT_CONTEXT_COMPACTION_SIZE:
+        elif legacy_ok and legacy_claude != DEFAULT_CONTEXT_COMPACTION_SIZE:
             compaction_by_provider["claude"] = legacy_claude
+    raise_if_errors(errors, error_cls=PlanError)
     merged["contextCompactionSizes"] = [
         {"provider": provider, "tokens": compaction_by_provider[provider]}
         for provider in sorted(compaction_by_provider)
@@ -535,57 +581,48 @@ def _validate_routines(
     routines: Any,
     label: str,
     seen_keys: set[str],
+    errors: list[str],
     *,
     is_agent: bool,
 ) -> list[dict[str, Any]]:
-    items = _require_list(routines, label)
+    items = _check_list(routines, label, errors)
+    if items is None:
+        return []
     validated: list[dict[str, Any]] = []
     for index, raw in enumerate(items):
         entry_label = f"{label}[{index}]"
-        entry = _require_dict(raw, entry_label)
-        r_key = _require_nonempty_nfc_str(entry.get("key"), f"{entry_label}.key")
-        if r_key in seen_keys:
-            raise PlanError(f"{label}: duplicate routine key {r_key!r}")
-        seen_keys.add(r_key)
-        _require_str(entry.get("name", ""), f"{entry_label}.name")
-        _require_str(entry.get("instruction", ""), f"{entry_label}.instruction")
+        entry = _check_dict(raw, entry_label, errors)
+        if entry is None:
+            continue
+        r_key = _check_nonempty_nfc_str(entry.get("key"), f"{entry_label}.key", errors)
+        if r_key is not None:
+            if r_key in seen_keys:
+                errors.append(f"{label}: duplicate routine key {r_key!r}")
+            else:
+                seen_keys.add(r_key)
+        _check_str(entry.get("name", ""), f"{entry_label}.name", errors)
+        _check_str(entry.get("instruction", ""), f"{entry_label}.instruction", errors)
         if "active" in entry:
-            _require_bool(entry["active"], f"{entry_label}.active")
-        _require_nonempty_nfc_str(entry.get("timezone"), f"{entry_label}.timezone")
-        schedule = _require_dict(entry.get("schedule"), f"{entry_label}.schedule")
-        _require_nonempty_nfc_str(schedule.get("kind"), f"{entry_label}.schedule.kind")
+            _check_bool(entry["active"], f"{entry_label}.active", errors)
+        _check_nonempty_nfc_str(entry.get("timezone"), f"{entry_label}.timezone", errors)
+        schedule = _check_dict(entry.get("schedule"), f"{entry_label}.schedule", errors)
+        if schedule is not None:
+            _check_nonempty_nfc_str(schedule.get("kind"), f"{entry_label}.schedule.kind", errors)
         if "limitPolicy" in entry and entry["limitPolicy"] not in {"wait", "skip"}:
-            raise PlanError(f"{entry_label}.limitPolicy: unsupported value")
+            errors.append(f"{entry_label}.limitPolicy: unsupported value")
         if "missedPolicy" in entry and entry["missedPolicy"] not in {"skip", "run-once"}:
-            raise PlanError(f"{entry_label}.missedPolicy: unsupported value")
+            errors.append(f"{entry_label}.missedPolicy: unsupported value")
         if is_agent and "runIn" in entry and entry["runIn"] not in {"chat", "thread"}:
-            raise PlanError(f"{entry_label}.runIn: unsupported value")
+            errors.append(f"{entry_label}.runIn: unsupported value")
         validated.append(copy.deepcopy(entry))
     return validated
 
 
-def load_desired_state(config_dir: Path) -> DesiredState:
-    resolved_dir = config_dir.resolve()
-    if not is_regular_directory(resolved_dir):
-        raise PlanError(f"configuration directory not found: {resolved_dir}")
-    legacy_agents_path = resolved_dir / LEGACY_AGENTS_FILENAME
-    if legacy_agents_path.exists() or legacy_agents_path.is_symlink():
-        raise PlanError(
-            "legacy agents.json is not supported; migrate agents to "
-            "agents/<slug>/metadata.json and remove agents.json"
-        )
-    for filename in MANAGED_EXPORT_FILES:
-        if not is_regular_file(resolved_dir / filename):
-            raise PlanError(f"missing required configuration file: {resolved_dir / filename}")
-    agents_root = resolved_dir / AGENTS_DIRNAME
-    if not is_regular_directory(agents_root):
-        raise PlanError(f"missing required agents directory: {agents_root}")
-
-    try:
-        shared_skills = index_shared_skills(resolved_dir)
-    except ExportError as exc:
-        raise PlanError(str(exc)) from exc
-
+def _load_agents(
+    agents_root: Path,
+    shared_skills: dict[str, Path] | None,
+    errors: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, str], set[str], set[str], set[str]]:
     agents: list[dict[str, Any]] = []
     agent_instructions: dict[str, str] = {}
     agent_keys_folded: set[str] = set()
@@ -593,21 +630,26 @@ def load_desired_state(config_dir: Path) -> DesiredState:
     agent_routine_keys: set[str] = set()
     referenced_managed_slugs: set[str] = set()
     allowed_agent_files = {AGENT_METADATA_FILENAME, AGENT_INSTRUCTIONS_FILENAME}
+
     for entry in sorted(agents_root.iterdir(), key=lambda p: p.name):
         if entry.name == ".DS_Store":
             continue
         if entry.name.startswith("."):
-            raise PlanError(f"agents/{entry.name}: hidden entries are not allowed in agents/")
+            errors.append(f"agents/{entry.name}: hidden entries are not allowed in agents/")
+            continue
         if entry.is_symlink() or not is_regular_directory(entry):
-            raise PlanError(f"agents/{entry.name}: expected regular agent directory")
+            errors.append(f"agents/{entry.name}: expected regular agent directory")
+            continue
         key = entry.name
         if not is_valid_agent_key(key):
-            raise PlanError(
+            errors.append(
                 f"agents/{key}: agent directory name must use lowercase kebab-case"
             )
+            continue
         folded = key.casefold()
         if folded in agent_keys_folded:
-            raise PlanError(f"agents: duplicate key {key!r}")
+            errors.append(f"agents: duplicate key {key!r}")
+            continue
         agent_keys_folded.add(folded)
         agent_key_set.add(key)
 
@@ -615,67 +657,94 @@ def load_desired_state(config_dir: Path) -> DesiredState:
             if child.name == ".DS_Store":
                 continue
             if child.is_symlink() or not is_regular_file(child):
-                raise PlanError(f"agents/{key}/{child.name}: expected regular file")
-            if child.name not in allowed_agent_files:
-                raise PlanError(f"agents/{key}/{child.name}: unexpected file in agent directory")
-
-        metadata_path = entry / AGENT_METADATA_FILENAME
-        label = f"agents/{key}/{AGENT_METADATA_FILENAME}"
-        if not is_regular_file(metadata_path):
-            raise PlanError(f"{label}: missing required metadata.json")
-        raw_agent = _require_dict(_read_plan_json(metadata_path, label), label)
-        if "key" in raw_agent:
-            raise PlanError(
-                f"{label}: omit 'key'; directory name {key!r} is the agent key"
-            )
-        agent = {"key": key, **copy.deepcopy(raw_agent)}
+                errors.append(f"agents/{key}/{child.name}: expected regular file")
+            elif child.name not in allowed_agent_files:
+                errors.append(f"agents/{key}/{child.name}: unexpected file in agent directory")
 
         instructions_path = entry / AGENT_INSTRUCTIONS_FILENAME
-        if instructions_path.exists():
+        if instructions_path.exists() and not instructions_path.is_symlink() and is_regular_file(instructions_path):
             try:
                 instr_text = read_utf8_text(
                     instructions_path,
                     f"agents/{key}/{AGENT_INSTRUCTIONS_FILENAME}",
                 )
             except ExportError as exc:
-                raise PlanError(str(exc)) from exc
-            if len(instr_text) > MAX_AGENT_INSTRUCTIONS_CHARS:
-                raise PlanError(
-                    f"agents/{key}/{AGENT_INSTRUCTIONS_FILENAME}: exceeds maximum length of {MAX_AGENT_INSTRUCTIONS_CHARS} characters"
-                )
-            if instr_text:
-                agent_instructions[key] = instr_text
-
-        _require_str(agent.get("name"), f"{label}.name")
-        if "skills" in agent:
-            seen_agent_skills: set[str] = set()
-            for s_idx, skill_path in enumerate(_require_list(agent["skills"], f"{label}.skills")):
-                ref = _require_str(skill_path, f"{label}.skills[{s_idx}]")
-                if not ref:
-                    raise PlanError(f"{label}.skills[{s_idx}]: expected non-empty skill reference")
-                if unicodedata.normalize("NFC", ref) != ref:
-                    raise PlanError(f"{label}.skills[{s_idx}]: skill name must use NFC: {ref!r}")
-                if "/" in ref or "\\" in ref or ref in {".", ".."}:
-                    raise PlanError(f"{label}.skills[{s_idx}]: invalid managed skill name {ref!r}")
-                if ref in seen_agent_skills:
-                    raise PlanError(f"{label}.skills[{s_idx}]: duplicate skill {ref!r}")
-                if ref not in shared_skills:
-                    raise PlanError(
-                        f"{label}.skills[{s_idx}]: shared skill {ref!r} not found under skills/"
+                errors.extend(exc.errors)
+            else:
+                if len(instr_text) > MAX_AGENT_INSTRUCTIONS_CHARS:
+                    errors.append(
+                        f"agents/{key}/{AGENT_INSTRUCTIONS_FILENAME}: exceeds maximum length of {MAX_AGENT_INSTRUCTIONS_CHARS} characters"
                     )
-                seen_agent_skills.add(ref)
-                referenced_managed_slugs.add(ref)
+                elif instr_text:
+                    agent_instructions[key] = instr_text
+
+        metadata_path = entry / AGENT_METADATA_FILENAME
+        label = f"agents/{key}/{AGENT_METADATA_FILENAME}"
+        if not is_regular_file(metadata_path):
+            if not metadata_path.exists() and not metadata_path.is_symlink():
+                errors.append(f"{label}: missing required metadata.json")
+            continue
+        ok, raw_parsed = _read_plan_json(metadata_path, label, errors)
+        if not ok:
+            continue
+        raw_agent = _check_dict(raw_parsed, label, errors)
+        if raw_agent is None:
+            continue
+        if "key" in raw_agent:
+            errors.append(
+                f"{label}: omit 'key'; directory name {key!r} is the agent key"
+            )
+        agent = {"key": key, **copy.deepcopy(raw_agent)}
+
+        _check_str(agent.get("name"), f"{label}.name", errors)
+        if "skills" in agent:
+            skills_list = _check_list(agent["skills"], f"{label}.skills", errors)
+            if skills_list is not None:
+                seen_agent_skills: set[str] = set()
+                for s_idx, skill_path in enumerate(skills_list):
+                    ref = _check_str(skill_path, f"{label}.skills[{s_idx}]", errors)
+                    if ref is None:
+                        continue
+                    if not ref:
+                        errors.append(f"{label}.skills[{s_idx}]: expected non-empty skill reference")
+                        continue
+                    if unicodedata.normalize("NFC", ref) != ref:
+                        errors.append(f"{label}.skills[{s_idx}]: skill name must use NFC: {ref!r}")
+                        continue
+                    if "/" in ref or "\\" in ref or ref in {".", ".."}:
+                        errors.append(f"{label}.skills[{s_idx}]: invalid managed skill name {ref!r}")
+                        continue
+                    if ref in seen_agent_skills:
+                        errors.append(f"{label}.skills[{s_idx}]: duplicate skill {ref!r}")
+                        continue
+                    if shared_skills is not None and ref not in shared_skills:
+                        errors.append(
+                            f"{label}.skills[{s_idx}]: shared skill {ref!r} not found under skills/"
+                        )
+                        continue
+                    seen_agent_skills.add(ref)
+                    referenced_managed_slugs.add(ref)
         if "mcpServers" in agent:
-            seen_agent_mcps: set[str] = set()
-            for m_idx, raw_mcp_name in enumerate(_require_list(agent["mcpServers"], f"{label}.mcpServers")):
-                mcp_name = _require_nonempty_nfc_str(raw_mcp_name, f"{label}.mcpServers[{m_idx}]")
-                if mcp_name in seen_agent_mcps:
-                    raise PlanError(f"{label}.mcpServers[{m_idx}]: duplicate MCP server {mcp_name!r}")
-                seen_agent_mcps.add(mcp_name)
+            mcp_list = _check_list(agent["mcpServers"], f"{label}.mcpServers", errors)
+            if mcp_list is not None:
+                seen_agent_mcps: set[str] = set()
+                for m_idx, raw_mcp_name in enumerate(mcp_list):
+                    mcp_name = _check_nonempty_nfc_str(
+                        raw_mcp_name,
+                        f"{label}.mcpServers[{m_idx}]",
+                        errors,
+                    )
+                    if mcp_name is None:
+                        continue
+                    if mcp_name in seen_agent_mcps:
+                        errors.append(f"{label}.mcpServers[{m_idx}]: duplicate MCP server {mcp_name!r}")
+                        continue
+                    seen_agent_mcps.add(mcp_name)
         _validate_routines(
             agent.get("routines", []),
             f"{label}.routines",
             agent_routine_keys,
+            errors,
             is_agent=True,
         )
         if "oneTimeRoutines" in agent:
@@ -683,54 +752,85 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                 agent["oneTimeRoutines"],
                 f"{label}.oneTimeRoutines",
                 agent_routine_keys,
+                errors,
                 is_agent=True,
             )
-        prefs = _require_dict(agent.get("preferences", {}), f"{label}.preferences")
-        if "pinned" in prefs:
-            _require_bool(prefs["pinned"], f"{label}.preferences.pinned")
-        if "apiKeyNames" in prefs:
-            for k_idx, key_name in enumerate(_require_list(prefs["apiKeyNames"], f"{label}.preferences.apiKeyNames")):
-                name_str = _require_str(key_name, f"{label}.preferences.apiKeyNames[{k_idx}]")
-                if not API_KEY_NAME_PATTERN.match(name_str):
-                    raise PlanError(f"{label}.preferences.apiKeyNames[{k_idx}]: invalid API key name {name_str!r}")
+        prefs = _check_dict(agent.get("preferences", {}), f"{label}.preferences", errors)
+        if prefs is not None:
+            if "pinned" in prefs:
+                _check_bool(prefs["pinned"], f"{label}.preferences.pinned", errors)
+            if "apiKeyNames" in prefs:
+                key_names_list = _check_list(
+                    prefs["apiKeyNames"],
+                    f"{label}.preferences.apiKeyNames",
+                    errors,
+                )
+                if key_names_list is not None:
+                    for k_idx, key_name in enumerate(key_names_list):
+                        name_str = _check_str(
+                            key_name,
+                            f"{label}.preferences.apiKeyNames[{k_idx}]",
+                            errors,
+                        )
+                        if name_str is not None and not API_KEY_NAME_PATTERN.match(name_str):
+                            errors.append(
+                                f"{label}.preferences.apiKeyNames[{k_idx}]: invalid API key name {name_str!r}"
+                            )
         agents.append(copy.deepcopy(agent))
 
-    raw_channels = _require_list(
-        _read_plan_json(resolved_dir / "channels.json", "channels.json"),
-        "channels.json",
-    )
+    return agents, agent_instructions, agent_key_set, agent_routine_keys, referenced_managed_slugs
+
+
+def _load_channels(
+    path: Path,
+    agent_key_set: set[str],
+    agents_available: bool,
+    errors: list[str],
+) -> tuple[list[dict[str, Any]], set[str], bool]:
+    ok, raw_parsed = _read_plan_json(path, "channels.json", errors)
+    if not ok:
+        return [], set(), False
+    raw_channels = _check_list(raw_parsed, "channels.json", errors)
+    if raw_channels is None:
+        return [], set(), False
     if len(raw_channels) > MAX_CHANNELS:
-        raise PlanError(f"channels.json: exceeds maximum of {MAX_CHANNELS} channels")
+        errors.append(f"channels.json: exceeds maximum of {MAX_CHANNELS} channels")
     channels: list[dict[str, Any]] = []
     channel_keys_folded: set[str] = set()
     channel_key_set: set[str] = set()
     channel_routine_keys: set[str] = set()
     for index, raw_channel in enumerate(raw_channels):
         label = f"channels.json[{index}]"
-        channel = _require_dict(raw_channel, label)
-        key = _require_nonempty_nfc_str(channel.get("key"), f"{label}.key")
-        folded = key.casefold()
-        if folded in channel_keys_folded:
-            raise PlanError(f"channels.json: duplicate key {key!r}")
-        channel_keys_folded.add(folded)
-        channel_key_set.add(key)
-        _require_str(channel.get("name"), f"{label}.name")
-        members = _require_list(channel.get("members"), f"{label}.members")
-        if not members:
-            raise PlanError(f"{label}.members: channel must have at least one member")
-        for m_idx, member_key in enumerate(members):
-            mk = _require_str(member_key, f"{label}.members[{m_idx}]")
-            if mk not in agent_key_set:
-                raise PlanError(f"{label}.members[{m_idx}]: unknown agent key {mk!r}")
+        channel = _check_dict(raw_channel, label, errors)
+        if channel is None:
+            continue
+        key = _check_nonempty_nfc_str(channel.get("key"), f"{label}.key", errors)
+        if key is not None:
+            folded = key.casefold()
+            if folded in channel_keys_folded:
+                errors.append(f"channels.json: duplicate key {key!r}")
+            else:
+                channel_keys_folded.add(folded)
+                channel_key_set.add(key)
+        _check_str(channel.get("name"), f"{label}.name", errors)
+        members = _check_list(channel.get("members"), f"{label}.members", errors)
+        if members is not None:
+            if not members:
+                errors.append(f"{label}.members: channel must have at least one member")
+            for m_idx, member_key in enumerate(members):
+                mk = _check_str(member_key, f"{label}.members[{m_idx}]", errors)
+                if mk is not None and agents_available and mk not in agent_key_set:
+                    errors.append(f"{label}.members[{m_idx}]: unknown agent key {mk!r}")
         lead = channel.get("lead")
         if lead is not None:
-            lead_key = _require_str(lead, f"{label}.lead")
-            if lead_key not in agent_key_set:
-                raise PlanError(f"{label}.lead: unknown agent key {lead_key!r}")
+            lead_key = _check_str(lead, f"{label}.lead", errors)
+            if lead_key is not None and agents_available and lead_key not in agent_key_set:
+                errors.append(f"{label}.lead: unknown agent key {lead_key!r}")
         _validate_routines(
             channel.get("routines", []),
             f"{label}.routines",
             channel_routine_keys,
+            errors,
             is_agent=False,
         )
         if "oneTimeRoutines" in channel:
@@ -738,303 +838,603 @@ def load_desired_state(config_dir: Path) -> DesiredState:
                 channel["oneTimeRoutines"],
                 f"{label}.oneTimeRoutines",
                 channel_routine_keys,
+                errors,
                 is_agent=False,
             )
         if "pinned" in channel:
-            _require_bool(channel["pinned"], f"{label}.pinned")
+            _check_bool(channel["pinned"], f"{label}.pinned", errors)
         channels.append(copy.deepcopy(channel))
+    return channels, channel_key_set, True
 
-    pinned_total = sum(
-        1 for agent in agents if agent.get("preferences", {}).get("pinned")
-    ) + sum(
-        1 for channel in channels if channel.get("pinned")
-    )
-    if pinned_total > SIDEBAR_PIN_LIMIT:
-        raise PlanError(
-            f"sidebar pins: exceeds maximum of {SIDEBAR_PIN_LIMIT} pinned agents and channels"
-        )
 
-    raw_mcp = _require_list(
-        _read_plan_json(resolved_dir / "mcp.json", "mcp.json"),
-        "mcp.json",
-    )
+def _load_mcp(
+    path: Path,
+    agents: list[dict[str, Any]],
+    errors: list[str],
+) -> list[dict[str, Any]]:
+    ok, raw_parsed = _read_plan_json(path, "mcp.json", errors)
+    if not ok:
+        return []
+    raw_mcp = _check_list(raw_parsed, "mcp.json", errors)
+    if raw_mcp is None:
+        return []
     mcp: list[dict[str, Any]] = []
     mcp_names_folded: set[str] = set()
     mcp_allow_all_by_name: dict[str, bool] = {}
     for index, raw_server in enumerate(raw_mcp):
         label = f"mcp.json[{index}]"
-        server = _require_dict(raw_server, label)
-        name = _require_nonempty_nfc_str(server.get("name"), f"{label}.name")
-        folded = name.casefold()
-        if folded in RESERVED_MCP_SERVER_NAMES:
-            raise PlanError(f"{label}.name: {name!r} is reserved by OpenBot")
-        if folded in mcp_names_folded:
-            raise PlanError(f"mcp.json: duplicate server name {name!r}")
-        mcp_names_folded.add(folded)
-        transport = _require_str(server.get("transport"), f"{label}.transport")
-        if transport not in {"stdio", "http"}:
-            raise PlanError(f"{label}.transport: unsupported value {transport!r}")
-        _require_bool(server.get("enabled"), f"{label}.enabled")
-        _require_str(server.get("command", ""), f"{label}.command")
-        _require_list(server.get("args", []), f"{label}.args")
-        _require_list(server.get("env", []), f"{label}.env")
-        _require_list(server.get("envPassthrough", []), f"{label}.envPassthrough")
-        _require_str(server.get("workingDirectory", ""), f"{label}.workingDirectory")
-        _require_str(server.get("url", ""), f"{label}.url")
-        _require_list(server.get("headers", []), f"{label}.headers")
+        server = _check_dict(raw_server, label, errors)
+        if server is None:
+            continue
+        name = _check_nonempty_nfc_str(server.get("name"), f"{label}.name", errors)
+        if name is not None:
+            folded = name.casefold()
+            if folded in RESERVED_MCP_SERVER_NAMES:
+                errors.append(f"{label}.name: {name!r} is reserved by OpenBot")
+            if folded in mcp_names_folded:
+                errors.append(f"mcp.json: duplicate server name {name!r}")
+            else:
+                mcp_names_folded.add(folded)
+        transport = _check_str(server.get("transport"), f"{label}.transport", errors)
+        if transport is not None and transport not in {"stdio", "http"}:
+            errors.append(f"{label}.transport: unsupported value {transport!r}")
+        _check_bool(server.get("enabled"), f"{label}.enabled", errors)
+        _check_str(server.get("command", ""), f"{label}.command", errors)
+        _check_list(server.get("args", []), f"{label}.args", errors)
+        _check_list(server.get("env", []), f"{label}.env", errors)
+        _check_list(server.get("envPassthrough", []), f"{label}.envPassthrough", errors)
+        _check_str(server.get("workingDirectory", ""), f"{label}.workingDirectory", errors)
+        _check_str(server.get("url", ""), f"{label}.url", errors)
+        _check_list(server.get("headers", []), f"{label}.headers", errors)
         if "allowAllAgents" in server:
-            _require_bool(server["allowAllAgents"], f"{label}.allowAllAgents")
-        mcp_allow_all_by_name[name] = bool(server.get("allowAllAgents", False))
+            _check_bool(server["allowAllAgents"], f"{label}.allowAllAgents", errors)
+        if name is not None and name not in mcp_allow_all_by_name:
+            mcp_allow_all_by_name[name] = bool(server.get("allowAllAgents", False))
         mcp.append(copy.deepcopy(server))
 
     for agent in agents:
         key = str(agent["key"])
-        for mcp_name in agent.get("mcpServers", []):
+        raw_agent_mcps = agent.get("mcpServers", [])
+        if not isinstance(raw_agent_mcps, list):
+            continue
+        checked: set[str] = set()
+        for mcp_name in raw_agent_mcps:
+            if (
+                not isinstance(mcp_name, str)
+                or not mcp_name.strip()
+                or unicodedata.normalize("NFC", mcp_name) != mcp_name
+                or mcp_name in checked
+            ):
+                continue
+            checked.add(mcp_name)
             if mcp_name not in mcp_allow_all_by_name:
-                raise PlanError(
+                errors.append(
                     f"agents/{key}/{AGENT_METADATA_FILENAME}.mcpServers: unknown MCP server {mcp_name!r}"
                 )
-            if mcp_allow_all_by_name[mcp_name]:
-                raise PlanError(
+            elif mcp_allow_all_by_name[mcp_name]:
+                errors.append(
                     f"agents/{key}/{AGENT_METADATA_FILENAME}.mcpServers: {mcp_name!r} cannot be listed because mcp.json sets allowAllAgents=true"
                 )
+    return mcp
 
-    raw_workflows = _require_list(
-        _read_plan_json(resolved_dir / "workflows.json", "workflows.json"),
-        "workflows.json",
-    )
+
+def _load_workflows(
+    path: Path,
+    agent_key_set: set[str],
+    agents_available: bool,
+    channel_key_set: set[str],
+    channels_available: bool,
+    errors: list[str],
+) -> list[dict[str, Any]]:
+    ok, raw_parsed = _read_plan_json(path, "workflows.json", errors)
+    if not ok:
+        return []
+    raw_workflows = _check_list(raw_parsed, "workflows.json", errors)
+    if raw_workflows is None:
+        return []
     if len(raw_workflows) > MAX_WORKFLOWS:
-        raise PlanError(f"workflows.json: exceeds maximum of {MAX_WORKFLOWS} workflows")
+        errors.append(f"workflows.json: exceeds maximum of {MAX_WORKFLOWS} workflows")
     workflows: list[dict[str, Any]] = []
     workflow_titles_folded: set[str] = set()
     for index, raw_wf in enumerate(raw_workflows):
         label = f"workflows.json[{index}]"
-        wf = _require_dict(raw_wf, label)
-        title = _require_nonempty_nfc_str(wf.get("title"), f"{label}.title")
-        if len(title) > 160:
-            raise PlanError(f"{label}.title: exceeds 160 characters")
-        folded = title.casefold()
-        if folded in workflow_titles_folded:
-            raise PlanError(f"workflows.json: duplicate workflow title {title!r}")
-        workflow_titles_folded.add(folded)
+        wf = _check_dict(raw_wf, label, errors)
+        if wf is None:
+            continue
+        title = _check_nonempty_nfc_str(wf.get("title"), f"{label}.title", errors)
+        if title is not None:
+            if len(title) > 160:
+                errors.append(f"{label}.title: exceeds 160 characters")
+            folded = title.casefold()
+            if folded in workflow_titles_folded:
+                errors.append(f"workflows.json: duplicate workflow title {title!r}")
+            else:
+                workflow_titles_folded.add(folded)
         if wf.get("format") != 1:
-            raise PlanError(f"{label}.format: expected 1")
-        graph = _require_dict(wf.get("graph"), f"{label}.graph")
-        nodes = _require_list(graph.get("nodes"), f"{label}.graph.nodes")
-        _require_list(graph.get("edges"), f"{label}.graph.edges")
-        _require_list(graph.get("strokes", []), f"{label}.graph.strokes")
-        for n_idx, raw_node in enumerate(nodes):
-            n_label = f"{label}.graph.nodes[{n_idx}]"
-            node = _require_dict(raw_node, n_label)
-            _require_nonempty_nfc_str(node.get("id"), f"{n_label}.id")
-            _require_nonempty_nfc_str(node.get("kind"), f"{n_label}.kind")
-            at = _require_dict(node.get("at"), f"{n_label}.at")
-            _require_number(at.get("x"), f"{n_label}.at.x")
-            _require_number(at.get("y"), f"{n_label}.at.y")
-            fields = _require_dict(node.get("fields"), f"{n_label}.fields")
-            if isinstance(fields.get("agentId"), str) and fields["agentId"]:
-                if fields["agentId"] not in agent_key_set:
-                    raise PlanError(f"{n_label}.fields.agentId: unknown agent key {fields['agentId']!r}")
-            if isinstance(fields.get("channelId"), str) and fields["channelId"]:
-                if fields["channelId"] not in channel_key_set:
-                    raise PlanError(f"{n_label}.fields.channelId: unknown channel key {fields['channelId']!r}")
+            errors.append(f"{label}.format: expected 1")
+        graph = _check_dict(wf.get("graph"), f"{label}.graph", errors)
+        if graph is not None:
+            nodes = _check_list(graph.get("nodes"), f"{label}.graph.nodes", errors)
+            _check_list(graph.get("edges"), f"{label}.graph.edges", errors)
+            _check_list(graph.get("strokes", []), f"{label}.graph.strokes", errors)
+            if nodes is not None:
+                for n_idx, raw_node in enumerate(nodes):
+                    n_label = f"{label}.graph.nodes[{n_idx}]"
+                    node = _check_dict(raw_node, n_label, errors)
+                    if node is None:
+                        continue
+                    _check_nonempty_nfc_str(node.get("id"), f"{n_label}.id", errors)
+                    _check_nonempty_nfc_str(node.get("kind"), f"{n_label}.kind", errors)
+                    at = _check_dict(node.get("at"), f"{n_label}.at", errors)
+                    if at is not None:
+                        _check_number(at.get("x"), f"{n_label}.at.x", errors)
+                        _check_number(at.get("y"), f"{n_label}.at.y", errors)
+                    fields = _check_dict(node.get("fields"), f"{n_label}.fields", errors)
+                    if fields is not None:
+                        if isinstance(fields.get("agentId"), str) and fields["agentId"]:
+                            if agents_available and fields["agentId"] not in agent_key_set:
+                                errors.append(
+                                    f"{n_label}.fields.agentId: unknown agent key {fields['agentId']!r}"
+                                )
+                        if isinstance(fields.get("channelId"), str) and fields["channelId"]:
+                            if channels_available and fields["channelId"] not in channel_key_set:
+                                errors.append(
+                                    f"{n_label}.fields.channelId: unknown channel key {fields['channelId']!r}"
+                                )
         workflows.append(copy.deepcopy(wf))
+    return workflows
 
-    settings = _require_dict(
-        _read_plan_json(resolved_dir / "settings.json", "settings.json"),
-        "settings.json",
+
+def _load_settings(
+    path: Path,
+    agent_key_set: set[str],
+    agents_available: bool,
+    channel_key_set: set[str],
+    channels_available: bool,
+    agent_routine_keys: set[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    ok, raw_parsed = _read_plan_json(path, "settings.json", errors)
+    if not ok:
+        return {}
+    settings = _check_dict(raw_parsed, "settings.json", errors)
+    if settings is None:
+        return {}
+
+    custom_providers = _check_list(
+        settings.get("customProviders", []),
+        "settings.json.customProviders",
+        errors,
     )
-    provider_ids: set[str] = set()
-    for index, raw_provider in enumerate(_require_list(settings.get("customProviders", []), "settings.json.customProviders")):
-        label = f"settings.json.customProviders[{index}]"
-        provider = _require_dict(raw_provider, label)
-        pid = _require_nonempty_nfc_str(provider.get("id"), f"{label}.id")
-        if pid in provider_ids:
-            raise PlanError(f"settings.json.customProviders: duplicate id {pid!r}")
-        provider_ids.add(pid)
-        _require_str(provider.get("name", ""), f"{label}.name")
-        _require_str(provider.get("baseUrl", ""), f"{label}.baseUrl")
-        _require_list(provider.get("models", []), f"{label}.models")
+    if custom_providers is not None:
+        provider_ids: set[str] = set()
+        for index, raw_provider in enumerate(custom_providers):
+            label = f"settings.json.customProviders[{index}]"
+            provider = _check_dict(raw_provider, label, errors)
+            if provider is None:
+                continue
+            pid = _check_nonempty_nfc_str(provider.get("id"), f"{label}.id", errors)
+            if pid is not None:
+                if pid in provider_ids:
+                    errors.append(f"settings.json.customProviders: duplicate id {pid!r}")
+                else:
+                    provider_ids.add(pid)
+            _check_str(provider.get("name", ""), f"{label}.name", errors)
+            _check_str(provider.get("baseUrl", ""), f"{label}.baseUrl", errors)
+            _check_list(provider.get("models", []), f"{label}.models", errors)
 
-    custom_agent_ids: set[str] = set()
-    for index, raw_custom_agent in enumerate(_require_list(settings.get("customAgents", []), "settings.json.customAgents")):
-        label = f"settings.json.customAgents[{index}]"
-        ca = _require_dict(raw_custom_agent, label)
-        cid = _require_nonempty_nfc_str(ca.get("id"), f"{label}.id")
-        if cid in custom_agent_ids:
-            raise PlanError(f"settings.json.customAgents: duplicate id {cid!r}")
-        custom_agent_ids.add(cid)
-        _require_str(ca.get("name", ""), f"{label}.name")
-        _require_str(ca.get("command", ""), f"{label}.command")
-        _require_list(ca.get("args", []), f"{label}.args")
-        _require_list(ca.get("envNames", []), f"{label}.envNames")
-        _require_dict(ca.get("env", {}), f"{label}.env")
+    custom_agents = _check_list(
+        settings.get("customAgents", []),
+        "settings.json.customAgents",
+        errors,
+    )
+    if custom_agents is not None:
+        custom_agent_ids: set[str] = set()
+        for index, raw_custom_agent in enumerate(custom_agents):
+            label = f"settings.json.customAgents[{index}]"
+            ca = _check_dict(raw_custom_agent, label, errors)
+            if ca is None:
+                continue
+            cid = _check_nonempty_nfc_str(ca.get("id"), f"{label}.id", errors)
+            if cid is not None:
+                if cid in custom_agent_ids:
+                    errors.append(f"settings.json.customAgents: duplicate id {cid!r}")
+                else:
+                    custom_agent_ids.add(cid)
+            _check_str(ca.get("name", ""), f"{label}.name", errors)
+            _check_str(ca.get("command", ""), f"{label}.command", errors)
+            _check_list(ca.get("args", []), f"{label}.args", errors)
+            _check_list(ca.get("envNames", []), f"{label}.envNames", errors)
+            _check_dict(ca.get("env", {}), f"{label}.env", errors)
 
-    raw_sections = _require_list(
+    raw_sections = _check_list(
         settings.get("sidebarSections", []),
         "settings.json.sidebarSections",
+        errors,
     )
-    if len(raw_sections) > SIDEBAR_SECTIONS_LIMIT:
-        raise PlanError(
-            f"settings.json.sidebarSections: exceeds maximum of {SIDEBAR_SECTIONS_LIMIT} sections"
-        )
-    section_names_folded: set[str] = set()
-    section_names_exact: set[str] = set()
-    parent_by_name: dict[str, str] = {}
-    assigned_agent_keys: set[str] = set()
-    assigned_channel_keys: set[str] = set()
-    for index, raw_section in enumerate(raw_sections):
-        label = f"settings.json.sidebarSections[{index}]"
-        section = _require_dict(raw_section, label)
-        sec_name = _require_nonempty_nfc_str(section.get("name"), f"{label}.name")
-        if sec_name != sec_name.strip():
-            raise PlanError(
-                f"{label}.name: section name must not have leading or trailing whitespace"
+    if raw_sections is not None:
+        if len(raw_sections) > SIDEBAR_SECTIONS_LIMIT:
+            errors.append(
+                f"settings.json.sidebarSections: exceeds maximum of {SIDEBAR_SECTIONS_LIMIT} sections"
             )
-        if len(sec_name) > SIDEBAR_SECTION_NAME_LIMIT:
-            raise PlanError(
-                f"{label}.name: exceeds maximum length of {SIDEBAR_SECTION_NAME_LIMIT} characters"
-            )
-        folded = sec_name.casefold()
-        if folded in section_names_folded:
-            raise PlanError(f"settings.json.sidebarSections: duplicate name {sec_name!r}")
-        section_names_folded.add(folded)
-        section_names_exact.add(sec_name)
-        if "parent" in section and section["parent"] is not None:
-            parent_by_name[sec_name] = _require_nonempty_nfc_str(
-                section["parent"],
-                f"{label}.parent",
-            )
-        for ak_idx, raw_ak in enumerate(
-            _require_list(section.get("agentKeys", []), f"{label}.agentKeys")
-        ):
-            ak = _require_str(raw_ak, f"{label}.agentKeys[{ak_idx}]")
-            if ak not in agent_key_set:
-                raise PlanError(f"{label}.agentKeys[{ak_idx}]: unknown agent key {ak!r}")
-            if ak in assigned_agent_keys:
-                raise PlanError(
-                    f"{label}.agentKeys[{ak_idx}]: duplicate agent key {ak!r} in sidebarSections"
+        section_names_folded: set[str] = set()
+        section_names_exact: set[str] = set()
+        parent_by_name: dict[str, str] = {}
+        assigned_agent_keys: set[str] = set()
+        assigned_channel_keys: set[str] = set()
+        for index, raw_section in enumerate(raw_sections):
+            label = f"settings.json.sidebarSections[{index}]"
+            section = _check_dict(raw_section, label, errors)
+            if section is None:
+                continue
+            sec_name = _check_nonempty_nfc_str(section.get("name"), f"{label}.name", errors)
+            valid_sec_name = False
+            if sec_name is not None:
+                if sec_name != sec_name.strip():
+                    errors.append(
+                        f"{label}.name: section name must not have leading or trailing whitespace"
+                    )
+                if len(sec_name) > SIDEBAR_SECTION_NAME_LIMIT:
+                    errors.append(
+                        f"{label}.name: exceeds maximum length of {SIDEBAR_SECTION_NAME_LIMIT} characters"
+                    )
+                folded = sec_name.casefold()
+                if folded in section_names_folded:
+                    errors.append(f"settings.json.sidebarSections: duplicate name {sec_name!r}")
+                else:
+                    section_names_folded.add(folded)
+                    section_names_exact.add(sec_name)
+                    valid_sec_name = True
+            if "parent" in section and section["parent"] is not None:
+                parent_val = _check_nonempty_nfc_str(
+                    section["parent"],
+                    f"{label}.parent",
+                    errors,
                 )
-            assigned_agent_keys.add(ak)
-        for ck_idx, raw_ck in enumerate(
-            _require_list(section.get("channelKeys", []), f"{label}.channelKeys")
-        ):
-            ck = _require_str(raw_ck, f"{label}.channelKeys[{ck_idx}]")
-            if ck not in channel_key_set:
-                raise PlanError(f"{label}.channelKeys[{ck_idx}]: unknown channel key {ck!r}")
-            if ck in assigned_channel_keys:
-                raise PlanError(
-                    f"{label}.channelKeys[{ck_idx}]: duplicate channel key {ck!r} in sidebarSections"
-                )
-            assigned_channel_keys.add(ck)
+                if valid_sec_name and sec_name is not None and parent_val is not None:
+                    parent_by_name[sec_name] = parent_val
+            agent_keys_list = _check_list(
+                section.get("agentKeys", []),
+                f"{label}.agentKeys",
+                errors,
+            )
+            if agent_keys_list is not None:
+                for ak_idx, raw_ak in enumerate(agent_keys_list):
+                    ak = _check_str(raw_ak, f"{label}.agentKeys[{ak_idx}]", errors)
+                    if ak is None:
+                        continue
+                    if agents_available and ak not in agent_key_set:
+                        errors.append(f"{label}.agentKeys[{ak_idx}]: unknown agent key {ak!r}")
+                    elif ak in assigned_agent_keys:
+                        errors.append(
+                            f"{label}.agentKeys[{ak_idx}]: duplicate agent key {ak!r} in sidebarSections"
+                        )
+                    else:
+                        assigned_agent_keys.add(ak)
+            channel_keys_list = _check_list(
+                section.get("channelKeys", []),
+                f"{label}.channelKeys",
+                errors,
+            )
+            if channel_keys_list is not None:
+                for ck_idx, raw_ck in enumerate(channel_keys_list):
+                    ck = _check_str(raw_ck, f"{label}.channelKeys[{ck_idx}]", errors)
+                    if ck is None:
+                        continue
+                    if channels_available and ck not in channel_key_set:
+                        errors.append(f"{label}.channelKeys[{ck_idx}]: unknown channel key {ck!r}")
+                    elif ck in assigned_channel_keys:
+                        errors.append(
+                            f"{label}.channelKeys[{ck_idx}]: duplicate channel key {ck!r} in sidebarSections"
+                        )
+                    else:
+                        assigned_channel_keys.add(ck)
 
-    for sec_name, parent_name in parent_by_name.items():
-        if parent_name not in section_names_exact:
-            raise PlanError(
-                f"settings.json.sidebarSections: unknown parent {parent_name!r} for {sec_name!r}"
-            )
-        if parent_name == sec_name:
-            raise PlanError(
-                f"settings.json.sidebarSections: section {sec_name!r} cannot be its own parent"
-            )
-
-    for sec_name in parent_by_name:
-        visited = {sec_name}
-        depth = 0
-        cur: str | None = parent_by_name.get(sec_name)
-        while cur is not None:
-            if cur in visited:
-                raise PlanError(
-                    f"settings.json.sidebarSections: cycle involving {sec_name!r}"
+        valid_parents: dict[str, str] = {}
+        for sec_name, parent_name in parent_by_name.items():
+            if parent_name not in section_names_exact:
+                errors.append(
+                    f"settings.json.sidebarSections: unknown parent {parent_name!r} for {sec_name!r}"
                 )
-            visited.add(cur)
-            depth += 1
-            if depth >= SIDEBAR_MAX_FOLDER_DEPTH:
-                raise PlanError(
-                    f"settings.json.sidebarSections: folder {sec_name!r} exceeds maximum nesting depth of {SIDEBAR_MAX_FOLDER_DEPTH}"
+            elif parent_name == sec_name:
+                errors.append(
+                    f"settings.json.sidebarSections: section {sec_name!r} cannot be its own parent"
                 )
-            cur = parent_by_name.get(cur)
+            else:
+                valid_parents[sec_name] = parent_name
 
-    for index, raw_flow in enumerate(_require_list(settings.get("routineFlows", []), "settings.json.routineFlows")):
-        label = f"settings.json.routineFlows[{index}]"
-        flow = _require_dict(raw_flow, label)
-        r_key = _require_nonempty_nfc_str(flow.get("routineKey"), f"{label}.routineKey")
-        if r_key not in agent_routine_keys:
-            raise PlanError(f"{label}.routineKey: unknown routine key {r_key!r}")
-        from_key = _require_str(flow.get("fromAgentKey"), f"{label}.fromAgentKey")
-        to_key = _require_str(flow.get("toAgentKey"), f"{label}.toAgentKey")
-        if from_key not in agent_key_set:
-            raise PlanError(f"{label}.fromAgentKey: unknown agent key {from_key!r}")
-        if to_key not in agent_key_set:
-            raise PlanError(f"{label}.toAgentKey: unknown agent key {to_key!r}")
-        if from_key == to_key:
-            raise PlanError(f"{label}: fromAgentKey and toAgentKey must differ")
-        _require_str(flow.get("instruction", ""), f"{label}.instruction")
+        for sec_name in valid_parents:
+            visited = {sec_name}
+            depth = 0
+            cur: str | None = valid_parents.get(sec_name)
+            while cur is not None:
+                if cur in visited:
+                    errors.append(
+                        f"settings.json.sidebarSections: cycle involving {sec_name!r}"
+                    )
+                    break
+                visited.add(cur)
+                depth += 1
+                if depth >= SIDEBAR_MAX_FOLDER_DEPTH:
+                    errors.append(
+                        f"settings.json.sidebarSections: folder {sec_name!r} exceeds maximum nesting depth of {SIDEBAR_MAX_FOLDER_DEPTH}"
+                    )
+                    break
+                cur = valid_parents.get(cur)
+
+    raw_flows = _check_list(
+        settings.get("routineFlows", []),
+        "settings.json.routineFlows",
+        errors,
+    )
+    if raw_flows is not None:
+        for index, raw_flow in enumerate(raw_flows):
+            label = f"settings.json.routineFlows[{index}]"
+            flow = _check_dict(raw_flow, label, errors)
+            if flow is None:
+                continue
+            r_key = _check_nonempty_nfc_str(flow.get("routineKey"), f"{label}.routineKey", errors)
+            if r_key is not None and agents_available and r_key not in agent_routine_keys:
+                errors.append(f"{label}.routineKey: unknown routine key {r_key!r}")
+            from_key = _check_str(flow.get("fromAgentKey"), f"{label}.fromAgentKey", errors)
+            to_key = _check_str(flow.get("toAgentKey"), f"{label}.toAgentKey", errors)
+            if from_key is not None and agents_available and from_key not in agent_key_set:
+                errors.append(f"{label}.fromAgentKey: unknown agent key {from_key!r}")
+            if to_key is not None and agents_available and to_key not in agent_key_set:
+                errors.append(f"{label}.toAgentKey: unknown agent key {to_key!r}")
+            if from_key is not None and to_key is not None and from_key == to_key:
+                errors.append(f"{label}: fromAgentKey and toAgentKey must differ")
+            _check_str(flow.get("instruction", ""), f"{label}.instruction", errors)
 
     if "routineFlowPositions" in settings:
-        for index, raw_pos in enumerate(_require_list(settings["routineFlowPositions"], "settings.json.routineFlowPositions")):
-            label = f"settings.json.routineFlowPositions[{index}]"
-            pos = _require_dict(raw_pos, label)
-            ak = _require_str(pos.get("agentKey"), f"{label}.agentKey")
-            if ak not in agent_key_set:
-                raise PlanError(f"{label}.agentKey: unknown agent key {ak!r}")
-            node_key = _require_nonempty_nfc_str(pos.get("nodeKey"), f"{label}.nodeKey")
-            if node_key.startswith("agent:") and node_key[6:] not in agent_key_set:
-                raise PlanError(f"{label}.nodeKey: unknown agent key {node_key[6:]!r}")
-            if node_key.startswith("routine:") and node_key[8:] not in agent_routine_keys:
-                raise PlanError(f"{label}.nodeKey: unknown routine key {node_key[8:]!r}")
-            _require_number(pos.get("x"), f"{label}.x")
-            _require_number(pos.get("y"), f"{label}.y")
+        raw_positions = _check_list(
+            settings["routineFlowPositions"],
+            "settings.json.routineFlowPositions",
+            errors,
+        )
+        if raw_positions is not None:
+            for index, raw_pos in enumerate(raw_positions):
+                label = f"settings.json.routineFlowPositions[{index}]"
+                pos = _check_dict(raw_pos, label, errors)
+                if pos is None:
+                    continue
+                ak = _check_str(pos.get("agentKey"), f"{label}.agentKey", errors)
+                if ak is not None and agents_available and ak not in agent_key_set:
+                    errors.append(f"{label}.agentKey: unknown agent key {ak!r}")
+                node_key = _check_nonempty_nfc_str(pos.get("nodeKey"), f"{label}.nodeKey", errors)
+                if node_key is not None and agents_available:
+                    if node_key.startswith("agent:") and node_key[6:] not in agent_key_set:
+                        errors.append(f"{label}.nodeKey: unknown agent key {node_key[6:]!r}")
+                    if node_key.startswith("routine:") and node_key[8:] not in agent_routine_keys:
+                        errors.append(f"{label}.nodeKey: unknown routine key {node_key[8:]!r}")
+                _check_number(pos.get("x"), f"{label}.x", errors)
+                _check_number(pos.get("y"), f"{label}.y", errors)
 
-    _require_list(settings.get("cleared", []), "settings.json.cleared")
+    _check_list(settings.get("cleared", []), "settings.json.cleared", errors)
+    return settings
 
-    raw_server = _require_dict(
-        _read_plan_json(resolved_dir / "server.json", "server.json"),
-        "server.json",
-    )
-    server = normalize_server_for_plan(raw_server)
 
-    raw_vault = _require_dict(
-        _read_plan_json(resolved_dir / "vault.json", "vault.json"),
-        "vault.json",
-    )
-    if set(raw_vault.keys()) != {"logins", "cards", "contact_info", "api_keys"}:
-        raise PlanError(
+def _load_server(path: Path, errors: list[str]) -> dict[str, Any]:
+    ok, raw_parsed = _read_plan_json(path, "server.json", errors)
+    if not ok:
+        return {}
+    raw_server = _check_dict(raw_parsed, "server.json", errors)
+    if raw_server is None:
+        return {}
+    try:
+        return normalize_server_for_plan(raw_server)
+    except PlanError as exc:
+        errors.extend(exc.errors)
+        return {}
+
+
+def _load_vault(
+    path: Path,
+    agents: list[dict[str, Any]],
+    agent_key_set: set[str],
+    agents_available: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    ok, raw_parsed = _read_plan_json(path, "vault.json", errors)
+    if not ok:
+        return {}
+    raw_vault = _check_dict(raw_parsed, "vault.json", errors)
+    if raw_vault is None:
+        return {}
+    expected_keys = {"logins", "cards", "contact_info", "api_keys"}
+    if set(raw_vault.keys()) != expected_keys:
+        errors.append(
             "vault.json: expected exact keys logins, cards, contact_info, api_keys"
         )
     for field in ("logins", "cards", "contact_info"):
-        items = _require_list(raw_vault[field], f"vault.json.{field}")
+        if field not in raw_vault:
+            continue
+        items = _check_list(raw_vault[field], f"vault.json.{field}", errors)
+        if items is None:
+            continue
         for idx, raw_item in enumerate(items):
-            entry = _require_dict(raw_item, f"vault.json.{field}[{idx}]")
+            entry = _check_dict(raw_item, f"vault.json.{field}[{idx}]", errors)
+            if entry is None:
+                continue
             if "agents" in entry and entry["agents"] is not None:
-                entry_agents = _require_list(entry["agents"], f"vault.json.{field}[{idx}].agents")
-                for a_idx, ak in enumerate(entry_agents):
-                    ak_str = _require_str(ak, f"vault.json.{field}[{idx}].agents[{a_idx}]")
-                    if ak_str not in agent_key_set:
-                        raise PlanError(f"vault.json.{field}[{idx}].agents[{a_idx}]: unknown agent key {ak_str!r}")
-    raw_api_keys = _require_dict(raw_vault["api_keys"], "vault.json.api_keys")
-    for k, v in raw_api_keys.items():
-        name_str = _require_str(k, "vault.json.api_keys key")
-        if not API_KEY_NAME_PATTERN.match(name_str):
-            raise PlanError(f"vault.json.api_keys: invalid API key name {name_str!r}")
-        _require_str(v, f"vault.json.api_keys[{name_str!r}]")
-
-    for agent in agents:
-        key = str(agent["key"])
-        for name_str in agent.get("preferences", {}).get("apiKeyNames", []):
-            if name_str not in raw_api_keys:
-                raise PlanError(
-                    f"agents/{key}/{AGENT_METADATA_FILENAME}.preferences.apiKeyNames: {name_str!r} is missing from vault.json api_keys"
+                entry_agents = _check_list(
+                    entry["agents"],
+                    f"vault.json.{field}[{idx}].agents",
+                    errors,
                 )
+                if entry_agents is not None:
+                    for a_idx, ak in enumerate(entry_agents):
+                        ak_str = _check_str(
+                            ak,
+                            f"vault.json.{field}[{idx}].agents[{a_idx}]",
+                            errors,
+                        )
+                        if ak_str is not None and agents_available and ak_str not in agent_key_set:
+                            errors.append(
+                                f"vault.json.{field}[{idx}].agents[{a_idx}]: unknown agent key {ak_str!r}"
+                            )
+    raw_api_keys = (
+        _check_dict(raw_vault["api_keys"], "vault.json.api_keys", errors)
+        if "api_keys" in raw_vault
+        else None
+    )
+    if raw_api_keys is not None:
+        for k, v in raw_api_keys.items():
+            name_str = _check_str(k, "vault.json.api_keys key", errors)
+            if name_str is None:
+                continue
+            if not API_KEY_NAME_PATTERN.match(name_str):
+                errors.append(f"vault.json.api_keys: invalid API key name {name_str!r}")
+            _check_str(v, f"vault.json.api_keys[{name_str!r}]", errors)
+
+        for agent in agents:
+            key = str(agent["key"])
+            prefs = agent.get("preferences")
+            if not isinstance(prefs, dict):
+                continue
+            raw_names = prefs.get("apiKeyNames", [])
+            if not isinstance(raw_names, list):
+                continue
+            for name_str in raw_names:
+                if (
+                    isinstance(name_str, str)
+                    and API_KEY_NAME_PATTERN.match(name_str)
+                    and name_str not in raw_api_keys
+                ):
+                    errors.append(
+                        f"agents/{key}/{AGENT_METADATA_FILENAME}.preferences.apiKeyNames: {name_str!r} is missing from vault.json api_keys"
+                    )
+    return raw_vault
+
+
+def load_desired_state(config_dir: Path) -> DesiredState:
+    resolved_dir = config_dir.resolve()
+    if not is_regular_directory(resolved_dir):
+        raise PlanError(f"configuration directory not found: {resolved_dir}")
+
+    errors: list[str] = []
+    legacy_agents_path = resolved_dir / LEGACY_AGENTS_FILENAME
+    if legacy_agents_path.exists() or legacy_agents_path.is_symlink():
+        errors.append(
+            "legacy agents.json is not supported; migrate agents to "
+            "agents/<slug>/metadata.json and remove agents.json"
+        )
+    present_files: set[str] = set()
+    for filename in MANAGED_EXPORT_FILES:
+        if is_regular_file(resolved_dir / filename):
+            present_files.add(filename)
+        else:
+            errors.append(f"missing required configuration file: {resolved_dir / filename}")
+    agents_root = resolved_dir / AGENTS_DIRNAME
+    agents_available = is_regular_directory(agents_root)
+    if not agents_available:
+        errors.append(f"missing required agents directory: {agents_root}")
+
+    shared_skills: dict[str, Path] | None
+    try:
+        shared_skills = index_shared_skills(resolved_dir)
+    except ExportError as exc:
+        errors.extend(exc.errors)
+        shared_skills = None
+
+    if agents_available:
+        (
+            agents,
+            agent_instructions,
+            agent_key_set,
+            agent_routine_keys,
+            referenced_managed_slugs,
+        ) = _load_agents(agents_root, shared_skills, errors)
+    else:
+        agents, agent_instructions, agent_key_set, agent_routine_keys, referenced_managed_slugs = (
+            [],
+            {},
+            set(),
+            set(),
+            set(),
+        )
+
+    if "channels.json" in present_files:
+        channels, channel_key_set, channels_available = _load_channels(
+            resolved_dir / "channels.json",
+            agent_key_set,
+            agents_available,
+            errors,
+        )
+    else:
+        channels, channel_key_set, channels_available = [], set(), False
+
+    pinned_total = sum(
+        1
+        for agent in agents
+        if isinstance(agent.get("preferences"), dict) and agent["preferences"].get("pinned") is True
+    ) + sum(
+        1 for channel in channels if channel.get("pinned") is True
+    )
+    if pinned_total > SIDEBAR_PIN_LIMIT:
+        errors.append(
+            f"sidebar pins: exceeds maximum of {SIDEBAR_PIN_LIMIT} pinned agents and channels"
+        )
+
+    mcp = (
+        _load_mcp(resolved_dir / "mcp.json", agents, errors)
+        if "mcp.json" in present_files
+        else []
+    )
+    workflows = (
+        _load_workflows(
+            resolved_dir / "workflows.json",
+            agent_key_set,
+            agents_available,
+            channel_key_set,
+            channels_available,
+            errors,
+        )
+        if "workflows.json" in present_files
+        else []
+    )
+    settings = (
+        _load_settings(
+            resolved_dir / "settings.json",
+            agent_key_set,
+            agents_available,
+            channel_key_set,
+            channels_available,
+            agent_routine_keys,
+            errors,
+        )
+        if "settings.json" in present_files
+        else {}
+    )
+    server = (
+        _load_server(resolved_dir / "server.json", errors)
+        if "server.json" in present_files
+        else {}
+    )
+    raw_vault = (
+        _load_vault(
+            resolved_dir / "vault.json",
+            agents,
+            agent_key_set,
+            agents_available,
+            errors,
+        )
+        if "vault.json" in present_files
+        else {}
+    )
 
     managed_skill_digests: dict[str, str] = {}
-    for slug in sorted(referenced_managed_slugs):
-        try:
-            managed_skill_digests[slug] = skill_manifest_digest(
-                skill_tree_manifest(shared_skills[slug])
-            )
-        except ExportError as exc:
-            raise PlanError(str(exc)) from exc
+    if shared_skills is not None:
+        for slug in sorted(referenced_managed_slugs):
+            try:
+                managed_skill_digests[slug] = skill_manifest_digest(
+                    skill_tree_manifest(shared_skills[slug])
+                )
+            except ExportError as exc:
+                errors.extend(exc.errors)
+
+    raise_if_errors(errors, error_cls=PlanError)
+    assert shared_skills is not None
 
     def _agent_managed_digests(agent: dict[str, Any]) -> dict[str, str]:
         return {
