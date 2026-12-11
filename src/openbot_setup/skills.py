@@ -19,7 +19,7 @@ from .constants import (
     SKILLS_LOCK_FILENAME,
     SKILL_OWNERSHIP_MARKER,
 )
-from .errors import ApplyError, ExportError, OpenBotSetupError, PlanError
+from .errors import ApplyError, ExportError, OpenBotSetupError, PlanError, raise_if_errors
 from .filesystem import (
     apply_ownership_tree,
     ensure_directory,
@@ -37,34 +37,40 @@ def index_shared_skills(config_dir: Path) -> dict[str, Path]:
 
     result: dict[str, Path] = {}
     folded_seen: dict[str, str] = {}
+    errors: list[str] = []
 
     def scan(directory: Path) -> None:
         for entry in sorted(directory.iterdir(), key=lambda p: p.name):
             if entry.name.startswith("."):
                 continue
             if entry.is_symlink():
-                raise ExportError(f"skills directory contains symlink: {entry}")
+                errors.append(f"skills directory contains symlink: {entry}")
+                continue
             if not is_regular_directory(entry):
                 continue
             skill_md = entry / "SKILL.md"
             if skill_md.is_symlink():
-                raise ExportError(f"skill document is a symlink: {skill_md}")
+                errors.append(f"skill document is a symlink: {skill_md}")
+                continue
             if is_regular_file(skill_md):
                 slug = unicodedata.normalize("NFC", entry.name)
                 if entry.name != slug:
-                    raise ExportError(f"skill directory name must use NFC: {entry.name!r}")
+                    errors.append(f"skill directory name must use NFC: {entry.name!r}")
+                    continue
                 folded = slug.casefold()
                 existing_slug = folded_seen.get(folded)
                 if existing_slug is not None:
-                    raise ExportError(
+                    errors.append(
                         f"duplicate shared skill slug {slug!r}: {entry} collides with {result[existing_slug]}"
                     )
+                    continue
                 folded_seen[folded] = slug
                 result[slug] = entry
             else:
                 scan(entry)
 
     scan(skills_root)
+    raise_if_errors(errors, error_cls=ExportError)
     return {slug: result[slug] for slug in sorted(result.keys())}
 
 
@@ -334,16 +340,17 @@ def workspace_managed_skill_digests(
 
     locked_folded = read_workspace_locked_skill_slugs(workspace, error_cls=PlanError)
     result: dict[str, str] = {}
+    errors: list[str] = []
     for slug in sorted(candidate_managed_slugs):
         if _has_workspace_ownership_marker(workspace, slug):
             if slug in desired_slugs:
-                raise PlanError(
+                errors.append(
                     f"skill {slug!r} collides with OpenBot-managed skill in {workspace}"
                 )
             continue
         if _is_locked_skill(slug, locked_folded):
             if slug in desired_slugs:
-                raise PlanError(
+                errors.append(
                     f"skill {slug!r} collides with OpenBot-installed skill in {workspace}"
                 )
             continue
@@ -355,16 +362,22 @@ def workspace_managed_skill_digests(
         if not has_agents and not has_claude:
             continue
 
+        slug_bad = False
         if has_agents and not is_regular_directory(agents_dir):
-            raise PlanError(f"workspace skill path is not a regular directory: {agents_dir}")
+            errors.append(f"workspace skill path is not a regular directory: {agents_dir}")
+            slug_bad = True
         if has_claude and not is_regular_directory(claude_dir):
-            raise PlanError(f"workspace skill path is not a regular directory: {claude_dir}")
+            errors.append(f"workspace skill path is not a regular directory: {claude_dir}")
+            slug_bad = True
+        if slug_bad:
+            continue
 
         try:
             agents_m = skill_tree_manifest(agents_dir) if has_agents else None
             claude_m = skill_tree_manifest(claude_dir) if has_claude else None
         except ExportError as exc:
-            raise PlanError(str(exc)) from exc
+            errors.extend(exc.errors)
+            continue
 
         if agents_m is not None and claude_m is not None and agents_m == claude_m:
             result[slug] = skill_manifest_digest(agents_m)
@@ -376,6 +389,7 @@ def workspace_managed_skill_digests(
                 separators=(",", ":"),
             ).encode("utf-8")
             result[slug] = "sha256:partial-" + hashlib.sha256(partial_payload).hexdigest()[:12]
+    raise_if_errors(errors, error_cls=PlanError)
     return result
 
 

@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import binding_path, load_bindings
+from openbot_setup.cli import _apply_complete_message, main as cli_main
 from openbot_setup.constants import (
     AGENT_API_KEYS_DIRNAME,
     AGENT_NOTIFICATION_LEVELS_FILENAME,
@@ -3757,3 +3758,83 @@ class ApplyTests(unittest.TestCase):
 
                 plan_after = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
                 self.assertEqual(plan_after.operations, ())
+
+    def test_apply_complete_message_prints_linux_start_guidance_when_mutated(self) -> None:
+        linux_mutated = _apply_complete_message(0, 1, 0, platform="linux")
+        self.assertIn("Apply complete! Resources: 0 added, 1 changed, 0 destroyed.", linux_mutated)
+        self.assertIn("Start OpenBot on Linux again, for example:", linux_mutated)
+        self.assertIn("  sudo openbot start", linux_mutated)
+        self.assertIn("  sudo systemctl start openbot", linux_mutated)
+
+        linux_noop = _apply_complete_message(0, 0, 0, platform="linux")
+        self.assertEqual(
+            linux_noop,
+            "Apply complete! Resources: 0 added, 0 changed, 0 destroyed.",
+        )
+
+        darwin_mutated = _apply_complete_message(1, 0, 0, platform="darwin")
+        self.assertEqual(
+            darwin_mutated,
+            "Apply complete! Resources: 1 added, 0 changed, 0 destroyed.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            obk1_key = b"\x2a" * 32
+            (data_dir / SECRET_STORAGE_KEY_FILENAME).write_text(
+                base64.b64encode(obk1_key).decode("ascii") + "\n",
+                encoding="utf-8",
+            )
+            _seed_full_openbot_dir(data_dir, lambda s: encrypt_obk1_base64(s, obk1_key))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir)
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["title"] = "Linux Hint Title"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            stdout_linux = io.StringIO()
+            with (
+                patch("openbot_setup.cli.sys.platform", "linux"),
+                patch("sys.stdout", stdout_linux),
+            ):
+                rc = cli_main(
+                    [
+                        "apply",
+                        "--dir",
+                        str(cfg_dir),
+                        "--openbot-dir",
+                        str(data_dir),
+                        "--auto-approve",
+                        "--no-color",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out_linux = stdout_linux.getvalue()
+            self.assertIn("Apply complete! Resources: 0 added, 1 changed, 0 destroyed.", out_linux)
+            self.assertIn("Start OpenBot on Linux again, for example:\n", out_linux)
+            self.assertIn("  sudo openbot start\n", out_linux)
+            self.assertIn("  sudo systemctl start openbot\n", out_linux)
+
+            stdout_noop = io.StringIO()
+            with (
+                patch("openbot_setup.cli.sys.platform", "linux"),
+                patch("sys.stdout", stdout_noop),
+            ):
+                rc_noop = cli_main(
+                    [
+                        "apply",
+                        "--dir",
+                        str(cfg_dir),
+                        "--openbot-dir",
+                        str(data_dir),
+                        "--auto-approve",
+                        "--no-color",
+                    ]
+                )
+            self.assertEqual(rc_noop, 0)
+            self.assertNotIn("sudo openbot start", stdout_noop.getvalue())

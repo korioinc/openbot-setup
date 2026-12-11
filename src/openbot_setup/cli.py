@@ -16,6 +16,28 @@ from .planning import plan_openbot
 from .rendering import render_plan, should_use_color
 
 
+def _apply_complete_message(
+    added: int,
+    changed: int,
+    destroyed: int,
+    *,
+    platform: str | None = None,
+) -> str:
+    base = (
+        "Apply complete! Resources: "
+        f"{added} added, {changed} changed, {destroyed} destroyed."
+    )
+    target_platform = sys.platform if platform is None else platform
+    if (added or changed or destroyed) and target_platform.startswith("linux"):
+        return (
+            f"{base}\n"
+            "Start OpenBot on Linux again, for example:\n"
+            "  sudo openbot start\n"
+            "  sudo systemctl start openbot"
+        )
+    return base
+
+
 def _add_common_source_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--openbot-dir",
@@ -217,10 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 color=should_use_color(args.no_color),
             )
             added, changed, destroyed = plan_counts(plan)
-            print(
-                "Apply complete! Resources: "
-                f"{added} added, {changed} changed, {destroyed} destroyed."
-            )
+            print(_apply_complete_message(added, changed, destroyed))
             return 0
 
         parser.error(f"unsupported command: {args.command}")
