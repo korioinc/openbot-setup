@@ -21,6 +21,7 @@ from .constants import (
     MCP_ACCESS_FILENAME,
     MCP_ACCESS_LEVELS,
     OWNER_KEY,
+    RESERVED_AGENT_IDS,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PEOPLE_SECTION_ID,
@@ -40,6 +41,7 @@ from .filesystem import (
 from .local_state import normalize_custom_agent, normalize_custom_provider
 from .openbot_files import (
     is_uuid_v4,
+    read_approval_automation,
     read_custom_agents,
     read_custom_providers,
     read_vault_record,
@@ -209,6 +211,12 @@ def _write_notification_levels(
     existing = _read_existing_dict(path, AGENT_NOTIFICATION_LEVELS_FILENAME)
     members = copy.deepcopy(existing.get("members")) if existing and isinstance(existing.get("members"), dict) else {}
     agents_map: dict[str, str] = {}
+    existing_owner = members.get(OWNER_KEY)
+    existing_agents = existing_owner.get("agents") if isinstance(existing_owner, dict) else None
+    if isinstance(existing_agents, dict):
+        for reserved_id, level in existing_agents.items():
+            if reserved_id in RESERVED_AGENT_IDS and isinstance(level, str) and level:
+                agents_map[str(reserved_id)] = level
     for agent in desired.agents:
         level = agent.get("preferences", {}).get("notificationLevel")
         if isinstance(level, str) and level:
@@ -241,6 +249,10 @@ def _write_approval_automation(
         for agent in desired.agents
         if bool(agent.get("preferences", {}).get("autoApprove", True)) != default_auto
     }
+    _, existing_overrides = read_approval_automation(data_dir)
+    for reserved_id, reserved_auto in sorted(existing_overrides.items()):
+        if reserved_id in RESERVED_AGENT_IDS and reserved_auto != default_auto:
+            overrides[reserved_id] = reserved_auto
     _write_json_if_changed(
         data_dir / APPROVAL_AUTOMATION_FILES[0],
         {
@@ -616,7 +628,11 @@ def _cleanup_stale_plain_api_keys(
     if not is_regular_directory(root):
         return
     for agent_dir in root.iterdir():
-        if agent_dir.name == ".vault" or not is_regular_directory(agent_dir):
+        if (
+            agent_dir.name in RESERVED_AGENT_IDS
+            or agent_dir.name == ".vault"
+            or not is_regular_directory(agent_dir)
+        ):
             continue
         written_names: set[str] = set()
         written_file = agent_dir / WRITTEN_KEYS_FILENAME

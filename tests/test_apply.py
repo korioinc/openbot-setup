@@ -22,6 +22,9 @@ from unittest.mock import patch
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import binding_path, load_bindings
 from openbot_setup.constants import (
+    AGENT_API_KEYS_DIRNAME,
+    AGENT_NOTIFICATION_LEVELS_FILENAME,
+    APPROVAL_AUTOMATION_FILES,
     DEFAULT_SERVER_PREFERENCES,
     MAX_AGENT_INSTRUCTIONS_CHARS,
     MCP_ACCESS_FILENAME,
@@ -40,11 +43,14 @@ from openbot_setup.constants import (
     SIDEBAR_SECTION_NAME_LIMIT,
     SIDEBAR_UNASSIGNED_SECTION_ID,
     VAULT_FILENAME,
+    WORKFLOW_BUILDER_AGENT_ID,
 )
+from openbot_setup.domain import Plan
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.filesystem import ensure_directory, resolve_target_ownership
-from openbot_setup.openbot_db_writer import check_openbot_not_running
+from openbot_setup.local_state import load_desired_state
+from openbot_setup.openbot_db_writer import apply_database_changes, check_openbot_not_running
 from openbot_setup.openbot_files import (
     is_uuid_v4,
     read_vault_record,
@@ -3288,3 +3294,466 @@ class ApplyTests(unittest.TestCase):
                 ensured_calls,
                 [(existing_dir / "a").resolve(), nested_new.resolve()],
             )
+
+    def test_apply_preserves_workflow_builder_across_mutations_deletions_and_files(self) -> None:
+        password = "apply-wb-preserve-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            wb_ws = data_dir / "workspaces" / WORKFLOW_BUILDER_AGENT_ID
+            wb_ws.mkdir(parents=True)
+            wb_instructions = "# Workflow builder\n\nCustom builder prompt.\n"
+            (wb_ws / "AGENTS.md").write_text(wb_instructions, encoding="utf-8")
+
+            wb_record = {
+                "id": WORKFLOW_BUILDER_AGENT_ID,
+                "name": "Workflow builder",
+                "title": "Workflow builder",
+                "description": "",
+                "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                "avatarHue": None,
+                "avatarUrl": None,
+                "provider": "codex",
+                "model": "gpt-6-sol",
+                "reasoningEffort": "high",
+                "notifications": False,
+                "access": "full",
+                "computerUse": False,
+                "memory": False,
+                "threadId": "thr-wb-1",
+                "workspacePath": str(wb_ws),
+                "preview": "No messages yet",
+                "updatedAt": None,
+            }
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "INSERT INTO projection_agents VALUES (?, 'thr-wb-1', 'gpt-6-sol', NULL, 0, ?, 1)",
+                (WORKFLOW_BUILDER_AGENT_ID, json.dumps(wb_record)),
+            )
+            conn.execute(
+                "UPDATE projection_agents SET sort_order = 1 WHERE agent_id = 'agent-a'"
+            )
+            conn.execute(
+                "UPDATE projection_agents SET sort_order = 2 WHERE agent_id = 'agent-b'"
+            )
+            conn.commit()
+            conn.close()
+
+            (data_dir / APPROVAL_AUTOMATION_FILES[0]).write_text(
+                json.dumps(
+                    {
+                        "version": 3,
+                        "defaultAutoApprove": True,
+                        "autoApproveOverrides": {WORKFLOW_BUILDER_AGENT_ID: True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "members": {
+                            "owner": {
+                                "server": None,
+                                "agents": {WORKFLOW_BUILDER_AGENT_ID: "mute"},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wb_key_dir = data_dir / AGENT_API_KEYS_DIRNAME / WORKFLOW_BUILDER_AGENT_ID
+            wb_key_dir.mkdir(parents=True)
+            wb_key_file = wb_key_dir / "INTERNAL_KEY"
+            wb_key_file.write_text("keep-me\n", encoding="utf-8")
+
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                sorted(p.name for p in (cfg_dir / "agents").iterdir() if p.is_dir()),
+                ["agent-a", "agent-b"],
+            )
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["name"] = "Agent A Updated"
+            meta_a["preferences"]["autoApprove"] = False
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            shutil.rmtree(cfg_dir / "agents" / "agent-b")
+            channels_path = cfg_dir / "channels.json"
+            channels_data = json.loads(channels_path.read_text(encoding="utf-8"))
+            for ch in channels_data:
+                ch["members"] = [m for m in ch["members"] if m != "agent-b"]
+                if ch.get("lead") == "agent-b":
+                    ch["lead"] = None
+            channels_path.write_text(json.dumps(channels_data, indent=2) + "\n", encoding="utf-8")
+            settings_path = cfg_dir / "settings.json"
+            settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+            settings_data["routineFlows"] = []
+            settings_data["routineFlowPositions"] = []
+            settings_path.write_text(json.dumps(settings_data, indent=2) + "\n", encoding="utf-8")
+            workflows_path = cfg_dir / "workflows.json"
+            workflows_path.write_text("[]\n", encoding="utf-8")
+
+            user_wb_dir = cfg_dir / "agents" / "user-workflow-builder"
+            user_wb_dir.mkdir(parents=True)
+            (user_wb_dir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Workflow builder",
+                        "title": "User WB",
+                        "description": "",
+                        "avatarSeed": "user-wb",
+                        "avatarHue": None,
+                        "avatar": None,
+                        "provider": "codex",
+                        "model": "gpt-6-luna",
+                        "reasoningEffort": "low",
+                        "notifications": True,
+                        "skills": [],
+                        "mcpServers": [],
+                        "files": None,
+                        "routines": [],
+                        "preferences": {
+                            "access": "full",
+                            "computerUse": True,
+                            "autoApprove": False,
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            applied = apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertNotIn(
+                WORKFLOW_BUILDER_AGENT_ID,
+                {op.remote_id for op in applied.operations},
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            try:
+                rows = conn.execute(
+                    "SELECT agent_id, thread_id, model, updated_at, sort_order, agent_json "
+                    "FROM projection_agents ORDER BY sort_order, agent_id"
+                ).fetchall()
+                event_row = conn.execute(
+                    "SELECT payload_json FROM orchestration_events "
+                    "WHERE aggregate_type = 'agents' AND event_type = 'agents.replaced' "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            finally:
+                conn.close()
+
+            by_id = {row[0]: row for row in rows}
+            self.assertIn(WORKFLOW_BUILDER_AGENT_ID, by_id)
+            self.assertNotIn("agent-b", by_id)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual([row[4] for row in rows], [0, 1, 2])
+            wb_row = by_id[WORKFLOW_BUILDER_AGENT_ID]
+            self.assertEqual(wb_row[1], "thr-wb-1")
+            self.assertEqual(wb_row[2], "gpt-6-sol")
+            self.assertIsNone(wb_row[3])
+            self.assertEqual(json.loads(wb_row[5]), wb_record)
+
+            self.assertIsNotNone(event_row)
+            roster_agents = json.loads(event_row[0])["agents"]
+            roster_by_id = {a["id"]: a for a in roster_agents}
+            self.assertIn(WORKFLOW_BUILDER_AGENT_ID, roster_by_id)
+            self.assertEqual(roster_by_id[WORKFLOW_BUILDER_AGENT_ID], wb_record)
+
+            self.assertEqual((wb_ws / "AGENTS.md").read_text(encoding="utf-8"), wb_instructions)
+            self.assertTrue(wb_key_file.is_file())
+
+            approvals = json.loads((data_dir / APPROVAL_AUTOMATION_FILES[0]).read_text(encoding="utf-8"))
+            self.assertFalse(approvals["defaultAutoApprove"])
+            self.assertIs(approvals["autoApproveOverrides"].get(WORKFLOW_BUILDER_AGENT_ID), True)
+
+            notif = json.loads((data_dir / AGENT_NOTIFICATION_LEVELS_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(
+                notif["members"]["owner"]["agents"].get(WORKFLOW_BUILDER_AGENT_ID),
+                "mute",
+            )
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            for child in list((cfg_dir / "agents").iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child)
+            channels_path.write_text("[]\n", encoding="utf-8")
+            settings_data["sidebarSections"] = []
+            settings_path.write_text(json.dumps(settings_data, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            try:
+                remaining_rows = conn.execute(
+                    "SELECT agent_id, sort_order, agent_json FROM projection_agents"
+                ).fetchall()
+                latest_event = conn.execute(
+                    "SELECT payload_json FROM orchestration_events "
+                    "WHERE aggregate_type = 'agents' AND event_type = 'agents.replaced' "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(len(remaining_rows), 1)
+            self.assertEqual(remaining_rows[0][0], WORKFLOW_BUILDER_AGENT_ID)
+            self.assertEqual(remaining_rows[0][1], 0)
+            self.assertEqual(json.loads(remaining_rows[0][2]), wb_record)
+            self.assertIsNotNone(latest_event)
+            self.assertEqual(json.loads(latest_event[0])["agents"], [wb_record])
+
+            guard_agent_dir = cfg_dir / "agents" / "bad-target"
+            guard_agent_dir.mkdir(parents=True)
+            (guard_agent_dir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Bad Target",
+                        "title": "Bad Target",
+                        "description": "",
+                        "avatarSeed": "bad-target",
+                        "avatarHue": None,
+                        "avatar": None,
+                        "provider": "codex",
+                        "model": "gpt-6-luna",
+                        "reasoningEffort": "low",
+                        "notifications": True,
+                        "skills": [],
+                        "mcpServers": [],
+                        "files": None,
+                        "routines": [],
+                        "preferences": {"access": "full", "computerUse": True, "autoApprove": True},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            desired_guard = load_desired_state(cfg_dir)
+            crafted_plan = Plan(
+                openbot_dir=data_dir.as_posix(),
+                local_fingerprint="a",
+                remote_fingerprint="b",
+                bindings=(),
+                matches=(),
+                operations=(),
+                agent_ids=(("bad-target", WORKFLOW_BUILDER_AGENT_ID),),
+                channel_ids=(),
+                mcp_ids=(),
+                workflow_ids=(),
+            )
+            with self.assertRaises(ApplyError):
+                apply_database_changes(
+                    data_dir / OPENBOT_DB_FILENAME,
+                    desired_guard,
+                    crafted_plan,
+                )
+
+    def test_property_workflow_builder_invariant_across_random_agent_mutations(self) -> None:
+        rng = random.Random(20261212)
+        password = "prop-wb-password"
+        for trial in range(12):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data_dir = root / "openbot-data"
+                data_dir.mkdir()
+                db_path = data_dir / OPENBOT_DB_FILENAME
+                create_empty_v73_db(db_path)
+
+                wb_ws = data_dir / "workspaces" / WORKFLOW_BUILDER_AGENT_ID
+                wb_ws.mkdir(parents=True)
+                wb_prompt = f"# Workflow builder\nTrial {trial}\n"
+                (wb_ws / "AGENTS.md").write_text(wb_prompt, encoding="utf-8")
+
+                wb_updated_at = None if trial % 2 == 0 else f"2026-12-11T0{trial % 9}:00:00Z"
+                wb_thread_id = None if trial % 3 == 0 else f"thr-wb-{trial}"
+                wb_model = rng.choice(["gpt-6-luna", "gpt-6-sol", "claude-sonnet-4-6"])
+                wb_record = {
+                    "id": WORKFLOW_BUILDER_AGENT_ID,
+                    "name": "Workflow builder",
+                    "title": "Workflow builder",
+                    "description": "",
+                    "avatarSeed": WORKFLOW_BUILDER_AGENT_ID,
+                    "avatarHue": None,
+                    "avatarUrl": None,
+                    "provider": "codex",
+                    "model": wb_model,
+                    "reasoningEffort": rng.choice(["low", "medium", "high"]),
+                    "notifications": False,
+                    "access": "full",
+                    "computerUse": False,
+                    "memory": False,
+                    "threadId": wb_thread_id,
+                    "workspacePath": str(wb_ws),
+                    "preview": "No messages yet",
+                    "updatedAt": wb_updated_at,
+                }
+
+                initial_count = rng.randint(0, 3)
+                initial_rows: list[tuple[str, str | None, str, str | None, dict[str, Any]]] = []
+                for idx in range(initial_count):
+                    aid = f"agent-init-{trial}-{idx}"
+                    ws = data_dir / "workspaces" / aid
+                    ws.mkdir(parents=True)
+                    rec = {
+                        "id": aid,
+                        "name": f"Agent {idx}",
+                        "title": f"Title {idx}",
+                        "description": "",
+                        "avatarSeed": f"seed-{idx}",
+                        "avatarHue": None,
+                        "avatarUrl": None,
+                        "provider": "codex",
+                        "model": "gpt-6-luna",
+                        "reasoningEffort": "low",
+                        "notifications": True,
+                        "access": "full",
+                        "computerUse": True,
+                        "threadId": None,
+                        "workspacePath": str(ws),
+                        "preview": "No messages yet",
+                        "updatedAt": "2026-12-10T00:00:00Z",
+                    }
+                    initial_rows.append((aid, None, "gpt-6-luna", "2026-12-10T00:00:00Z", rec))
+
+                wb_pos = rng.randint(0, len(initial_rows))
+                initial_rows.insert(
+                    wb_pos,
+                    (WORKFLOW_BUILDER_AGENT_ID, wb_thread_id, wb_model, wb_updated_at, wb_record),
+                )
+
+                conn = sqlite3.connect(db_path)
+                for order_idx, (aid, tid, mdl, upd, rec) in enumerate(initial_rows):
+                    conn.execute(
+                        "INSERT INTO projection_agents VALUES (?, ?, ?, ?, ?, ?, 1)",
+                        (aid, tid, mdl, upd, order_idx, json.dumps(rec)),
+                    )
+                conn.commit()
+                conn.close()
+
+                cfg_dir = root / "repo-cfg"
+                cfg_dir.mkdir()
+                exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertNotIn(
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    {b.remote_id for b in exp.snapshot.bindings},
+                )
+                self.assertEqual(len(exp.snapshot.agents), initial_count)
+
+                existing_keys = sorted(p.name for p in (cfg_dir / "agents").iterdir() if p.is_dir())
+                for key in existing_keys:
+                    action = rng.choice(["keep", "update", "delete"])
+                    agent_dir = cfg_dir / "agents" / key
+                    if action == "delete":
+                        shutil.rmtree(agent_dir)
+                    elif action == "update":
+                        meta_path = agent_dir / "metadata.json"
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta["description"] = f"mutated-{trial}-{key}"
+                        meta["preferences"]["autoApprove"] = rng.choice([True, False])
+                        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+                add_count = rng.randint(0, 2)
+                for add_idx in range(add_count):
+                    new_key = f"added-{trial}-{add_idx}"
+                    new_dir = cfg_dir / "agents" / new_key
+                    new_dir.mkdir(parents=True)
+                    use_same_name = add_idx == 0 and trial % 3 == 1
+                    new_name = "Workflow builder" if use_same_name else f"Added {trial} {add_idx}"
+                    (new_dir / "metadata.json").write_text(
+                        json.dumps(
+                            {
+                                "name": new_name,
+                                "title": new_name,
+                                "description": "",
+                                "avatarSeed": new_key,
+                                "avatarHue": None,
+                                "avatar": None,
+                                "provider": "codex",
+                                "model": "gpt-6-luna",
+                                "reasoningEffort": "low",
+                                "notifications": True,
+                                "skills": [],
+                                "mcpServers": [],
+                                "files": None,
+                                "routines": [],
+                                "preferences": {
+                                    "access": "full",
+                                    "computerUse": True,
+                                    "autoApprove": rng.choice([True, False]),
+                                },
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+
+                plan_before = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertNotIn(
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    {op.remote_id for op in plan_before.operations},
+                )
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                conn = sqlite3.connect(db_path)
+                try:
+                    after_rows = conn.execute(
+                        "SELECT agent_id, thread_id, model, updated_at, sort_order, agent_json "
+                        "FROM projection_agents ORDER BY sort_order, agent_id"
+                    ).fetchall()
+                    after_event = conn.execute(
+                        "SELECT payload_json FROM orchestration_events "
+                        "WHERE aggregate_type = 'agents' AND event_type = 'agents.replaced' "
+                        "ORDER BY sequence DESC LIMIT 1"
+                    ).fetchone()
+                finally:
+                    conn.close()
+
+                after_by_id = {row[0]: row for row in after_rows}
+                self.assertIn(WORKFLOW_BUILDER_AGENT_ID, after_by_id)
+                self.assertEqual([row[4] for row in after_rows], list(range(len(after_rows))))
+                wb_after = after_by_id[WORKFLOW_BUILDER_AGENT_ID]
+                self.assertEqual(wb_after[1], wb_thread_id)
+                self.assertEqual(wb_after[2], wb_model)
+                self.assertEqual(wb_after[3], wb_updated_at)
+                self.assertEqual(json.loads(wb_after[5]), wb_record)
+                self.assertEqual((wb_ws / "AGENTS.md").read_text(encoding="utf-8"), wb_prompt)
+                if after_event is not None:
+                    event_by_id = {a["id"]: a for a in json.loads(after_event[0])["agents"]}
+                    self.assertEqual(event_by_id.get(WORKFLOW_BUILDER_AGENT_ID), wb_record)
+
+                plan_after = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(plan_after.operations, ())

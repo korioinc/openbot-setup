@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .constants import RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
+from .constants import RESERVED_AGENT_IDS, RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
 from .context import default_agents_root
 from .domain import DesiredState, Plan
 from .errors import ApplyError
@@ -953,14 +953,27 @@ def apply_database_changes(
         if "projection_agents" not in tables:
             raise ApplyError("OpenBot database is missing projection_agents table")
 
+        existing_rows = conn.execute(
+            "SELECT agent_id, agent_json FROM projection_agents ORDER BY sort_order, agent_id"
+        ).fetchall()
         existing_agents = {
             str(row[0]): json.loads(str(row[1]))
-            for row in conn.execute("SELECT agent_id, agent_json FROM projection_agents").fetchall()
+            for row in existing_rows
         }
+        preserved_reserved_agents: list[tuple[str, dict[str, Any]]] = []
+        for aid in existing_agents:
+            if aid not in RESERVED_AGENT_IDS:
+                continue
+            preserved = copy.deepcopy(existing_agents[aid])
+            if "id" not in preserved:
+                preserved["id"] = aid
+            preserved_reserved_agents.append((aid, preserved))
         final_agents: list[dict[str, Any]] = []
         created_workspaces: list[Path] = []
         for desired_agent in desired.agents:
             agent_id = agent_ids[str(desired_agent["key"])]
+            if agent_id in RESERVED_AGENT_IDS:
+                raise ApplyError(f"apply cannot target reserved OpenBot agent id: {agent_id!r}")
             existing = existing_agents.get(agent_id)
             ws_dir = base_agents_root / agent_id
             record = _apply_desired_agent_fields(
@@ -974,10 +987,18 @@ def apply_database_changes(
             if existing is None:
                 created_workspaces.append(Path(str(record["workspacePath"])))
 
-        kept_agent_ids = {record["id"] for record in final_agents}
+        preserved_records = [record for _, record in preserved_reserved_agents]
+        kept_agent_ids = {record["id"] for record in final_agents} | {
+            aid for aid, _ in preserved_reserved_agents
+        }
         removed_agent_ids = [aid for aid in existing_agents if aid not in kept_agent_ids]
 
-        sequence = _record_agent_roster_event(conn, tables, final_agents, now_iso)
+        sequence = _record_agent_roster_event(
+            conn,
+            tables,
+            [*final_agents, *preserved_records],
+            now_iso,
+        )
         _delete_removed_agents(conn, tables, removed_agent_ids)
 
         agent_cols = _table_columns(conn, "projection_agents")
@@ -1004,6 +1025,18 @@ def apply_database_changes(
                 """,
                 vals,
             )
+        for offset, (reserved_id, _) in enumerate(preserved_reserved_agents):
+            sort_order = len(final_agents) + offset
+            if "last_event_sequence" in agent_cols:
+                conn.execute(
+                    "UPDATE projection_agents SET sort_order = ?, last_event_sequence = ? WHERE agent_id = ?",
+                    (sort_order, sequence, reserved_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE projection_agents SET sort_order = ? WHERE agent_id = ?",
+                    (sort_order, reserved_id),
+                )
 
         _sync_agent_routines(conn, tables, desired.agents, agent_ids, sequence, now_iso)
         _sync_channels_and_routines(

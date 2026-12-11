@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .constants import RESERVED_AGENT_IDS
 from .errors import ExportError
 from .filesystem import is_regular_file
 
@@ -92,9 +93,13 @@ def read_agents(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, An
     result: list[dict[str, Any]] = []
     for row in rows:
         agent_id = str(row["agent_id"])
+        if agent_id in RESERVED_AGENT_IDS:
+            continue
         agent = _decode_json_object(row["agent_json"], f"projection_agents[{agent_id}]")
         if "id" not in agent:
             agent["id"] = agent_id
+        if str(agent["id"]) in RESERVED_AGENT_IDS:
+            continue
         result.append(agent)
     return result
 
@@ -127,6 +132,8 @@ def read_agent_routines(
     for row in rows:
         routine_id = str(row["routine_id"])
         agent_id = str(row["agent_id"])
+        if agent_id in RESERVED_AGENT_IDS:
+            continue
         schedule = _decode_json_object(
             row["schedule_json"],
             f"projection_routine_triggers[{routine_id}]",
