@@ -31,6 +31,7 @@ from openbot_setup.constants import (
     VAULT_FILENAME,
 )
 from openbot_setup.domain import ResourceBinding
+from openbot_setup.errors import PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.formatting import format_openbot
 from openbot_setup.local_state import load_desired_state
@@ -406,6 +407,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "key": f"{agent_key}-z",
                             "name": "Z",
                             "instruction": "Run Z",
+                            "active": False,
                             "timezone": "UTC",
                             "schedule": {"kind": "daily", "time": "10:00"},
                         },
@@ -417,28 +419,6 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "schedule": {"kind": "daily", "time": "08:00"},
                         },
                     ],
-                    "oneTimeRoutines": (
-                        [
-                            {
-                                "key": f"{agent_key}-once-z",
-                                "name": "Once Z",
-                                "instruction": "Run once Z",
-                                "active": True,
-                                "timezone": "UTC",
-                                "schedule": {"kind": "once", "at": "2026-12-21T09:00:00Z"},
-                            },
-                            {
-                                "key": f"{agent_key}-once-a",
-                                "name": "Once A",
-                                "instruction": "Run once A",
-                                "active": True,
-                                "timezone": "UTC",
-                                "schedule": {"kind": "once", "at": "2026-12-20T09:00:00Z"},
-                            },
-                        ]
-                        if agent_key == "agent-a"
-                        else []
-                    ),
                     "skills": ["s-zeta", "s-alpha"] if agent_key == "agent-a" else [],
                     "mcpServers": ["z-mcp", "a-mcp"] if agent_key == "agent-a" else [],
                     "name": agent_name,
@@ -472,11 +452,11 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                                     "key": "cr-a",
                                     "name": "A",
                                     "instruction": "A",
+                                    "active": False,
                                     "timezone": "UTC",
                                     "schedule": {"kind": "daily", "time": "09:00"},
                                 },
                             ],
-                            "oneTimeRoutines": [],
                             "key": "ch-zeta",
                             "name": "zeta",
                             "members": ["agent-b", "agent-a"],
@@ -686,10 +666,8 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertEqual(meta_a["skills"], ["s-alpha", "s-zeta"])
             self.assertEqual(meta_a["mcpServers"], ["a-mcp", "z-mcp"])
             self.assertEqual([r["key"] for r in meta_a["routines"]], ["agent-a-a", "agent-a-z"])
-            self.assertEqual(
-                [r["key"] for r in meta_a["oneTimeRoutines"]],
-                ["agent-a-once-a", "agent-a-once-z"],
-            )
+            self.assertEqual([r["active"] for r in meta_a["routines"]], [True, False])
+            self.assertNotIn("oneTimeRoutines", meta_a)
             self.assertEqual(meta_a["routines"][0]["limitPolicy"], "wait")
             self.assertEqual(meta_a["routines"][0]["missedPolicy"], "skip")
             self.assertEqual(meta_a["routines"][0]["runIn"], "chat")
@@ -704,6 +682,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertEqual([c["key"] for c in channels], ["ch-alpha", "ch-zeta"])
             self.assertEqual(channels[1]["members"], ["agent-b", "agent-a"])
             self.assertEqual([r["key"] for r in channels[1]["routines"]], ["cr-a", "cr-z"])
+            self.assertEqual([r["active"] for r in channels[1]["routines"]], [False, True])
             self.assertNotIn("pinned", channels[1])
             self.assertNotIn("oneTimeRoutines", channels[1])
 
@@ -757,13 +736,22 @@ class FormatCliAndPropertyTests(unittest.TestCase):
 
             meta_b["routines"].append(
                 {
-                    "key": "agent-b-misplaced-once",
-                    "name": "Misplaced Once",
-                    "instruction": "Move to oneTimeRoutines",
+                    "key": "agent-b-disallowed-once",
+                    "name": "Disallowed Once",
+                    "instruction": "Reject once routine",
                     "timezone": "UTC",
-                    "schedule": {"kind": "once", "at": "2026-12-22T09:00:00Z"},
+                    "schedule": {"kind": "once", "date": "2026-12-22", "time": "09:00"},
                 }
             )
+            (cfg_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).write_text(
+                json.dumps(meta_b),
+                encoding="utf-8",
+            )
+            with self.assertRaises(PlanError) as once_ctx:
+                format_openbot(config_dir=cfg_dir)
+            self.assertIn("one-time routines", str(once_ctx.exception))
+
+            meta_b["routines"] = [r for r in meta_b["routines"] if r["key"] != "agent-b-disallowed-once"]
             (cfg_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).write_text(
                 json.dumps(meta_b),
                 encoding="utf-8",
@@ -782,10 +770,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                 (cfg_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
             )
             self.assertEqual([r["key"] for r in meta_b_after["routines"]], ["agent-b-a", "agent-b-z"])
-            self.assertEqual(
-                [r["key"] for r in meta_b_after["oneTimeRoutines"]],
-                ["agent-b-misplaced-once"],
-            )
+            self.assertNotIn("oneTimeRoutines", meta_b_after)
             settings_after = json.loads((cfg_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 [(p["agentKey"], p["nodeKey"]) for p in settings_after["routineFlowPositions"]],
@@ -979,22 +964,6 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                         }
                         for rk in r_keys
                     ]
-                    once_keys = [f"{a_key}-o2", f"{a_key}-o1"] if rng.random() < 0.5 else []
-                    rng.shuffle(once_keys)
-                    one_time = [
-                        {
-                            "key": ok,
-                            "name": f"Once {ok}",
-                            "instruction": "Once",
-                            "active": True,
-                            "timezone": "UTC",
-                            "schedule": {"kind": "once", "at": "2026-12-30T09:00:00Z"},
-                            "limitPolicy": "wait",
-                            "missedPolicy": "skip",
-                            "runIn": "chat",
-                        }
-                        for ok in once_keys
-                    ]
 
                     prefs: dict[str, Any] = {
                         "access": rng.choice(("full", "restricted")),
@@ -1038,10 +1007,6 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                         "routines": routines,
                         "preferences": prefs,
                     }
-                    if one_time:
-                        agent_meta["oneTimeRoutines"] = one_time
-                    elif rng.random() < 0.5:
-                        agent_meta["oneTimeRoutines"] = []
 
                     a_dir = agents_root / a_key
                     a_dir.mkdir(parents=True, exist_ok=True)
@@ -1067,7 +1032,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "key": rk,
                             "name": rk,
                             "instruction": "Channel routine",
-                            "active": True,
+                            "active": rng.choice((True, False)),
                             "timezone": "UTC",
                             "schedule": {"kind": "daily", "time": "10:00"},
                             "limitPolicy": "wait",
@@ -1075,22 +1040,6 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                         }
                         for rk in c_rkeys
                     ]
-                    c_once = (
-                        [
-                            {
-                                "key": f"{ck}-o1",
-                                "name": "Once",
-                                "instruction": "Once",
-                                "active": True,
-                                "timezone": "UTC",
-                                "schedule": {"kind": "once", "at": "2026-12-30T10:00:00Z"},
-                                "limitPolicy": "wait",
-                                "missedPolicy": "skip",
-                            }
-                        ]
-                        if rng.random() < 0.4
-                        else []
-                    )
                     ch_obj: dict[str, Any] = {
                         "key": ck,
                         "name": f"room-{ck}",
@@ -1105,8 +1054,6 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                     }
                     if rng.random() < 0.5:
                         ch_obj["pinned"] = rng.choice((True, False))
-                    if c_once:
-                        ch_obj["oneTimeRoutines"] = c_once
                     channels_out.append(ch_obj)
 
                 active_wfs = rng.sample(all_wf_titles, rng.randint(0, len(all_wf_titles)))

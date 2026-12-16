@@ -1257,3 +1257,117 @@ class PlanTests(unittest.TestCase):
                     )
                     for item in expected_substrings:
                         self.assertIn(f"  - {item}", rendered_error)
+
+    def test_plan_and_fmt_reject_one_time_routines_and_ignore_local_once_drift(self) -> None:
+        password = "plan-once-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-local-once', 'agent-a', 'Local Once', 'Remind', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-local-once', 'r-local-once', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"09:00\"}', '2026-12-20T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-local-once', 'r-local-once', 'agent-a', 'agent-b', 'once link', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-local-once', 42.0, 24.0, '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-local-once', 'ch-1', 'Channel Local Once', 'Once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-local-once', 'cr-local-once', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"10:00\"}', '2026-12-20T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET active = 0 WHERE routine_id = 'r-local-once'")
+            conn.execute("UPDATE projection_channel_routines SET active = 0 WHERE routine_id = 'cr-local-once'")
+            conn.commit()
+            conn.close()
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["oneTimeRoutines"] = [
+                {
+                    "key": "a-once-key",
+                    "name": "Once",
+                    "instruction": "Once",
+                    "active": True,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "once", "date": "2026-12-20", "time": "09:00"},
+                }
+            ]
+            meta_a["routines"].append(
+                {
+                    "key": "a-inline-once",
+                    "name": "Inline Once",
+                    "instruction": "Once",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "once", "date": "2026-12-21", "time": "09:00"},
+                }
+            )
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            channels_path = cfg_dir / "channels.json"
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            channels[0]["oneTimeRoutines"] = []
+            channels[0]["routines"].append(
+                {
+                    "key": "ch-inline-once",
+                    "name": "Channel Inline Once",
+                    "instruction": "Once",
+                    "active": True,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "once", "date": "2026-12-22", "time": "10:00"},
+                }
+            )
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(PlanError) as ctx:
+                load_desired_state(cfg_dir)
+            self.assertEqual(len(ctx.exception.errors), 4)
+            joined = "\n".join(ctx.exception.errors)
+            self.assertIn("agents/agent-a/metadata.json.routines[1].schedule.kind: one-time routines ('once') are not supported", joined)
+            self.assertIn("agents/agent-a/metadata.json.oneTimeRoutines: one-time routines are not supported", joined)
+            self.assertIn("channels.json[0].routines[1].schedule.kind: one-time routines ('once') are not supported", joined)
+            self.assertIn("channels.json[0].oneTimeRoutines: one-time routines are not supported", joined)
+
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("one-time routines", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("one-time routines", plan_res.stderr)

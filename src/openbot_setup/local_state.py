@@ -22,6 +22,7 @@ from .constants import (
     MAX_AGENT_INSTRUCTIONS_CHARS,
     MAX_CHANNELS,
     MAX_WORKFLOWS,
+    ONE_TIME_ROUTINE_SCHEDULE_KIND,
     RESERVED_MCP_SERVER_NAMES,
     SIDEBAR_MAX_FOLDER_DEPTH,
     SIDEBAR_PIN_LIMIT,
@@ -188,14 +189,6 @@ def normalize_agent_for_plan(
         ),
         key=lambda r: r["key"],
     )
-    one_time = sorted(
-        (
-            normalize_routine(r, is_agent=True)
-            for r in agent.get("oneTimeRoutines", [])
-            if isinstance(r, dict)
-        ),
-        key=lambda r: r["key"],
-    )
 
     normalized: dict[str, Any] = {
         "name": unicodedata.normalize("NFC", str(agent.get("name", ""))),
@@ -231,7 +224,6 @@ def normalize_agent_for_plan(
     if instructions:
         normalized["instructions"] = instructions
     normalized["routines"] = routines
-    normalized["oneTimeRoutines"] = one_time
     normalized["preferences"] = normalized_prefs
     return normalized
 
@@ -245,14 +237,6 @@ def normalize_channel_for_plan(channel: dict[str, Any]) -> dict[str, Any]:
         ),
         key=lambda r: r["key"],
     )
-    one_time = sorted(
-        (
-            normalize_routine(r, is_agent=False)
-            for r in channel.get("oneTimeRoutines", [])
-            if isinstance(r, dict)
-        ),
-        key=lambda r: r["key"],
-    )
     normalized: dict[str, Any] = {
         "name": unicodedata.normalize("NFC", str(channel.get("name", ""))),
         "title": str(channel.get("title", "")),
@@ -261,7 +245,6 @@ def normalize_channel_for_plan(channel: dict[str, Any]) -> dict[str, Any]:
         "lead": channel.get("lead"),
         "archived": bool(channel.get("archived", False)),
         "routines": routines,
-        "oneTimeRoutines": one_time,
     }
     if "isolated" in channel and channel["isolated"] is not None:
         normalized["isolated"] = channel["isolated"]
@@ -607,7 +590,16 @@ def _validate_routines(
         _check_nonempty_nfc_str(entry.get("timezone"), f"{entry_label}.timezone", errors)
         schedule = _check_dict(entry.get("schedule"), f"{entry_label}.schedule", errors)
         if schedule is not None:
-            _check_nonempty_nfc_str(schedule.get("kind"), f"{entry_label}.schedule.kind", errors)
+            schedule_kind = _check_nonempty_nfc_str(
+                schedule.get("kind"),
+                f"{entry_label}.schedule.kind",
+                errors,
+            )
+            if schedule_kind == ONE_TIME_ROUTINE_SCHEDULE_KIND:
+                errors.append(
+                    f"{entry_label}.schedule.kind: one-time routines ('{ONE_TIME_ROUTINE_SCHEDULE_KIND}') "
+                    "are not supported; only recurring routines are managed by openbot-setup"
+                )
         if "limitPolicy" in entry and entry["limitPolicy"] not in {"wait", "skip"}:
             errors.append(f"{entry_label}.limitPolicy: unsupported value")
         if "missedPolicy" in entry and entry["missedPolicy"] not in {"skip", "run-once"}:
@@ -748,12 +740,9 @@ def _load_agents(
             is_agent=True,
         )
         if "oneTimeRoutines" in agent:
-            _validate_routines(
-                agent["oneTimeRoutines"],
-                f"{label}.oneTimeRoutines",
-                agent_routine_keys,
-                errors,
-                is_agent=True,
+            errors.append(
+                f"{label}.oneTimeRoutines: one-time routines are not supported; "
+                "remove 'oneTimeRoutines' or re-run 'openbot-setup export'"
             )
         prefs = _check_dict(agent.get("preferences", {}), f"{label}.preferences", errors)
         if prefs is not None:
@@ -834,12 +823,9 @@ def _load_channels(
             is_agent=False,
         )
         if "oneTimeRoutines" in channel:
-            _validate_routines(
-                channel["oneTimeRoutines"],
-                f"{label}.oneTimeRoutines",
-                channel_routine_keys,
-                errors,
-                is_agent=False,
+            errors.append(
+                f"{label}.oneTimeRoutines: one-time routines are not supported; "
+                "remove 'oneTimeRoutines' or re-run 'openbot-setup export'"
             )
         if "pinned" in channel:
             _check_bool(channel["pinned"], f"{label}.pinned", errors)

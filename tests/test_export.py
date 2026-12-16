@@ -829,3 +829,97 @@ class ExportCliTests(unittest.TestCase):
             self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, {b.remote_id for b in bindings})
             plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan.operations, ())
+
+    def test_export_excludes_one_time_routines_and_keeps_disabled_recurring(self) -> None:
+        password = "once-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-paused', 'agent-a', 'Paused Weekly', 'Run weekly', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-paused', 'r-paused', '{\"kind\":\"weekly\",\"weekday\":1,\"time\":\"09:00\"}', '2026-12-07T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-once-pending', 'agent-a', 'Once Pending', 'Remind', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-once-pending', 'r-once-pending', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"09:00\"}', '2026-12-20T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-once-done', 'agent-a', 'Once Done', 'Done', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T09:00:00Z', 1, 'wait', 'run-once', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-once-done', 'r-once-done', '{\"kind\":\"once\",\"date\":\"2026-12-06\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T09:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-once', 'r-once-pending', 'agent-a', 'agent-b', 'once handoff', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-once-pending', 88.0, 99.0, '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-paused', 'ch-1', 'Channel Paused', 'Check weekly', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-paused', 'cr-paused', '{\"kind\":\"weekly\",\"weekday\":3,\"time\":\"11:00\"}', '2026-12-09T11:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-once-pending', 'ch-1', 'Channel Once Pending', 'Once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-once-pending', 'cr-once-pending', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"11:00\"}', '2026-12-20T11:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-once-done', 'ch-1', 'Channel Once Done', 'Done', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T11:00:00Z', 1, 'wait', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-once-done', 'cr-once-done', '{\"kind\":\"once\",\"date\":\"2026-12-06\",\"time\":\"11:00\"}', '2026-12-06T11:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T11:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            out_dir = root / "repo-export"
+            res = self._run_cli(
+                [
+                    "export",
+                    "--output",
+                    str(out_dir),
+                    "--openbot-dir",
+                    str(data_dir),
+                    "--vault-key",
+                    password,
+                ],
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            meta_a = json.loads((out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(
+                [(r["key"], r["active"]) for r in meta_a["routines"]],
+                [("r-daily", True), ("r-paused", False)],
+            )
+            self.assertNotIn("oneTimeRoutines", meta_a)
+
+            channels = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [(r["key"], r["active"]) for r in channels[0]["routines"]],
+                [("cr-1", True), ("cr-paused", False)],
+            )
+            self.assertNotIn("oneTimeRoutines", channels[0])
+
+            settings = json.loads((out_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual([f["routineKey"] for f in settings["routineFlows"]], ["r-daily"])
+            self.assertNotIn(
+                "routine:r-once-pending",
+                [p["nodeKey"] for p in settings.get("routineFlowPositions", [])],
+            )
+
+            plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan.operations, ())

@@ -502,14 +502,14 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         )
 
     def test_snapshot_sorts_unordered_collections_ascending_and_pairs_ids(self) -> None:
-        def _routine(key: str, *, once: bool = False) -> dict[str, Any]:
+        def _routine(key: str, *, once: bool = False, active: bool = True) -> dict[str, Any]:
             return {
                 "key": key,
                 "name": key,
                 "instruction": "Run",
-                "active": True,
+                "active": active,
                 "timezone": "UTC",
-                "schedule": {"kind": "once", "at": "2026-12-10T09:00:00Z"} if once else {"kind": "daily", "time": "09:00"},
+                "schedule": {"kind": "once", "date": "2026-12-10", "time": "09:00"} if once else {"kind": "daily", "time": "09:00"},
             }
 
         db = OpenBotDatabaseSnapshot(
@@ -520,10 +520,10 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             ),
             agent_routines={
                 "agent-1": [
-                    _routine("r-z"),
-                    _routine("o-z", once=True),
-                    _routine("r-a"),
-                    _routine("o-a", once=True),
+                    _routine("r-z", active=False),
+                    _routine("o-z", once=True, active=True),
+                    _routine("r-a", active=True),
+                    _routine("o-a", once=True, active=False),
                 ]
             },
             channels=(
@@ -542,19 +542,21 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             ),
             channel_routines={
                 "ch-a-id": [
-                    _routine("cr-z"),
-                    _routine("co-z", once=True),
-                    _routine("cr-a"),
-                    _routine("co-a", once=True),
+                    _routine("cr-z", active=False),
+                    _routine("co-z", once=True, active=True),
+                    _routine("cr-a", active=True),
+                    _routine("co-a", once=True, active=False),
                 ]
             },
             mcp_servers=(),
             routine_flow_links=(
+                {"id": "l3", "routineId": "o-z", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "once"},
                 {"id": "l2", "routineId": "r-z", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "2"},
                 {"id": "l1", "routineId": "r-a", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "1"},
             ),
             routine_flow_positions={
                 "agent-1": [
+                    {"nodeKey": "routine:o-z", "x": 30.0, "y": 30.0},
                     {"nodeKey": "routine:r-z", "x": 20.0, "y": 20.0},
                     {"nodeKey": "agent:agent-2", "x": 10.0, "y": 10.0},
                 ],
@@ -570,13 +572,15 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         )
         snap = build_export_snapshot(db, _empty_files_snapshot())
         self.assertEqual([r["key"] for r in snap.agents[0]["routines"]], ["r-a", "r-z"])
-        self.assertEqual([r["key"] for r in snap.agents[0]["oneTimeRoutines"]], ["o-a", "o-z"])
+        self.assertEqual([r["active"] for r in snap.agents[0]["routines"]], [True, False])
+        self.assertNotIn("oneTimeRoutines", snap.agents[0])
         self.assertEqual([c["key"] for c in snap.channels], ["ch-a-id", "ch-z-id"])
         self.assertEqual(snap.channel_ids, ("ch-a-id", "ch-z-id"))
         self.assertEqual(snap.channels[0]["members"], ["alpha", "beta"])
         self.assertEqual(snap.channels[1]["members"], ["beta", "alpha"])
         self.assertEqual([r["key"] for r in snap.channels[0]["routines"]], ["cr-a", "cr-z"])
-        self.assertEqual([r["key"] for r in snap.channels[0]["oneTimeRoutines"]], ["co-a", "co-z"])
+        self.assertEqual([r["active"] for r in snap.channels[0]["routines"]], [True, False])
+        self.assertNotIn("oneTimeRoutines", snap.channels[0])
         self.assertEqual([w["title"] for w in snap.workflows], ["Alpha WF", "Zeta WF"])
         self.assertEqual(snap.workflow_ids, ("wf-a", "wf-z"))
         self.assertEqual([f["routineKey"] for f in snap.settings["routineFlows"]], ["r-a", "r-z"])

@@ -16,7 +16,7 @@ from .constants import (
     MAX_WORKFLOWS,
     RESERVED_AGENT_IDS,
 )
-from .domain import ResourceBinding, is_valid_agent_key
+from .domain import ResourceBinding, is_one_time_schedule, is_valid_agent_key
 from .errors import ExportError, OpenBotSetupError
 from .formatting import (
     canonical_agent_metadata,
@@ -303,8 +303,12 @@ def _build_agents(
             for slug, source_dir in cached_dirs.items():
                 cached_skills.append((key, slug, source_dir))
             skills = sorted(managed_refs)
-        all_routines = db.agent_routines.get(agent_id, [])
-        for routine in all_routines:
+        recurring_routines = [
+            routine
+            for routine in db.agent_routines.get(agent_id, [])
+            if not is_one_time_schedule(routine.get("schedule"))
+        ]
+        for routine in recurring_routines:
             routine_keys.add(str(routine["key"]))
         mcp_servers = _agent_mcp_servers(agent_id, db, files)
         prefs = _agent_preferences(agent, files)
@@ -313,8 +317,7 @@ def _build_agents(
                 **agent,
                 "skills": skills,
                 "mcpServers": mcp_servers,
-                "routines": all_routines,
-                "oneTimeRoutines": [],
+                "routines": recurring_routines,
                 "preferences": prefs,
             }
         )
@@ -388,7 +391,11 @@ def _build_channels(
         channel_keys[channel_id] = key
         lead_id = channel.get("leadAgentId")
         lead = agent_keys.get(lead_id) if isinstance(lead_id, str) else None
-        all_routines = db.channel_routines.get(channel_id, [])
+        recurring_routines = [
+            routine
+            for routine in db.channel_routines.get(channel_id, [])
+            if not is_one_time_schedule(routine.get("schedule"))
+        ]
         channel_input: dict[str, Any] = {
             "key": key,
             "name": channel.get("name", ""),
@@ -397,8 +404,7 @@ def _build_channels(
             "members": members,
             "lead": lead,
             "archived": bool(channel.get("archived", False)),
-            "routines": all_routines,
-            "oneTimeRoutines": [],
+            "routines": recurring_routines,
         }
         if "isolated" in channel and channel["isolated"] is not None:
             channel_input["isolated"] = channel["isolated"]
