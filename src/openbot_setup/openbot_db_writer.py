@@ -13,7 +13,7 @@ from typing import Any
 
 from .constants import RESERVED_AGENT_IDS, RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
 from .context import default_agents_root
-from .domain import DesiredState, Plan
+from .domain import DesiredState, Plan, is_one_time_schedule
 from .errors import ApplyError
 from .filesystem import apply_ownership, ensure_directory, is_regular_file, read_json_file
 
@@ -76,6 +76,18 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
 
 def _placeholders(count: int) -> str:
     return ", ".join("?" for _ in range(count))
+
+
+def _decode_trigger_schedule(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        raise ApplyError(f"{label}: expected JSON string")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ApplyError(f"{label}: invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ApplyError(f"{label}: expected JSON object")
+    return parsed
 
 
 def _apply_desired_agent_fields(
@@ -294,119 +306,143 @@ def _sync_agent_routines(
     agent_ids: dict[str, str],
     sequence: int,
     now_iso: str,
-) -> None:
-    if "projection_agent_routines" not in tables or "projection_routine_triggers" not in tables:
-        return
+) -> set[str]:
+    if "projection_agent_routines" not in tables:
+        return set()
+    existing_routines = {
+        str(row[0]): str(row[1])
+        for row in conn.execute("SELECT routine_id, agent_id FROM projection_agent_routines").fetchall()
+    }
+    if "projection_routine_triggers" not in tables:
+        return set(existing_routines)
     routine_cols = _table_columns(conn, "projection_agent_routines")
     trigger_cols = _table_columns(conn, "projection_routine_triggers")
 
-    existing_triggers = {
-        str(row[0]): (str(row[1]), str(row[2]))
-        for row in conn.execute(
-            "SELECT routine_id, trigger_id, next_run_at FROM projection_routine_triggers"
-        ).fetchall()
-    }
-    scheduled_by_agent: dict[str, set[str]] = {}
+    existing_triggers: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for row in conn.execute(
-        """
-        SELECT r.routine_id, r.agent_id
-        FROM projection_agent_routines AS r
-        INNER JOIN projection_routine_triggers AS t ON t.routine_id = r.routine_id
-        """
+        "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_routine_triggers"
     ).fetchall():
-        scheduled_by_agent.setdefault(str(row[1]), set()).add(str(row[0]))
+        rid = str(row[0])
+        schedule = _decode_trigger_schedule(
+            row[3],
+            f"projection_routine_triggers[{rid}].schedule_json",
+        )
+        existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+
+    managed_existing_ids: set[str] = set()
+    unmanaged_routine_ids: set[str] = set()
+    for rid, owner_agent_id in existing_routines.items():
+        trigger = existing_triggers.get(rid)
+        if (
+            owner_agent_id in RESERVED_AGENT_IDS
+            or trigger is None
+            or is_one_time_schedule(trigger[2])
+        ):
+            unmanaged_routine_ids.add(rid)
+        else:
+            managed_existing_ids.add(rid)
 
     existing_created: dict[str, str] = {}
     if "created_at" in routine_cols:
         for row in conn.execute("SELECT routine_id, created_at FROM projection_agent_routines").fetchall():
             existing_created[str(row[0])] = str(row[1])
 
+    desired_pairs: list[tuple[str, dict[str, Any]]] = []
+    desired_ids: set[str] = set()
     for desired_agent in desired_agents:
         agent_id = agent_ids[str(desired_agent["key"])]
-        desired_routines = sorted(
-            (
-                *desired_agent.get("routines", []),
-                *desired_agent.get("oneTimeRoutines", []),
-            ),
-            key=lambda r: str(r["key"]),
-        )
-        desired_ids = {str(r["key"]) for r in desired_routines}
-        for stale_id in scheduled_by_agent.get(agent_id, set()) - desired_ids:
-            conn.execute("DELETE FROM projection_agent_routines WHERE routine_id = ?", (stale_id,))
-
-        for r in desired_routines:
+        for r in sorted(desired_agent.get("routines", []), key=lambda item: str(item["key"])):
             routine_id = str(r["key"])
-            created_at = existing_created.get(routine_id, now_iso)
-            cols = [
-                "routine_id",
-                "agent_id",
-                "name",
-                "instruction",
-                "active",
-                "timezone",
-                "created_at",
-                "updated_at",
-                "limit_policy",
-                "missed_policy",
-                "run_in",
-            ]
-            vals: list[Any] = [
-                routine_id,
-                agent_id,
-                str(r.get("name", "")),
-                str(r.get("instruction", "")),
-                1 if r.get("active", True) else 0,
-                str(r.get("timezone", "UTC")),
-                created_at,
-                now_iso,
-                str(r.get("limitPolicy", "wait")),
-                str(r.get("missedPolicy", "skip")),
-                str(r.get("runIn", "chat")),
-            ]
-            if "last_event_sequence" in routine_cols:
-                cols.append("last_event_sequence")
-                vals.append(sequence)
-            update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
-            assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
-            conn.execute(
-                f"""
-                INSERT INTO projection_agent_routines ({", ".join(cols)})
-                VALUES ({_placeholders(len(cols))})
-                ON CONFLICT(routine_id) DO UPDATE SET {assignments}
-                """,
-                vals,
-            )
+            if is_one_time_schedule(r.get("schedule")):
+                raise ApplyError(
+                    f"agent routine {routine_id!r}: one-time routines are not managed by openbot-setup"
+                )
+            if routine_id in unmanaged_routine_ids:
+                raise ApplyError(
+                    f"agent routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                )
+            desired_ids.add(routine_id)
+            desired_pairs.append((agent_id, r))
 
-            trigger_id, next_run_at = existing_triggers.get(
-                routine_id,
-                (str(uuid.uuid4()), now_iso),
-            )
-            t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
-            t_vals: list[Any] = [
-                trigger_id,
-                routine_id,
-                json.dumps(r.get("schedule", {}), ensure_ascii=False),
-                next_run_at,
-            ]
-            if "created_at" in trigger_cols:
-                t_cols.append("created_at")
-                t_vals.append(created_at)
-            if "updated_at" in trigger_cols:
-                t_cols.append("updated_at")
-                t_vals.append(now_iso)
-            if "last_event_sequence" in trigger_cols:
-                t_cols.append("last_event_sequence")
-                t_vals.append(sequence)
-            t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
-            t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
-            conn.execute(
-                f"""
-                INSERT INTO projection_routine_triggers ({", ".join(t_cols)})
-                VALUES ({_placeholders(len(t_cols))})
-                ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
-                """,
-                t_vals,
-            )
+    for stale_id in sorted(managed_existing_ids - desired_ids):
+        conn.execute("DELETE FROM projection_agent_routines WHERE routine_id = ?", (stale_id,))
+
+    for agent_id, r in desired_pairs:
+        routine_id = str(r["key"])
+        created_at = existing_created.get(routine_id, now_iso)
+        cols = [
+            "routine_id",
+            "agent_id",
+            "name",
+            "instruction",
+            "active",
+            "timezone",
+            "created_at",
+            "updated_at",
+            "limit_policy",
+            "missed_policy",
+            "run_in",
+        ]
+        vals: list[Any] = [
+            routine_id,
+            agent_id,
+            str(r.get("name", "")),
+            str(r.get("instruction", "")),
+            1 if r.get("active", True) else 0,
+            str(r.get("timezone", "UTC")),
+            created_at,
+            now_iso,
+            str(r.get("limitPolicy", "wait")),
+            str(r.get("missedPolicy", "skip")),
+            str(r.get("runIn", "chat")),
+        ]
+        if "last_event_sequence" in routine_cols:
+            cols.append("last_event_sequence")
+            vals.append(sequence)
+        update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
+        assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+        conn.execute(
+            f"""
+            INSERT INTO projection_agent_routines ({", ".join(cols)})
+            VALUES ({_placeholders(len(cols))})
+            ON CONFLICT(routine_id) DO UPDATE SET {assignments}
+            """,
+            vals,
+        )
+
+        existing_trigger = existing_triggers.get(routine_id)
+        if existing_trigger is not None:
+            trigger_id, next_run_at = existing_trigger[0], existing_trigger[1]
+        else:
+            trigger_id, next_run_at = str(uuid.uuid4()), now_iso
+        t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
+        t_vals: list[Any] = [
+            trigger_id,
+            routine_id,
+            json.dumps(r.get("schedule", {}), ensure_ascii=False),
+            next_run_at,
+        ]
+        if "created_at" in trigger_cols:
+            t_cols.append("created_at")
+            t_vals.append(created_at)
+        if "updated_at" in trigger_cols:
+            t_cols.append("updated_at")
+            t_vals.append(now_iso)
+        if "last_event_sequence" in trigger_cols:
+            t_cols.append("last_event_sequence")
+            t_vals.append(sequence)
+        t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
+        t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
+        conn.execute(
+            f"""
+            INSERT INTO projection_routine_triggers ({", ".join(t_cols)})
+            VALUES ({_placeholders(len(t_cols))})
+            ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
+            """,
+            t_vals,
+        )
+
+    return unmanaged_routine_ids
 
 
 def _delete_removed_channels(
@@ -498,114 +534,128 @@ def _sync_channels_and_routines(
 
     routine_cols = _table_columns(conn, "projection_channel_routines")
     trigger_cols = _table_columns(conn, "projection_channel_routine_triggers")
-    existing_triggers = {
-        str(row[0]): (str(row[1]), str(row[2]))
-        for row in conn.execute(
-            "SELECT routine_id, trigger_id, next_run_at FROM projection_channel_routine_triggers"
-        ).fetchall()
+    existing_routines = {
+        str(row[0])
+        for row in conn.execute("SELECT routine_id FROM projection_channel_routines").fetchall()
     }
-    scheduled_by_channel: dict[str, set[str]] = {}
+    existing_triggers: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for row in conn.execute(
-        """
-        SELECT r.routine_id, r.channel_id
-        FROM projection_channel_routines AS r
-        INNER JOIN projection_channel_routine_triggers AS t ON t.routine_id = r.routine_id
-        """
+        "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_channel_routine_triggers"
     ).fetchall():
-        scheduled_by_channel.setdefault(str(row[1]), set()).add(str(row[0]))
+        rid = str(row[0])
+        schedule = _decode_trigger_schedule(
+            row[3],
+            f"projection_channel_routine_triggers[{rid}].schedule_json",
+        )
+        existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+
+    managed_existing_ids = {
+        rid
+        for rid in existing_routines
+        if rid in existing_triggers and not is_one_time_schedule(existing_triggers[rid][2])
+    }
+    unmanaged_routine_ids = existing_routines - managed_existing_ids
 
     existing_created: dict[str, str] = {}
     if "created_at" in routine_cols:
         for row in conn.execute("SELECT routine_id, created_at FROM projection_channel_routines").fetchall():
             existing_created[str(row[0])] = str(row[1])
 
+    desired_pairs: list[tuple[str, dict[str, Any]]] = []
+    desired_ids: set[str] = set()
     for desired_channel in sorted(desired_channels, key=lambda c: str(c["key"])):
         channel_id = channel_ids[str(desired_channel["key"])]
-        desired_routines = sorted(
-            (
-                *desired_channel.get("routines", []),
-                *desired_channel.get("oneTimeRoutines", []),
-            ),
-            key=lambda r: str(r["key"]),
-        )
-        desired_ids = {str(r["key"]) for r in desired_routines}
-        for stale_id in scheduled_by_channel.get(channel_id, set()) - desired_ids:
-            conn.execute(
-                "DELETE FROM projection_channel_routines WHERE routine_id = ?",
-                (stale_id,),
-            )
-
-        for r in desired_routines:
+        for r in sorted(desired_channel.get("routines", []), key=lambda item: str(item["key"])):
             routine_id = str(r["key"])
-            created_at = existing_created.get(routine_id, now_iso)
-            cols = [
-                "routine_id",
-                "channel_id",
-                "name",
-                "instruction",
-                "active",
-                "timezone",
-                "created_at",
-                "updated_at",
-                "limit_policy",
-                "missed_policy",
-            ]
-            vals: list[Any] = [
-                routine_id,
-                channel_id,
-                str(r.get("name", "")),
-                str(r.get("instruction", "")),
-                1 if r.get("active", True) else 0,
-                str(r.get("timezone", "UTC")),
-                created_at,
-                now_iso,
-                str(r.get("limitPolicy", "wait")),
-                str(r.get("missedPolicy", "skip")),
-            ]
-            if "last_event_sequence" in routine_cols:
-                cols.append("last_event_sequence")
-                vals.append(sequence)
-            update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
-            assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
-            conn.execute(
-                f"""
-                INSERT INTO projection_channel_routines ({", ".join(cols)})
-                VALUES ({_placeholders(len(cols))})
-                ON CONFLICT(routine_id) DO UPDATE SET {assignments}
-                """,
-                vals,
-            )
+            if is_one_time_schedule(r.get("schedule")):
+                raise ApplyError(
+                    f"channel routine {routine_id!r}: one-time routines are not managed by openbot-setup"
+                )
+            if routine_id in unmanaged_routine_ids:
+                raise ApplyError(
+                    f"channel routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                )
+            desired_ids.add(routine_id)
+            desired_pairs.append((channel_id, r))
 
-            trigger_id, next_run_at = existing_triggers.get(
-                routine_id,
-                (str(uuid.uuid4()), now_iso),
-            )
-            t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
-            t_vals: list[Any] = [
-                trigger_id,
-                routine_id,
-                json.dumps(r.get("schedule", {}), ensure_ascii=False),
-                next_run_at,
-            ]
-            if "created_at" in trigger_cols:
-                t_cols.append("created_at")
-                t_vals.append(created_at)
-            if "updated_at" in trigger_cols:
-                t_cols.append("updated_at")
-                t_vals.append(now_iso)
-            if "last_event_sequence" in trigger_cols:
-                t_cols.append("last_event_sequence")
-                t_vals.append(sequence)
-            t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
-            t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
-            conn.execute(
-                f"""
-                INSERT INTO projection_channel_routine_triggers ({", ".join(t_cols)})
-                VALUES ({_placeholders(len(t_cols))})
-                ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
-                """,
-                t_vals,
-            )
+    for stale_id in sorted(managed_existing_ids - desired_ids):
+        conn.execute(
+            "DELETE FROM projection_channel_routines WHERE routine_id = ?",
+            (stale_id,),
+        )
+
+    for channel_id, r in desired_pairs:
+        routine_id = str(r["key"])
+        created_at = existing_created.get(routine_id, now_iso)
+        cols = [
+            "routine_id",
+            "channel_id",
+            "name",
+            "instruction",
+            "active",
+            "timezone",
+            "created_at",
+            "updated_at",
+            "limit_policy",
+            "missed_policy",
+        ]
+        vals: list[Any] = [
+            routine_id,
+            channel_id,
+            str(r.get("name", "")),
+            str(r.get("instruction", "")),
+            1 if r.get("active", True) else 0,
+            str(r.get("timezone", "UTC")),
+            created_at,
+            now_iso,
+            str(r.get("limitPolicy", "wait")),
+            str(r.get("missedPolicy", "skip")),
+        ]
+        if "last_event_sequence" in routine_cols:
+            cols.append("last_event_sequence")
+            vals.append(sequence)
+        update_cols = [c for c in cols if c not in {"routine_id", "created_at"}]
+        assignments = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+        conn.execute(
+            f"""
+            INSERT INTO projection_channel_routines ({", ".join(cols)})
+            VALUES ({_placeholders(len(cols))})
+            ON CONFLICT(routine_id) DO UPDATE SET {assignments}
+            """,
+            vals,
+        )
+
+        existing_trigger = existing_triggers.get(routine_id)
+        if existing_trigger is not None:
+            trigger_id, next_run_at = existing_trigger[0], existing_trigger[1]
+        else:
+            trigger_id, next_run_at = str(uuid.uuid4()), now_iso
+        t_cols = ["trigger_id", "routine_id", "schedule_json", "next_run_at"]
+        t_vals: list[Any] = [
+            trigger_id,
+            routine_id,
+            json.dumps(r.get("schedule", {}), ensure_ascii=False),
+            next_run_at,
+        ]
+        if "created_at" in trigger_cols:
+            t_cols.append("created_at")
+            t_vals.append(created_at)
+        if "updated_at" in trigger_cols:
+            t_cols.append("updated_at")
+            t_vals.append(now_iso)
+        if "last_event_sequence" in trigger_cols:
+            t_cols.append("last_event_sequence")
+            t_vals.append(sequence)
+        t_update_cols = [c for c in t_cols if c not in {"trigger_id", "routine_id", "created_at"}]
+        t_assignments = ", ".join(f"{c} = excluded.{c}" for c in t_update_cols)
+        conn.execute(
+            f"""
+            INSERT INTO projection_channel_routine_triggers ({", ".join(t_cols)})
+            VALUES ({_placeholders(len(t_cols))})
+            ON CONFLICT(routine_id) DO UPDATE SET {t_assignments}
+            """,
+            t_vals,
+        )
 
 
 def _sync_mcp_servers(
@@ -688,10 +738,18 @@ def _sync_routine_flows(
     tables: set[str],
     settings: dict[str, Any],
     agent_ids: dict[str, str],
+    preserved_unmanaged_routine_ids: set[str],
     now_iso: str,
 ) -> None:
     if "routine_flow_links" in tables:
-        conn.execute("DELETE FROM routine_flow_links")
+        if preserved_unmanaged_routine_ids:
+            preserved_sorted = sorted(preserved_unmanaged_routine_ids)
+            conn.execute(
+                f"DELETE FROM routine_flow_links WHERE routine_id NOT IN ({_placeholders(len(preserved_sorted))})",
+                preserved_sorted,
+            )
+        else:
+            conn.execute("DELETE FROM routine_flow_links")
         for flow in sorted(
             settings.get("routineFlows", []),
             key=lambda f: (str(f["routineKey"]), str(f["fromAgentKey"]), str(f["toAgentKey"])),
@@ -713,7 +771,22 @@ def _sync_routine_flows(
             )
     if "routine_flow_positions" in tables:
         pos_cols = _table_columns(conn, "routine_flow_positions")
-        conn.execute("DELETE FROM routine_flow_positions")
+        existing_positions = conn.execute(
+            "SELECT canvas_agent_id, node_key FROM routine_flow_positions"
+        ).fetchall()
+        for row in existing_positions:
+            canvas_agent_id = str(row[0])
+            node_key = str(row[1])
+            if canvas_agent_id in RESERVED_AGENT_IDS:
+                continue
+            if node_key.startswith("agent:") and node_key[6:] in RESERVED_AGENT_IDS:
+                continue
+            if node_key.startswith("routine:") and node_key[8:] in preserved_unmanaged_routine_ids:
+                continue
+            conn.execute(
+                "DELETE FROM routine_flow_positions WHERE canvas_agent_id = ? AND node_key = ?",
+                (canvas_agent_id, node_key),
+            )
         for pos in sorted(
             settings.get("routineFlowPositions", []),
             key=lambda p: (str(p["agentKey"]), str(p["nodeKey"])),
@@ -1038,7 +1111,14 @@ def apply_database_changes(
                     (sort_order, reserved_id),
                 )
 
-        _sync_agent_routines(conn, tables, desired.agents, agent_ids, sequence, now_iso)
+        unmanaged_agent_routine_ids = _sync_agent_routines(
+            conn,
+            tables,
+            desired.agents,
+            agent_ids,
+            sequence,
+            now_iso,
+        )
         _sync_channels_and_routines(
             conn,
             tables,
@@ -1049,7 +1129,14 @@ def apply_database_changes(
             now_iso,
         )
         _sync_mcp_servers(conn, tables, desired.mcp, mcp_ids, now_iso)
-        _sync_routine_flows(conn, tables, desired.settings, agent_ids, now_iso)
+        _sync_routine_flows(
+            conn,
+            tables,
+            desired.settings,
+            agent_ids,
+            unmanaged_agent_routine_ids,
+            now_iso,
+        )
         _sync_workflows(
             conn,
             tables,

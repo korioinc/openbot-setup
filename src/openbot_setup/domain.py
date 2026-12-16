@@ -4,7 +4,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from .constants import MAX_AGENT_KEY_LENGTH
+from .constants import MAX_AGENT_KEY_LENGTH, ONE_TIME_ROUTINE_SCHEDULE_KIND
 
 
 def is_valid_agent_key(key: str) -> bool:
@@ -18,6 +18,10 @@ def is_valid_agent_key(key: str) -> bool:
         and "--" not in key
         and all(ch.isalnum() or ch == "-" for ch in key)
     )
+
+
+def is_one_time_schedule(schedule: Any) -> bool:
+    return isinstance(schedule, dict) and schedule.get("kind") == ONE_TIME_ROUTINE_SCHEDULE_KIND
 
 
 @dataclass(frozen=True)

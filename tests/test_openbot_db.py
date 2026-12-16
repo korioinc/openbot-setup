@@ -682,3 +682,60 @@ class OpenBotDatabaseTests(unittest.TestCase):
             snap = read_database_snapshot(db_path)
             self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, [a["id"] for a in snap.agents])
             self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, snap.agent_routines)
+
+    def test_read_database_snapshot_excludes_one_time_routines_and_keeps_disabled_recurring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "openbot.db"
+            create_fixture_db(db_path)
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-disabled', 'agent-a', 'Disabled Weekly', 'Run weekly', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-disabled', 'r-disabled', '{\"kind\":\"weekly\",\"weekday\":1,\"time\":\"09:00\"}', '2026-12-07T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-once-pending', 'agent-a', 'Pending Once', 'Remind once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-once-pending', 'r-once-pending', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"09:00\"}', '2026-12-20T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-once-done', 'agent-a', 'Completed Once', 'Done once', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T09:00:00Z', 1, 'wait', 'run-once', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-once-done', 'r-once-done', '{\"kind\":\"once\",\"date\":\"2026-12-06\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T09:00:00Z', 1)"
+            )
+
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-disabled', 'ch-1', 'Disabled Channel', 'Check weekly', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-disabled', 'cr-disabled', '{\"kind\":\"weekly\",\"weekday\":5,\"time\":\"16:00\"}', '2026-12-11T16:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-once-pending', 'ch-1', 'Channel Once Pending', 'Once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-once-pending', 'cr-once-pending', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"10:00\"}', '2026-12-20T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-once-done', 'ch-1', 'Channel Once Done', 'Done', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-06T10:00:00Z', 1, 'wait', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-once-done', 'cr-once-done', '{\"kind\":\"once\",\"date\":\"2026-12-06\",\"time\":\"10:00\"}', '2026-12-06T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T10:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            snap = read_database_snapshot(db_path)
+            self.assertEqual(
+                [(r["key"], r["active"]) for r in snap.agent_routines["agent-a"]],
+                [("r-daily", True), ("r-disabled", False)],
+            )
+            self.assertEqual(
+                [(r["key"], r["active"]) for r in snap.channel_routines["ch-1"]],
+                [("cr-1", True), ("cr-disabled", False)],
+            )

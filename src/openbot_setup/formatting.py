@@ -14,6 +14,7 @@ from .constants import (
     AGENT_METADATA_FILENAME,
 )
 from .context import current_repository_root
+from .domain import is_one_time_schedule
 from .errors import FormatError
 from .filesystem import is_regular_file, render_json_bytes, write_bytes_atomic
 from .local_state import (
@@ -69,33 +70,19 @@ def canonical_routine(routine: dict[str, Any], *, is_agent: bool) -> dict[str, A
     return entry
 
 
-def partition_canonical_routines(
+def canonical_routines(
     routines: Sequence[dict[str, Any]],
-    one_time_routines: Sequence[dict[str, Any]] = (),
     *,
     is_agent: bool,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    combined = [
-        *(r for r in routines if isinstance(r, dict)),
-        *(r for r in one_time_routines if isinstance(r, dict)),
-    ]
-    recurring = sorted(
+) -> list[dict[str, Any]]:
+    return sorted(
         (
             canonical_routine(r, is_agent=is_agent)
-            for r in combined
-            if r.get("schedule", {}).get("kind") != "once"
+            for r in routines
+            if isinstance(r, dict) and not is_one_time_schedule(r.get("schedule"))
         ),
         key=lambda r: str(r["key"]),
     )
-    once = sorted(
-        (
-            canonical_routine(r, is_agent=is_agent)
-            for r in combined
-            if r.get("schedule", {}).get("kind") == "once"
-        ),
-        key=lambda r: str(r["key"]),
-    )
-    return recurring, once
 
 
 def canonical_agent_preferences(prefs: dict[str, Any]) -> dict[str, Any]:
@@ -171,14 +158,7 @@ def canonical_agent_metadata(agent: dict[str, Any]) -> dict[str, Any]:
         }
     )
     entry["files"] = None
-    recurring, once = partition_canonical_routines(
-        agent.get("routines", []),
-        agent.get("oneTimeRoutines", []),
-        is_agent=True,
-    )
-    entry["routines"] = recurring
-    if once:
-        entry["oneTimeRoutines"] = once
+    entry["routines"] = canonical_routines(agent.get("routines", []), is_agent=True)
     raw_prefs = agent.get("preferences")
     entry["preferences"] = canonical_agent_preferences(
         raw_prefs if isinstance(raw_prefs, dict) else {}
@@ -206,14 +186,7 @@ def canonical_channel(channel: dict[str, Any]) -> dict[str, Any]:
     entry["archived"] = bool(channel.get("archived", False))
     if channel.get("pinned"):
         entry["pinned"] = True
-    recurring, once = partition_canonical_routines(
-        channel.get("routines", []),
-        channel.get("oneTimeRoutines", []),
-        is_agent=False,
-    )
-    entry["routines"] = recurring
-    if once:
-        entry["oneTimeRoutines"] = once
+    entry["routines"] = canonical_routines(channel.get("routines", []), is_agent=False)
     return entry
 
 

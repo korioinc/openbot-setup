@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .constants import RESERVED_AGENT_IDS
+from .domain import is_one_time_schedule
 from .errors import ExportError
 from .filesystem import is_regular_file
 
@@ -138,6 +139,8 @@ def read_agent_routines(
             row["schedule_json"],
             f"projection_routine_triggers[{routine_id}]",
         )
+        if is_one_time_schedule(schedule):
+            continue
         entry: dict[str, Any] = {
             "key": routine_id,
             "name": str(row["name"]),
@@ -209,6 +212,8 @@ def read_channel_routines(
             row["schedule_json"],
             f"projection_channel_routine_triggers[{routine_id}]",
         )
+        if is_one_time_schedule(schedule):
+            continue
         entry: dict[str, Any] = {
             "key": routine_id,
             "name": str(row["name"]),

@@ -115,8 +115,8 @@ By default, `export`, `fmt`, `plan`, and `apply` read and write configuration fi
 
 Managed files in the repository directory (see [example/](example/) for a sample layout):
 
-- `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md`
-- `channels.json` (supports optional `"pinned": true` for pinned sidebar channels)
+- `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md` (manages recurring routines only, including disabled ones; one-time `once` routines are excluded from `export`, rejected by `fmt`/`plan`/`apply`, and preserved untouched in OpenBot during `apply`)
+- `channels.json` (supports optional `"pinned": true` for pinned sidebar channels; manages recurring routines only under the same rule as agents)
 - `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
 - `server.json` (`contextCompactionSizes` stores per-provider overrides differing from OpenBot's `200000`-token default as `[{"provider", "tokens"}]`, accepting `100000`–`1000000`; legacy `claudeCompactWindow` is accepted and migrated by `fmt`)
 - `settings.json` (`sidebarSections` supports nested folders via `parent` plus `agentKeys` and `channelKeys`)
