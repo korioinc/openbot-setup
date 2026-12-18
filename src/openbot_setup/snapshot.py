@@ -16,7 +16,12 @@ from .constants import (
     MAX_WORKFLOWS,
     RESERVED_AGENT_IDS,
 )
-from .domain import ResourceBinding, is_one_time_schedule, is_valid_agent_key
+from .domain import (
+    ResourceBinding,
+    is_one_time_schedule,
+    is_valid_agent_key,
+    resolve_agent_runtime_defaults,
+)
 from .errors import ExportError, OpenBotSetupError
 from .formatting import (
     canonical_agent_metadata,
@@ -311,10 +316,11 @@ def _build_agents(
         for routine in recurring_routines:
             routine_keys.add(str(routine["key"]))
         mcp_servers = _agent_mcp_servers(agent_id, db, files)
-        prefs = _agent_preferences(agent, files)
+        effective_agent = resolve_agent_runtime_defaults(agent)
+        prefs = _agent_preferences(effective_agent, files)
         metadata = canonical_agent_metadata(
             {
-                **agent,
+                **effective_agent,
                 "skills": skills,
                 "mcpServers": mcp_servers,
                 "routines": recurring_routines,

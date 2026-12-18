@@ -13,7 +13,13 @@ from typing import Any
 
 from .constants import RESERVED_AGENT_IDS, RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
 from .context import default_agents_root
-from .domain import DesiredState, Plan, is_one_time_schedule
+from .domain import (
+    DesiredState,
+    Plan,
+    active_agent_runtime_override,
+    is_one_time_schedule,
+    resolve_agent_runtime_defaults,
+)
 from .errors import ApplyError
 from .filesystem import apply_ownership, ensure_directory, is_regular_file, read_json_file
 
@@ -97,6 +103,13 @@ def _apply_desired_agent_fields(
     workspace_path: str,
     now_iso: str,
 ) -> dict[str, Any]:
+    existing_provider = existing_agent.get("provider") if existing_agent is not None else None
+    active_override = (
+        active_agent_runtime_override(existing_agent) if existing_agent is not None else None
+    )
+    effective_existing = (
+        resolve_agent_runtime_defaults(existing_agent) if existing_agent is not None else None
+    )
     record = copy.deepcopy(existing_agent) if existing_agent is not None else {"id": agent_id}
     record["id"] = agent_id
     record["name"] = str(desired_agent.get("name", ""))
@@ -156,6 +169,38 @@ def _apply_desired_agent_fields(
         record["hiddenAt"] = record.get("hiddenAt") or now_iso
     else:
         record.pop("hiddenAt", None)
+
+    record.pop("usageLimitReturn", None)
+    record.pop("pendingRuntime", None)
+
+    if existing_agent is not None:
+        target_provider = record.get("provider")
+        if (
+            active_override is not None
+            and effective_existing is not None
+            and target_provider == effective_existing.get("provider")
+        ):
+            restored_account = effective_existing.get("providerAccountId")
+            if isinstance(restored_account, str) and restored_account.strip():
+                record["providerAccountId"] = restored_account
+            else:
+                record.pop("providerAccountId", None)
+            if target_provider != existing_provider and active_override[0] != "pendingRuntime":
+                record.pop("pinnedAccountId", None)
+            elif (
+                "pinnedAccountId" in record
+                and record["pinnedAccountId"] != (record.get("providerAccountId") or "default")
+            ):
+                record.pop("pinnedAccountId", None)
+        elif target_provider != existing_provider:
+            record.pop("providerAccountId", None)
+            record.pop("pinnedAccountId", None)
+        elif (
+            active_override is not None
+            and "pinnedAccountId" in record
+            and record["pinnedAccountId"] != (record.get("providerAccountId") or "default")
+        ):
+            record.pop("pinnedAccountId", None)
 
     if "threadId" not in record or (
         record["threadId"] is not None and not isinstance(record["threadId"], str)
