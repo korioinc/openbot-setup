@@ -4345,3 +4345,561 @@ class ApplyTests(unittest.TestCase):
                 )
                 self.assertTrue(all(r["schedule"]["kind"] != "once" for r in re_meta_a["routines"]))
                 self.assertTrue(all(r["schedule"]["kind"] != "once" for r in re_channels[0]["routines"]))
+
+    def test_apply_from_failed_over_export_sets_default_model_on_fresh_db(self) -> None:
+        password = "apply-failover-fresh-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src-data"
+            src_dir.mkdir()
+            _seed_full_openbot_dir(src_dir, lambda s: _encrypt_host_secret(s, password))
+            src_db = src_dir / OPENBOT_DB_FILENAME
+            conn = sqlite3.connect(src_db)
+            agent_a = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            agent_a.update(
+                {
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": False,
+                    "providerAccountId": "backup-acct",
+                    "pinnedAccountId": "backup-acct",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "codex-pooler-hermes/gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                        "fastMode": True,
+                        "ultrafast": True,
+                        "cause": "provider-error",
+                    },
+                }
+            )
+            conn.execute(
+                "UPDATE projection_agents SET model = ?, agent_json = ? WHERE agent_id = 'agent-a'",
+                ("gemini-helium", json.dumps(agent_a)),
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+            binding_path(cfg_dir).unlink()
+
+            dst_dir = root / "dst-data"
+            dst_dir.mkdir()
+            create_empty_v73_db(dst_dir / OPENBOT_DB_FILENAME)
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=dst_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "dst-ws",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            assert_valid_openbot_db_records(self, dst_dir / OPENBOT_DB_FILENAME)
+            conn = sqlite3.connect(dst_dir / OPENBOT_DB_FILENAME)
+            row = conn.execute(
+                "SELECT model, agent_json FROM projection_agents WHERE json_extract(agent_json, '$.name') = 'Agent A'"
+            ).fetchone()
+            conn.close()
+            self.assertIsNotNone(row)
+            assert row is not None
+            stored_model_col, stored_json = row
+            record = json.loads(stored_json)
+            self.assertEqual(stored_model_col, "codex-pooler-hermes/gpt-6.3-astra")
+            self.assertEqual(record["provider"], "pi")
+            self.assertEqual(record["model"], "codex-pooler-hermes/gpt-6.3-astra")
+            self.assertEqual(record["reasoningEffort"], "high")
+            self.assertIs(record["fastMode"], True)
+            self.assertIs(record["ultrafast"], True)
+            self.assertNotIn("usageLimitReturn", record)
+            self.assertNotIn("pendingRuntime", record)
+            self.assertNotIn("providerAccountId", record)
+            self.assertNotIn("pinnedAccountId", record)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=dst_dir, vault_key=password).operations,
+                (),
+            )
+
+    def test_apply_clears_transient_runtime_state_and_reconciles_accounts(self) -> None:
+        password = "apply-failover-existing-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            db_path = data_dir / OPENBOT_DB_FILENAME
+
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            base_meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+
+            def write_db_agent(updates: dict[str, Any]) -> dict[str, Any]:
+                conn = sqlite3.connect(db_path)
+                row = conn.execute(
+                    "SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'"
+                ).fetchone()
+                current = json.loads(row[0])
+                for key in ("usageLimitReturn", "pendingRuntime", "providerAccountId", "pinnedAccountId", "fastMode", "ultrafast"):
+                    current.pop(key, None)
+                current.update(updates)
+                conn.execute(
+                    "UPDATE projection_agents SET model = ?, agent_json = ? WHERE agent_id = 'agent-a'",
+                    (current["model"], json.dumps(current)),
+                )
+                conn.commit()
+                conn.close()
+                return current
+
+            def read_db_agent() -> tuple[str, dict[str, Any]]:
+                conn = sqlite3.connect(db_path)
+                row = conn.execute(
+                    "SELECT model, agent_json FROM projection_agents WHERE agent_id = 'agent-a'"
+                ).fetchone()
+                conn.close()
+                return str(row[0]), json.loads(row[1])
+
+            write_db_agent(
+                {
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": False,
+                    "providerAccountId": "backup-acct",
+                    "pinnedAccountId": "stale-pin",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "local/gpt-test",
+                        "reasoningEffort": "high",
+                        "providerAccountId": "orig-acct",
+                        "cause": "provider-error",
+                    },
+                }
+            )
+            edited = copy.deepcopy(base_meta_a)
+            edited["title"] = "Title A Updated"
+            meta_a_path.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            assert_valid_openbot_db_records(self, db_path)
+            col_model, rec = read_db_agent()
+            self.assertEqual(col_model, "local/gpt-test")
+            self.assertEqual(rec["provider"], "pi")
+            self.assertEqual(rec["model"], "local/gpt-test")
+            self.assertEqual(rec["providerAccountId"], "orig-acct")
+            self.assertNotIn("pinnedAccountId", rec)
+            self.assertNotIn("usageLimitReturn", rec)
+            self.assertNotIn("pendingRuntime", rec)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            write_db_agent(
+                {
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "providerAccountId": "backup-acct",
+                    "pinnedAccountId": "backup-acct",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "local/gpt-test",
+                        "reasoningEffort": "high",
+                        "providerAccountId": "orig-acct",
+                        "cause": "provider-error",
+                    },
+                }
+            )
+            promoted = copy.deepcopy(edited)
+            promoted["provider"] = "antigravity"
+            promoted["model"] = "gemini-helium"
+            promoted["reasoningEffort"] = "xhigh"
+            meta_a_path.write_text(json.dumps(promoted, indent=2) + "\n", encoding="utf-8")
+            promote_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            agent_op = next(op for op in promote_plan.operations if op.resource_type == "agent" and op.key == "agent-a")
+            provider_change = next(c for c in agent_op.changes if c.field == "provider")
+            self.assertEqual((provider_change.before, provider_change.after), ("pi", "antigravity"))
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            assert_valid_openbot_db_records(self, db_path)
+            col_model, rec = read_db_agent()
+            self.assertEqual(col_model, "gemini-helium")
+            self.assertEqual(rec["provider"], "antigravity")
+            self.assertEqual(rec["providerAccountId"], "backup-acct")
+            self.assertEqual(rec["pinnedAccountId"], "backup-acct")
+            self.assertNotIn("usageLimitReturn", rec)
+            self.assertNotIn("pendingRuntime", rec)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            write_db_agent(
+                {
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "providerAccountId": "backup-acct",
+                    "pinnedAccountId": "backup-acct",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "local/gpt-test",
+                        "reasoningEffort": "high",
+                    },
+                    "pendingRuntime": {
+                        "provider": "codex",
+                        "model": "gpt-5",
+                        "reasoningEffort": "medium",
+                        "providerAccountId": "codex-acct",
+                    },
+                }
+            )
+            switched = copy.deepcopy(promoted)
+            switched["provider"] = "claude"
+            switched["model"] = "claude-sonnet-4-6"
+            switched["reasoningEffort"] = "medium"
+            meta_a_path.write_text(json.dumps(switched, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            assert_valid_openbot_db_records(self, db_path)
+            col_model, rec = read_db_agent()
+            self.assertEqual(col_model, "claude-sonnet-4-6")
+            self.assertEqual(rec["provider"], "claude")
+            self.assertNotIn("providerAccountId", rec)
+            self.assertNotIn("pinnedAccountId", rec)
+            self.assertNotIn("usageLimitReturn", rec)
+            self.assertNotIn("pendingRuntime", rec)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            write_db_agent(
+                {
+                    "provider": "pi",
+                    "model": "local/gpt-test",
+                    "reasoningEffort": "high",
+                    "providerAccountId": "pi-acct",
+                    "pinnedAccountId": "claude-acct",
+                    "pendingRuntime": {
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "reasoningEffort": "medium",
+                        "providerAccountId": "claude-acct",
+                    },
+                }
+            )
+            keep_pending = copy.deepcopy(switched)
+            keep_pending["title"] = "Title A Pending Kept"
+            meta_a_path.write_text(json.dumps(keep_pending, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            _, rec = read_db_agent()
+            self.assertEqual(rec["provider"], "claude")
+            self.assertEqual(rec["providerAccountId"], "claude-acct")
+            self.assertEqual(rec["pinnedAccountId"], "claude-acct")
+            self.assertNotIn("pendingRuntime", rec)
+
+            write_db_agent(
+                {
+                    "provider": "pi",
+                    "model": "local/gpt-test",
+                    "reasoningEffort": "high",
+                    "providerAccountId": "pi-acct",
+                    "pinnedAccountId": "claude-acct",
+                    "pendingRuntime": {
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "reasoningEffort": "medium",
+                        "providerAccountId": "claude-acct",
+                    },
+                }
+            )
+            drop_pending = copy.deepcopy(keep_pending)
+            drop_pending["provider"] = "codex"
+            drop_pending["model"] = "gpt-5"
+            drop_pending["reasoningEffort"] = "low"
+            meta_a_path.write_text(json.dumps(drop_pending, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            _, rec = read_db_agent()
+            self.assertEqual(rec["provider"], "codex")
+            self.assertNotIn("providerAccountId", rec)
+            self.assertNotIn("pinnedAccountId", rec)
+            self.assertNotIn("pendingRuntime", rec)
+
+            write_db_agent(
+                {
+                    "provider": "pi",
+                    "model": "local/gpt-test",
+                    "reasoningEffort": "high",
+                    "providerAccountId": "pi-acct",
+                    "pinnedAccountId": "claude-acct",
+                    "pendingRuntime": {
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "reasoningEffort": "medium",
+                        "providerAccountId": "claude-acct",
+                    },
+                }
+            )
+            revert_to_current = copy.deepcopy(drop_pending)
+            revert_to_current["provider"] = "pi"
+            revert_to_current["model"] = "local/gpt-test"
+            revert_to_current["reasoningEffort"] = "high"
+            meta_a_path.write_text(json.dumps(revert_to_current, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            _, rec = read_db_agent()
+            self.assertEqual(rec["provider"], "pi")
+            self.assertEqual(rec["providerAccountId"], "pi-acct")
+            self.assertNotIn("pinnedAccountId", rec)
+            self.assertNotIn("pendingRuntime", rec)
+
+    def test_randomized_runtime_override_export_plan_apply_property(self) -> None:
+        rng = random.Random(20261220)
+        password = "apply-runtime-prop-pw"
+        providers = ["pi", "antigravity", "claude", "codex"]
+        models = ["m-one", "m-two", "m-three"]
+        efforts = ["low", "medium", "high", "xhigh"]
+        modes = ["normal", "usageLimitReturn", "pendingRuntime", "both"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src-data"
+            src_dir.mkdir()
+            _seed_full_openbot_dir(src_dir, lambda s: _encrypt_host_secret(s, password))
+            db_path = src_dir / OPENBOT_DB_FILENAME
+            conn = sqlite3.connect(db_path)
+            template_agent = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            conn.close()
+
+            for step in range(40):
+                mode = rng.choice(modes)
+                cur_provider = rng.choice(providers)
+                cur_model = rng.choice(models)
+                cur_effort = rng.choice(efforts)
+                cur_fast = rng.choice([None, False, True])
+                cur_ultra = rng.choice([False, True]) if cur_fast is True else False
+                cur_acct = rng.choice([None, f"{cur_provider}-acct"])
+
+                record = copy.deepcopy(template_agent)
+                for key in (
+                    "usageLimitReturn",
+                    "pendingRuntime",
+                    "providerAccountId",
+                    "pinnedAccountId",
+                    "fastMode",
+                    "ultrafast",
+                ):
+                    record.pop(key, None)
+                record.update(
+                    {
+                        "provider": cur_provider,
+                        "model": cur_model,
+                        "reasoningEffort": cur_effort,
+                    }
+                )
+                if cur_fast is not None:
+                    record["fastMode"] = cur_fast
+                if cur_ultra:
+                    record["ultrafast"] = True
+                if cur_acct is not None:
+                    record["providerAccountId"] = cur_acct
+
+                intended_provider = cur_provider
+                intended_model = cur_model
+                intended_effort = cur_effort
+                intended_acct = cur_acct
+
+                if mode in {"usageLimitReturn", "both"}:
+                    ret_provider = rng.choice(providers)
+                    ret_model = rng.choice(models)
+                    ret_effort = rng.choice(efforts)
+                    ret_fast = rng.choice([None, False, True])
+                    ret_ultra = rng.choice([False, True]) if ret_fast is True else False
+                    ret_acct = rng.choice([None, f"{ret_provider}-acct"])
+                    ulr: dict[str, Any] = {
+                        "provider": ret_provider,
+                        "model": ret_model,
+                        "reasoningEffort": ret_effort,
+                        "cause": rng.choice(["provider-error", "usage-limit"]),
+                    }
+                    if ret_fast is not None:
+                        ulr["fastMode"] = ret_fast
+                    if ret_ultra:
+                        ulr["ultrafast"] = True
+                    if ret_acct is not None:
+                        ulr["providerAccountId"] = ret_acct
+                    record["usageLimitReturn"] = ulr
+                    intended_provider = ret_provider
+                    intended_model = ret_model
+                    intended_effort = ret_effort
+                    intended_acct = ret_acct
+
+                if mode in {"pendingRuntime", "both"}:
+                    pend_provider = rng.choice(providers)
+                    pend_model = rng.choice(models)
+                    pend_effort = rng.choice(efforts)
+                    pend_acct = rng.choice([None, f"{pend_provider}-acct"])
+                    pr: dict[str, Any] = {
+                        "provider": pend_provider,
+                        "model": pend_model,
+                        "reasoningEffort": pend_effort,
+                    }
+                    if pend_acct is not None:
+                        pr["providerAccountId"] = pend_acct
+                    record["pendingRuntime"] = pr
+                    intended_provider = pend_provider
+                    intended_model = pend_model
+                    intended_effort = pend_effort
+                    intended_acct = pend_acct
+
+                pin_candidates = [None]
+                if cur_acct is not None:
+                    pin_candidates.append(cur_acct)
+                if intended_acct is not None:
+                    pin_candidates.append(intended_acct)
+                pin_val = rng.choice(pin_candidates)
+                if pin_val is not None:
+                    record["pinnedAccountId"] = pin_val
+
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    "UPDATE projection_agents SET model = ?, agent_json = ? WHERE agent_id = 'agent-a'",
+                    (cur_model, json.dumps(record)),
+                )
+                conn.commit()
+                conn.close()
+
+                cfg_dir = root / f"cfg-{step}"
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+                meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                self.assertEqual(meta_a["provider"], intended_provider)
+                self.assertEqual(meta_a["model"], intended_model)
+                self.assertEqual(meta_a["reasoningEffort"], intended_effort)
+
+                initial_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                self.assertEqual(initial_plan.operations, ())
+                self.assertEqual(initial_plan.local_fingerprint, initial_plan.remote_fingerprint)
+
+                fresh_cfg_dir = root / f"fresh-cfg-{step}"
+                shutil.copytree(cfg_dir, fresh_cfg_dir)
+                binding_path(fresh_cfg_dir).unlink()
+                fresh_dir = root / f"fresh-{step}"
+                fresh_dir.mkdir()
+                create_empty_v73_db(fresh_dir / OPENBOT_DB_FILENAME)
+                apply_openbot(
+                    config_dir=fresh_cfg_dir,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"fresh-ws-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                fresh_col, fresh_json = conn.execute(
+                    "SELECT model, agent_json FROM projection_agents WHERE json_extract(agent_json, '$.name') = 'Agent A'"
+                ).fetchone()
+                conn.close()
+                fresh_rec = json.loads(fresh_json)
+                self.assertEqual(fresh_col, intended_model)
+                self.assertEqual(fresh_rec["provider"], intended_provider)
+                self.assertEqual(fresh_rec["model"], intended_model)
+                self.assertEqual(fresh_rec["reasoningEffort"], intended_effort)
+                self.assertNotIn("usageLimitReturn", fresh_rec)
+                self.assertNotIn("pendingRuntime", fresh_rec)
+                self.assertNotIn("providerAccountId", fresh_rec)
+                self.assertNotIn("pinnedAccountId", fresh_rec)
+                self.assertEqual(
+                    plan_openbot(config_dir=fresh_cfg_dir, openbot_data_dir=fresh_dir, vault_key=password).operations,
+                    (),
+                )
+
+                meta_a["title"] = f"Title Updated {step}"
+                meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=src_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=src_dir / "workspaces",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                conn = sqlite3.connect(db_path)
+                after_col, after_json = conn.execute(
+                    "SELECT model, agent_json FROM projection_agents WHERE agent_id = 'agent-a'"
+                ).fetchone()
+                conn.close()
+                after_rec = json.loads(after_json)
+                self.assertEqual(after_col, intended_model)
+                self.assertEqual(after_rec["provider"], intended_provider)
+                self.assertEqual(after_rec["model"], intended_model)
+                self.assertEqual(after_rec["reasoningEffort"], intended_effort)
+                self.assertNotIn("usageLimitReturn", after_rec)
+                self.assertNotIn("pendingRuntime", after_rec)
+                if intended_acct is not None:
+                    self.assertEqual(after_rec.get("providerAccountId"), intended_acct)
+                else:
+                    self.assertNotIn("providerAccountId", after_rec)
+                if "pinnedAccountId" in after_rec:
+                    self.assertEqual(
+                        after_rec["pinnedAccountId"],
+                        after_rec.get("providerAccountId") or "default",
+                    )
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password).operations,
+                    (),
+                )

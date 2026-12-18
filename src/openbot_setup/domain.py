@@ -24,6 +24,69 @@ def is_one_time_schedule(schedule: Any) -> bool:
     return isinstance(schedule, dict) and schedule.get("kind") == ONE_TIME_ROUTINE_SCHEDULE_KIND
 
 
+def _valid_runtime_override(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    provider = value.get("provider")
+    model = value.get("model")
+    if not isinstance(provider, str) or not provider.strip():
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return value
+
+
+def active_agent_runtime_override(agent: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    for key in ("pendingRuntime", "usageLimitReturn"):
+        override = _valid_runtime_override(agent.get(key))
+        if override is not None:
+            return key, override
+    return None
+
+
+def resolve_agent_runtime_defaults(agent: dict[str, Any]) -> dict[str, Any]:
+    active = active_agent_runtime_override(agent)
+    if active is None:
+        return dict(agent)
+    source, override = active
+    resolved = dict(agent)
+    current_provider = agent.get("provider")
+    target_provider = override["provider"]
+    resolved["provider"] = target_provider
+    resolved["model"] = override["model"]
+    effort = override.get("reasoningEffort")
+    if isinstance(effort, str) and effort.strip():
+        resolved["reasoningEffort"] = effort
+    if source == "usageLimitReturn":
+        override_fast = override.get("fastMode")
+        if override_fast is True:
+            resolved["fastMode"] = True
+            if override.get("ultrafast") is True:
+                resolved["ultrafast"] = True
+            else:
+                resolved.pop("ultrafast", None)
+        elif override_fast is False:
+            resolved["fastMode"] = False
+            resolved.pop("ultrafast", None)
+        elif target_provider != current_provider and resolved.get("fastMode") is True:
+            resolved["fastMode"] = False
+            resolved.pop("ultrafast", None)
+        elif not resolved.get("fastMode"):
+            resolved.pop("ultrafast", None)
+    else:
+        if target_provider != current_provider and resolved.get("fastMode") is True:
+            resolved["fastMode"] = False
+            resolved.pop("ultrafast", None)
+        elif not resolved.get("fastMode"):
+            resolved.pop("ultrafast", None)
+    account = override.get("providerAccountId")
+    if isinstance(account, str) and account.strip():
+        resolved["providerAccountId"] = account
+    else:
+        resolved.pop("providerAccountId", None)
+    return resolved
+
+
 @dataclass(frozen=True)
 class ResourceBinding:
     resource_type: str

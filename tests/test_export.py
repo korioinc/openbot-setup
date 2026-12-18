@@ -29,6 +29,7 @@ from openbot_setup.constants import (
     WORKFLOW_BUILDER_AGENT_ID,
 )
 from openbot_setup.domain import ResourceBinding
+from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
 from openbot_setup.safe_storage import SafeStorageResolver, encrypt_obk1_base64
 from test_openbot_db import create_empty_v73_db, create_fixture_db
@@ -923,3 +924,81 @@ class ExportCliTests(unittest.TestCase):
 
             plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan.operations, ())
+
+    def test_export_recovers_default_model_from_usage_limit_return(self) -> None:
+        password = "export-failover-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            db_path = data_dir / OPENBOT_DB_FILENAME
+            conn = sqlite3.connect(db_path)
+            agent_a = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            restored_agent_a = {
+                **agent_a,
+                "provider": "pi",
+                "model": "codex-pooler-hermes/gpt-6.3-astra",
+                "reasoningEffort": "high",
+                "fastMode": True,
+                "ultrafast": True,
+            }
+            failed_agent_a = {
+                **agent_a,
+                "provider": "antigravity",
+                "model": "gemini-helium",
+                "reasoningEffort": "xhigh",
+                "fastMode": False,
+                "providerAccountId": "backup-acct",
+                "usageLimitReturn": {
+                    "provider": "pi",
+                    "model": "codex-pooler-hermes/gpt-6.3-astra",
+                    "reasoningEffort": "high",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "cause": "provider-error",
+                },
+            }
+            conn.execute(
+                "UPDATE projection_agents SET model = ?, agent_json = ? WHERE agent_id = 'agent-a'",
+                ("gemini-helium", json.dumps(failed_agent_a)),
+            )
+            conn.commit()
+            conn.close()
+
+            out_dir = root / "repo-export"
+            first = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(first.changed)
+
+            meta_path = out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["provider"], "pi")
+            self.assertEqual(meta["model"], "codex-pooler-hermes/gpt-6.3-astra")
+            self.assertEqual(meta["reasoningEffort"], "high")
+            self.assertIs(meta["preferences"]["fastMode"], True)
+            self.assertIs(meta["preferences"]["ultrafast"], True)
+
+            fmt_check = self._run_cli(["fmt", "--check", "--dir", str(out_dir)], cwd=root)
+            self.assertEqual(fmt_check.returncode, 0, fmt_check.stderr)
+
+            plan_failed = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan_failed.operations, ())
+            self.assertEqual(plan_failed.local_fingerprint, plan_failed.remote_fingerprint)
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE projection_agents SET model = ?, agent_json = ? WHERE agent_id = 'agent-a'",
+                ("codex-pooler-hermes/gpt-6.3-astra", json.dumps(restored_agent_a)),
+            )
+            conn.commit()
+            conn.close()
+
+            second = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(second.changed)
+
+            plan_restored = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan_restored.operations, ())
+            self.assertEqual(plan_restored.local_fingerprint, plan_restored.remote_fingerprint)

@@ -739,3 +739,362 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             WORKFLOW_BUILDER_AGENT_ID,
             {b.remote_id for b in snap.bindings},
         )
+
+    def test_snapshot_resolves_usage_limit_return_over_failover_model(self) -> None:
+        db = OpenBotDatabaseSnapshot(
+            schema_version=77,
+            agents=(
+                {
+                    "id": "agent-a",
+                    "name": "Alpha",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": False,
+                    "providerAccountId": "backup-acct",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "codex-pooler-hermes/gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                        "fastMode": True,
+                        "ultrafast": True,
+                        "cause": "provider-error",
+                    },
+                },
+            ),
+            agent_routines={},
+            channels=(),
+            channel_routines={},
+            mcp_servers=(),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        snap = build_export_snapshot(db, _empty_files_snapshot())
+        agent = snap.agents[0]
+        self.assertEqual(agent["provider"], "pi")
+        self.assertEqual(agent["model"], "codex-pooler-hermes/gpt-6.3-astra")
+        self.assertEqual(agent["reasoningEffort"], "high")
+        self.assertIs(agent["preferences"]["fastMode"], True)
+        self.assertIs(agent["preferences"]["ultrafast"], True)
+
+    def test_snapshot_runtime_override_variants_and_malformed_fallbacks(self) -> None:
+        cases = [
+            (
+                "usage-limit-fast-false-clears-ultrafast",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                        "fastMode": False,
+                        "ultrafast": True,
+                        "cause": "provider-error",
+                    },
+                },
+                ("pi", "gpt-6.3-astra", "high", False, None),
+            ),
+            (
+                "usage-limit-cross-provider-no-fast-clears-backup-fast",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "codex",
+                    "model": "gpt-5",
+                    "reasoningEffort": "medium",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "low",
+                        "cause": "usage-limit",
+                    },
+                },
+                ("pi", "gpt-6.3-astra", "low", False, None),
+            ),
+            (
+                "usage-limit-same-provider-no-fast-keeps-fast",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "pi",
+                    "model": "backup-m",
+                    "reasoningEffort": "medium",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "orig-m",
+                        "reasoningEffort": "high",
+                    },
+                },
+                ("pi", "orig-m", "high", True, True),
+            ),
+            (
+                "usage-limit-fast-true-without-ultrafast",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": False,
+                    "ultrafast": True,
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                        "fastMode": True,
+                    },
+                },
+                ("pi", "gpt-6.3-astra", "high", True, None),
+            ),
+            (
+                "usage-limit-same-provider-fast-absent",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "pi",
+                    "model": "backup-m",
+                    "reasoningEffort": "low",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "orig-m",
+                        "reasoningEffort": "high",
+                    },
+                },
+                ("pi", "orig-m", "high", None, None),
+            ),
+            (
+                "pending-runtime-alone-cross-provider",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "pi",
+                    "model": "orig-m",
+                    "reasoningEffort": "low",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "pendingRuntime": {
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "reasoningEffort": "high",
+                    },
+                },
+                ("claude", "claude-sonnet-4-6", "high", False, None),
+            ),
+            (
+                "pending-runtime-same-provider-keeps-fast",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "pi",
+                    "model": "orig-m",
+                    "reasoningEffort": "low",
+                    "fastMode": True,
+                    "ultrafast": True,
+                    "pendingRuntime": {
+                        "provider": "pi",
+                        "model": "next-m",
+                        "reasoningEffort": "medium",
+                    },
+                },
+                ("pi", "next-m", "medium", True, True),
+            ),
+            (
+                "pending-runtime-overrides-usage-limit-return",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "fastMode": False,
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                        "fastMode": True,
+                        "ultrafast": True,
+                    },
+                    "pendingRuntime": {
+                        "provider": "claude",
+                        "model": "claude-opus-4-6",
+                        "reasoningEffort": "medium",
+                    },
+                },
+                ("claude", "claude-opus-4-6", "medium", False, None),
+            ),
+            (
+                "malformed-pending-falls-through-to-usage-limit",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "pendingRuntime": {"provider": " ", "model": "bad"},
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "high",
+                    },
+                },
+                ("pi", "gpt-6.3-astra", "high", None, None),
+            ),
+            (
+                "malformed-usage-limit-falls-back-to-top-level",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "usageLimitReturn": {"provider": "pi", "model": ""},
+                    "pendingRuntime": "invalid",
+                },
+                ("antigravity", "gemini-helium", "xhigh", None, None),
+            ),
+            (
+                "missing-effort-keeps-current-effort",
+                {
+                    "id": "a",
+                    "name": "A",
+                    "provider": "antigravity",
+                    "model": "gemini-helium",
+                    "reasoningEffort": "xhigh",
+                    "usageLimitReturn": {
+                        "provider": "pi",
+                        "model": "gpt-6.3-astra",
+                        "reasoningEffort": "  ",
+                    },
+                },
+                ("pi", "gpt-6.3-astra", "xhigh", None, None),
+            ),
+        ]
+        for label, record, expected in cases:
+            with self.subTest(label=label):
+                db = OpenBotDatabaseSnapshot(
+                    schema_version=77,
+                    agents=(record,),
+                    agent_routines={},
+                    channels=(),
+                    channel_routines={},
+                    mcp_servers=(),
+                    routine_flow_links=(),
+                    routine_flow_positions={},
+                    workflows=(),
+                )
+                snap = build_export_snapshot(db, _empty_files_snapshot())
+                agent = snap.agents[0]
+                prefs = agent["preferences"]
+                self.assertEqual(
+                    (
+                        agent["provider"],
+                        agent["model"],
+                        agent["reasoningEffort"],
+                        prefs.get("fastMode"),
+                        prefs.get("ultrafast"),
+                    ),
+                    expected,
+                )
+
+    def test_randomized_failover_snapshot_equals_pre_failover_property(self) -> None:
+        rng = random.Random(20261219)
+        providers = ["pi", "antigravity", "claude", "codex"]
+        models = ["m-alpha", "m-beta", "m-gamma", "codex-pooler-hermes/gpt-6.3-astra"]
+        efforts = ["low", "medium", "high", "xhigh"]
+        causes = [None, "provider-error", "usage-limit"]
+        accounts = [None, "acct-1", "acct-2"]
+
+        for _ in range(250):
+            orig_provider = rng.choice(providers)
+            orig_model = rng.choice(models)
+            orig_effort = rng.choice(efforts)
+            orig_fast = rng.choice([None, False, True])
+            orig_ultrafast = rng.choice([False, True]) if orig_fast is True else False
+            orig_account = rng.choice(accounts)
+
+            backup_provider = rng.choice(providers)
+            backup_model = rng.choice(models)
+            backup_effort = rng.choice(efforts)
+            backup_account = rng.choice(accounts)
+            cause = rng.choice(causes)
+
+            pre_agent: dict[str, Any] = {
+                "id": "agent-a",
+                "name": "Alpha",
+                "provider": orig_provider,
+                "model": orig_model,
+                "reasoningEffort": orig_effort,
+            }
+            if orig_fast is not None:
+                pre_agent["fastMode"] = orig_fast
+            if orig_ultrafast:
+                pre_agent["ultrafast"] = True
+            if orig_account is not None:
+                pre_agent["providerAccountId"] = orig_account
+
+            return_entry: dict[str, Any] = {
+                "provider": orig_provider,
+                "model": orig_model,
+                "reasoningEffort": orig_effort,
+            }
+            if cause is not None:
+                return_entry["cause"] = cause
+            if orig_fast is True:
+                return_entry["fastMode"] = True
+                if orig_ultrafast:
+                    return_entry["ultrafast"] = True
+            if orig_account is not None:
+                return_entry["providerAccountId"] = orig_account
+
+            failed_agent: dict[str, Any] = {
+                "id": "agent-a",
+                "name": "Alpha",
+                "provider": backup_provider,
+                "model": backup_model,
+                "reasoningEffort": backup_effort,
+                "usageLimitReturn": return_entry,
+            }
+            if orig_fast is not None:
+                failed_agent["fastMode"] = False if backup_provider != orig_provider else orig_fast
+            if backup_provider == orig_provider and orig_ultrafast:
+                failed_agent["ultrafast"] = True
+            if backup_account is not None:
+                failed_agent["providerAccountId"] = backup_account
+
+            pre_db = OpenBotDatabaseSnapshot(
+                schema_version=77,
+                agents=(pre_agent,),
+                agent_routines={},
+                channels=(),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            failed_db = OpenBotDatabaseSnapshot(
+                schema_version=77,
+                agents=(failed_agent,),
+                agent_routines={},
+                channels=(),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            files = _empty_files_snapshot()
+            pre_snap = build_export_snapshot(pre_db, files)
+            failed_snap = build_export_snapshot(failed_db, files)
+            self.assertEqual(failed_snap.agents, pre_snap.agents)
