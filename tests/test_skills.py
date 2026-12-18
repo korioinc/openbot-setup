@@ -7,7 +7,9 @@ import random
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
+import time
 import unicodedata
 import unittest
 from pathlib import Path
@@ -15,7 +17,7 @@ from unittest import mock
 
 from openbot_setup.apply import apply_openbot
 from openbot_setup.bindings import load_binding_state
-from openbot_setup.constants import OPENBOT_DB_FILENAME, SKILL_OWNERSHIP_MARKER
+from openbot_setup.constants import OPENBOT_DB_FILENAME, RUN_MARKER_FILENAME, SKILL_OWNERSHIP_MARKER
 from openbot_setup.errors import ApplyError, ExportError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.planning import plan_openbot
@@ -951,3 +953,444 @@ class SkillsLifecycleTests(unittest.TestCase):
                     exp_clean = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
                     self.assertFalse(exp_clean.changed)
                     self.assertEqual(exp_clean.warnings, ())
+
+    def test_gitignore_excludes_artifacts_in_export_and_plan_for_oss_finder(self) -> None:
+        password = "gitignore-repro-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            cfg_dir = repo / "default"
+            cfg_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".gitignore").write_text(
+                "**/skills/.*\n**/skills/**/.cache/\n__pycache__/\n*.py[cod]\n.venv/\nnode_modules/\n",
+                encoding="utf-8",
+            )
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            repo_oss = _write_skill(cfg_dir / "skills" / "research", "oss-finder", "# oss-finder\n")
+            (repo_oss / "scripts").mkdir(parents=True)
+            (repo_oss / "scripts" / "gh_client.py").write_text("print('ok')\n", encoding="utf-8")
+            stale_repo_pyc = repo_oss / "scripts" / "__pycache__" / "stale.cpython-311.pyc"
+            stale_repo_pyc.parent.mkdir(parents=True)
+            stale_repo_pyc.write_bytes(b"stale-pyc")
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            for folder in (".agents/skills", ".claude/skills"):
+                ws_oss = _write_skill(ws_a / folder, "oss-finder", "# oss-finder\n")
+                (ws_oss / "scripts").mkdir(parents=True)
+                (ws_oss / "scripts" / "gh_client.py").write_text("print('ok')\n", encoding="utf-8")
+
+            ws_agents_oss = ws_a / ".agents" / "skills" / "oss-finder"
+            pyc = ws_agents_oss / "scripts" / "__pycache__" / "gh_client.cpython-311.pyc"
+            pyc.parent.mkdir(parents=True)
+            pyc.write_bytes(b"\x01\x02pyc")
+            venv_link = ws_agents_oss / ".venv" / "bin" / "python"
+            venv_link.parent.mkdir(parents=True)
+            venv_link.symlink_to("/usr/bin/python3")
+
+            local_helper = _write_skill(ws_a / ".agents" / "skills", "local-helper", "# local-helper\n")
+            (local_helper / "scripts").mkdir(parents=True)
+            (local_helper / "scripts" / "run.py").write_text("print('run')\n", encoding="utf-8")
+            helper_pyc = local_helper / "scripts" / "__pycache__" / "run.cpython-311.pyc"
+            helper_pyc.parent.mkdir(parents=True)
+            helper_pyc.write_bytes(b"helper-pyc")
+            helper_venv = local_helper / ".venv" / "bin" / "python"
+            helper_venv.parent.mkdir(parents=True)
+            helper_venv.symlink_to("/usr/bin/python3")
+            helper_cache = local_helper / ".cache" / "tmp.json"
+            helper_cache.parent.mkdir(parents=True)
+            helper_cache.write_text('{"tmp":true}\n', encoding="utf-8")
+
+            exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp.changed)
+            self.assertEqual(
+                list((repo_oss / "scripts" / "__pycache__").iterdir()),
+                [stale_repo_pyc],
+            )
+            self.assertFalse((repo_oss / ".venv").exists())
+
+            cached_helper = cfg_dir / "skills" / ".cache" / "agent-a" / "skills" / "local-helper"
+            self.assertEqual((cached_helper / "SKILL.md").read_text(encoding="utf-8"), "# local-helper\n")
+            self.assertEqual((cached_helper / "scripts" / "run.py").read_text(encoding="utf-8"), "print('run')\n")
+            self.assertFalse((cached_helper / "scripts" / "__pycache__").exists())
+            self.assertFalse((cached_helper / ".venv").exists())
+            self.assertFalse((cached_helper / ".cache").exists())
+
+            plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan.operations, ())
+            self.assertEqual(plan.local_fingerprint, plan.remote_fingerprint)
+
+    def test_gitignore_apply_preserves_ignored_artifacts_and_keeps_running_guard(self) -> None:
+        password = "gitignore-apply-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            cfg_dir = repo / "default"
+            cfg_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".gitignore").write_text(
+                "**/skills/.*\n**/skills/**/.cache/\n__pycache__/\n*.py[cod]\n.venv/\nnode_modules/\n",
+                encoding="utf-8",
+            )
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            repo_oss = _write_skill(cfg_dir / "skills" / "research", "oss-finder", "# oss-finder v1\n")
+            (repo_oss / "scripts" / "sub" / "obsolete_dir").mkdir(parents=True)
+            (repo_oss / "scripts" / "finder.py").write_text("print('v1')\n", encoding="utf-8")
+            (repo_oss / "scripts" / "obsolete.py").write_text("print('old')\n", encoding="utf-8")
+            (repo_oss / "scripts" / "sub" / "obsolete_dir" / "old.py").write_text("print('oldsub')\n", encoding="utf-8")
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            for folder in (".agents/skills", ".claude/skills"):
+                ws_oss = _write_skill(ws_a / folder, "oss-finder", "# oss-finder v1\n")
+                (ws_oss / "scripts" / "sub" / "obsolete_dir").mkdir(parents=True)
+                (ws_oss / "scripts" / "finder.py").write_text("print('v1')\n", encoding="utf-8")
+                (ws_oss / "scripts" / "obsolete.py").write_text("print('old')\n", encoding="utf-8")
+                (ws_oss / "scripts" / "sub" / "obsolete_dir" / "old.py").write_text("print('oldsub')\n", encoding="utf-8")
+
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            repo_pyc = repo_oss / "scripts" / "__pycache__" / "repo_only.cpython-311.pyc"
+            repo_pyc.parent.mkdir(parents=True)
+            repo_pyc.write_bytes(b"repo-pyc")
+
+            ws_agents_oss = ws_a / ".agents" / "skills" / "oss-finder"
+            ws_claude_oss = ws_a / ".claude" / "skills" / "oss-finder"
+            keep_pyc = ws_agents_oss / "scripts" / "__pycache__" / "gh_client.cpython-311.pyc"
+            keep_pyc.parent.mkdir(parents=True)
+            keep_pyc.write_bytes(b"keep-pyc-bytes")
+            keep_venv = ws_agents_oss / ".venv" / "bin" / "python"
+            keep_venv.parent.mkdir(parents=True)
+            keep_venv.symlink_to("/usr/bin/python3")
+            keep_nested_pyc = ws_agents_oss / "scripts" / "sub" / "obsolete_dir" / "__pycache__" / "keep.pyc"
+            keep_nested_pyc.parent.mkdir(parents=True)
+            keep_nested_pyc.write_bytes(b"nested-pyc")
+
+            (repo_oss / "SKILL.md").write_text("# oss-finder v2\n", encoding="utf-8")
+            (repo_oss / "scripts" / "finder.py").write_text("print('v2')\n", encoding="utf-8")
+            check_sh = repo_oss / "scripts" / "check.sh"
+            check_sh.write_text("#!/bin/sh\necho check\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(check_sh, 0o755)
+            (repo_oss / "scripts" / "obsolete.py").unlink()
+            (repo_oss / "scripts" / "sub" / "obsolete_dir" / "old.py").unlink()
+            (repo_oss / "scripts" / "sub" / "obsolete_dir").rmdir()
+
+            marker = data_dir / RUN_MARKER_FILENAME
+            marker.write_text(
+                json.dumps({"state": "running", "heartbeatAt": int(time.time() * 1000)}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ApplyError) as ctx:
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=data_dir / "workspaces",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn("running", str(ctx.exception))
+            marker.unlink()
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            for target in (ws_agents_oss, ws_claude_oss):
+                self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "# oss-finder v2\n")
+                self.assertEqual((target / "scripts" / "finder.py").read_text(encoding="utf-8"), "print('v2')\n")
+                self.assertEqual((target / "scripts" / "check.sh").read_text(encoding="utf-8"), "#!/bin/sh\necho check\n")
+                if os.name == "posix":
+                    self.assertTrue(stat.S_IMODE((target / "scripts" / "check.sh").stat().st_mode) & stat.S_IXUSR)
+                self.assertFalse((target / "scripts" / "obsolete.py").exists())
+                self.assertFalse((target / "scripts" / "sub" / "obsolete_dir" / "old.py").exists())
+
+            self.assertEqual(keep_pyc.read_bytes(), b"keep-pyc-bytes")
+            self.assertTrue(keep_venv.is_symlink())
+            self.assertEqual(os.readlink(keep_venv), "/usr/bin/python3")
+            self.assertEqual(keep_nested_pyc.read_bytes(), b"nested-pyc")
+            self.assertFalse((ws_claude_oss / "scripts" / "__pycache__").exists())
+            self.assertFalse((ws_claude_oss / "scripts" / "sub" / "obsolete_dir").exists())
+
+            post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(post.operations, ())
+
+            meta_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["skills"] = []
+            meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertFalse(ws_agents_oss.exists())
+            self.assertFalse(ws_claude_oss.exists())
+
+    def test_gitignore_force_tracked_negation_blanket_symlinks_and_mtime(self) -> None:
+        password = "gitignore-edge-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            cfg_dir = repo / "default"
+            cfg_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".gitignore").write_text(
+                "build/\n*.log\n!important.log\n__pycache__/\n*.pyc\n",
+                encoding="utf-8",
+            )
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            lib_skill = _write_skill(cfg_dir / "skills" / "core", "edge-skill", "# edge v1\n")
+            tracked_helper = lib_skill / "build" / "helper.sh"
+            tracked_helper.parent.mkdir(parents=True)
+            tracked_helper.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-f", str(tracked_helper)], check=True)
+            (lib_skill / "build" / "temp.o").write_bytes(b"obj")
+            (lib_skill / "debug.log").write_text("dbg\n", encoding="utf-8")
+            (lib_skill / "important.log").write_text("imp\n", encoding="utf-8")
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            ws_b = data_dir / "workspaces" / "agent-b"
+            ws_b.mkdir(parents=True)
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            raw_b = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-b'").fetchone()[0]
+            )
+            raw_b["workspacePath"] = str(ws_b)
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-b'",
+                (json.dumps(raw_b),),
+            )
+            conn.commit()
+            conn.close()
+
+            for ws in (ws_a, ws_b):
+                for folder in (".agents/skills", ".claude/skills"):
+                    ws_s = _write_skill(ws / folder, "edge-skill", "# edge v1\n")
+                    (ws_s / "build").mkdir(parents=True)
+                    (ws_s / "build" / "helper.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                    (ws_s / "important.log").write_text("imp\n", encoding="utf-8")
+            (ws_a / ".agents" / "skills" / "edge-skill" / "build" / "temp.o").write_bytes(b"ws-obj")
+            (ws_a / ".agents" / "skills" / "edge-skill" / "debug.log").write_text("ws-dbg\n", encoding="utf-8")
+
+            exp_init = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(exp_init.warnings, ())
+            self.assertFalse(
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).changed
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            (ws_a / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge a\n", encoding="utf-8")
+            (ws_b / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge b\n", encoding="utf-8")
+            old_ns = 1_700_000_000_000_000_000
+            new_ns = 1_700_000_500_000_000_000
+            future_ns = 1_800_000_000_000_000_000
+            for path in (ws_a / ".agents" / "skills" / "edge-skill" / "SKILL.md", ws_a / ".agents" / "skills" / "edge-skill"):
+                os.utime(path, ns=(old_ns, old_ns))
+            for path in (ws_b / ".agents" / "skills" / "edge-skill" / "SKILL.md", ws_b / ".agents" / "skills" / "edge-skill"):
+                os.utime(path, ns=(new_ns, new_ns))
+            ignored_a = ws_a / ".agents" / "skills" / "edge-skill" / "scripts" / "__pycache__" / "fresh.pyc"
+            ignored_a.parent.mkdir(parents=True)
+            ignored_a.write_bytes(b"fresh")
+            os.utime(ignored_a, ns=(future_ns, future_ns))
+            os.utime(ignored_a.parent, ns=(future_ns, future_ns))
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual((lib_skill / "SKILL.md").read_text(encoding="utf-8"), "# edge b\n")
+            self.assertFalse((lib_skill / "scripts" / "__pycache__").exists())
+
+            outside = root / "outside.txt"
+            outside.write_text("bad\n", encoding="utf-8")
+            bad_link = lib_skill / "bad-link.txt"
+            bad_link.symlink_to(outside)
+            with self.assertRaises(PlanError):
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            with self.assertRaises(ExportError):
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            bad_link.unlink()
+
+            (repo / ".gitignore").write_text("*\n", encoding="utf-8")
+            (ws_a / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge blanket\n", encoding="utf-8")
+            (ws_b / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge blanket\n", encoding="utf-8")
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual((lib_skill / "SKILL.md").read_text(encoding="utf-8"), "# edge blanket\n")
+
+            (repo / ".gitignore").write_text("default/skills/\n", encoding="utf-8")
+            (ws_a / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge skills-dir\n", encoding="utf-8")
+            (ws_b / ".agents" / "skills" / "edge-skill" / "SKILL.md").write_text("# edge skills-dir\n", encoding="utf-8")
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual((lib_skill / "SKILL.md").read_text(encoding="utf-8"), "# edge skills-dir\n")
+
+            (repo / ".gitignore").write_text("default/skills/\n__pycache__/\n", encoding="utf-8")
+            ignored_repo_link = lib_skill / "scripts" / "__pycache__"
+            ignored_repo_link.mkdir(parents=True, exist_ok=True)
+            (ignored_repo_link / "x.pyc").write_bytes(b"x")
+            self.assertEqual(
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).snapshot.agents[0]["skills"],
+                ["edge-skill"],
+            )
+
+    def test_randomized_gitignore_skill_export_plan_apply_property(self) -> None:
+        rng = random.Random(20261219)
+        password = "gitignore-prop-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            cfg_dir = repo / "default"
+            cfg_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".gitignore").write_text(
+                "**/skills/.*\n**/skills/**/.cache/\n__pycache__/\n*.py[cod]\n.venv/\n*.log\n!important.log\n",
+                encoding="utf-8",
+            )
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            lib_skill = _write_skill(cfg_dir / "skills" / "research", "oss-finder", "# oss init\n")
+            (lib_skill / "scripts").mkdir(parents=True)
+            (lib_skill / "scripts" / "finder.py").write_text("v = 0\n", encoding="utf-8")
+
+            ws_a = data_dir / "workspaces" / "agent-a"
+            for folder in (".agents/skills", ".claude/skills"):
+                ws_s = _write_skill(ws_a / folder, "oss-finder", "# oss init\n")
+                (ws_s / "scripts").mkdir(parents=True)
+                (ws_s / "scripts" / "finder.py").write_text("v = 0\n", encoding="utf-8")
+
+            cached_ws = _write_skill(ws_a / ".agents" / "skills", "local-only", "# local init\n")
+            (cached_ws / "scripts").mkdir(parents=True)
+            (cached_ws / "scripts" / "tool.py").write_text("t = 0\n", encoding="utf-8")
+
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=data_dir / "workspaces",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            expected_ignored_agents: dict[str, tuple[str, bytes | str]] = {}
+            expected_ignored_claude: dict[str, tuple[str, bytes | str]] = {}
+            ignored_specs = [
+                ("scripts/__pycache__/mod.cpython-311.pyc", "file"),
+                ("run.log", "file"),
+                ("scripts/extra.pyc", "file"),
+                (".venv/bin/python", "symlink"),
+            ]
+            tracked_specs = ["scripts/finder.py", "scripts/extra.py", "important.log"]
+
+            def write_ignored(base: Path, rel: str, kind: str, tag: str, store: dict[str, tuple[str, bytes | str]]) -> None:
+                target = base / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "symlink":
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    dest = f"/usr/bin/python3"
+                    target.symlink_to(dest)
+                    store[rel] = ("symlink", dest)
+                else:
+                    payload = f"{tag}-{rel}".encode("utf-8")
+                    target.write_bytes(payload)
+                    store[rel] = ("file", payload)
+
+            ws_agents_oss = ws_a / ".agents" / "skills" / "oss-finder"
+            ws_claude_oss = ws_a / ".claude" / "skills" / "oss-finder"
+            cached_out = cfg_dir / "skills" / ".cache" / "agent-a" / "skills" / "local-only"
+
+            for step in range(25):
+                tag = f"s{step}"
+                if rng.random() < 0.7:
+                    rel, kind = rng.choice(ignored_specs)
+                    write_ignored(ws_agents_oss, rel, kind, f"a-{tag}", expected_ignored_agents)
+                if rng.random() < 0.5:
+                    rel, kind = rng.choice(ignored_specs)
+                    write_ignored(ws_claude_oss, rel, kind, f"c-{tag}", expected_ignored_claude)
+                if rng.random() < 0.5:
+                    rel, kind = rng.choice(ignored_specs)
+                    write_ignored(cached_ws, rel, kind, f"l-{tag}", {})
+                if rng.random() < 0.4:
+                    rel, kind = rng.choice(ignored_specs)
+                    if kind == "file":
+                        target = lib_skill / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(f"r-{tag}".encode("utf-8"))
+
+                exp_noise = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                for rel, _ in ignored_specs:
+                    self.assertFalse((cached_out / rel).exists())
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+                _ = exp_noise
+
+                if rng.random() < 0.65:
+                    rel = rng.choice(tracked_specs)
+                    target = lib_skill / rel
+                    if rng.random() < 0.25 and rel != "scripts/finder.py" and target.exists():
+                        target.unlink()
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(f"step={step}\n", encoding="utf-8")
+                    (lib_skill / "SKILL.md").write_text(f"# oss step {step}\n", encoding="utf-8")
+
+                    apply_openbot(
+                        config_dir=cfg_dir,
+                        openbot_data_dir=data_dir,
+                        vault_key=password,
+                        auto_approve=True,
+                        agents_root=data_dir / "workspaces",
+                        output_stream=io.StringIO(),
+                        error_stream=io.StringIO(),
+                    )
+                    for rel_ign, (kind, expected_val) in expected_ignored_agents.items():
+                        path = ws_agents_oss / rel_ign
+                        if kind == "symlink":
+                            self.assertTrue(path.is_symlink())
+                            self.assertEqual(os.readlink(path), expected_val)
+                        else:
+                            self.assertEqual(path.read_bytes(), expected_val)
+                    for rel_ign, (kind, expected_val) in expected_ignored_claude.items():
+                        path = ws_claude_oss / rel_ign
+                        if kind == "symlink":
+                            self.assertTrue(path.is_symlink())
+                            self.assertEqual(os.readlink(path), expected_val)
+                        else:
+                            self.assertEqual(path.read_bytes(), expected_val)
+                    for rel_t in tracked_specs:
+                        src_t = lib_skill / rel_t
+                        for dst_root in (ws_agents_oss, ws_claude_oss):
+                            dst_t = dst_root / rel_t
+                            if src_t.exists():
+                                self.assertEqual(dst_t.read_text(encoding="utf-8"), src_t.read_text(encoding="utf-8"))
+                            else:
+                                self.assertFalse(dst_t.exists())
+                    self.assertEqual(
+                        plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                        (),
+                    )

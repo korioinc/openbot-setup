@@ -35,6 +35,7 @@ from .filesystem import (
 from .openbot_db import read_database_snapshot
 from .openbot_files import read_files_snapshot
 from .safe_storage import SafeStorageResolver
+from .skill_ignore import SkillIgnoreMatcher
 from .skills import (
     export_cached_skills,
     export_shared_skill_updates,
@@ -209,8 +210,9 @@ def export_openbot(
     resolved_data_dir = (openbot_data_dir or default_openbot_data_dir()).expanduser().resolve()
     _preflight_output_dir(resolved_output)
 
+    ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_output)
     storage = SafeStorageResolver(vault_key, data_dir=resolved_data_dir)
-    shared_skills = index_shared_skills(resolved_output)
+    shared_skills = index_shared_skills(resolved_output, ignore_matcher=ignore_matcher)
     existing_bindings = load_bindings(resolved_output, resolved_data_dir)
     db_snapshot = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     files_snapshot = read_files_snapshot(resolved_data_dir, storage)
@@ -219,6 +221,7 @@ def export_openbot(
         files_snapshot,
         existing_bindings,
         shared_skills,
+        ignore_matcher=ignore_matcher,
     )
     payloads = _rendered_payloads(snapshot)
     managed_skills = {
@@ -245,8 +248,13 @@ def export_openbot(
             resolved_output,
             shared_skills,
             snapshot.managed_skill_updates,
+            ignore_matcher=ignore_matcher,
         )
-        skills_changed = export_cached_skills(resolved_output, snapshot.cached_skills)
+        skills_changed = export_cached_skills(
+            resolved_output,
+            snapshot.cached_skills,
+            ignore_matcher=ignore_matcher,
+        )
         changed = (
             payloads_changed
             or agents_changed

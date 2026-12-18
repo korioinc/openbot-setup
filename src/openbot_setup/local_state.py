@@ -32,6 +32,7 @@ from .constants import (
 from .domain import DesiredState, is_valid_agent_key
 from .errors import ExportError, PlanError, raise_if_errors
 from .filesystem import is_regular_directory, is_regular_file, read_utf8_text
+from .skill_ignore import SkillIgnoreMatcher
 from .skills import (
     index_shared_skills,
     skill_manifest_digest,
@@ -1316,9 +1317,10 @@ def load_desired_state(config_dir: Path) -> DesiredState:
     if not agents_available:
         errors.append(f"missing required agents directory: {agents_root}")
 
+    ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_dir)
     shared_skills: dict[str, Path] | None
     try:
-        shared_skills = index_shared_skills(resolved_dir)
+        shared_skills = index_shared_skills(resolved_dir, ignore_matcher=ignore_matcher)
     except ExportError as exc:
         errors.extend(exc.errors)
         shared_skills = None
@@ -1413,8 +1415,13 @@ def load_desired_state(config_dir: Path) -> DesiredState:
     if shared_skills is not None:
         for slug in sorted(referenced_managed_slugs):
             try:
+                probe_prefix = ignore_matcher.shared_skill_prefix(slug, shared_skills[slug])
                 managed_skill_digests[slug] = skill_manifest_digest(
-                    skill_tree_manifest(shared_skills[slug])
+                    skill_tree_manifest(
+                        shared_skills[slug],
+                        ignore_matcher=ignore_matcher,
+                        probe_prefix=probe_prefix,
+                    )
                 )
             except ExportError as exc:
                 errors.extend(exc.errors)

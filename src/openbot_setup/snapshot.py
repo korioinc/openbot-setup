@@ -35,6 +35,7 @@ from .formatting import (
 from .openbot_db import OpenBotDatabaseSnapshot
 from .openbot_files import OpenBotFilesSnapshot, resolve_sidebar_folder_parents
 from .instructions import read_workspace_instructions
+from .skill_ignore import SkillIgnoreMatcher
 from .skills import classify_workspace_skills, resolve_shared_skill_updates
 
 
@@ -268,6 +269,7 @@ def _build_agents(
     *,
     include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
+    ignore_matcher: SkillIgnoreMatcher | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, str],
@@ -330,7 +332,12 @@ def _build_agents(
         exported_agents.append({"key": key, **metadata})
 
     managed_skill_updates, skill_warnings = (
-        resolve_shared_skill_updates(managed_occurrences, shared, error_cls=error_cls)
+        resolve_shared_skill_updates(
+            managed_occurrences,
+            shared,
+            error_cls=error_cls,
+            ignore_matcher=ignore_matcher,
+        )
         if managed_occurrences
         else ((), ())
     )
@@ -660,6 +667,7 @@ def build_export_snapshot(
     include_empty_channel_ids: frozenset[str] = frozenset(),
     include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
+    ignore_matcher: SkillIgnoreMatcher | None = None,
 ) -> ExportSnapshot:
     (
         agents,
@@ -676,6 +684,7 @@ def build_export_snapshot(
         shared_skills,
         include_workspace_skills=include_workspace_skills,
         error_cls=error_cls,
+        ignore_matcher=ignore_matcher,
     )
     channels, channel_keys, ordered_channel_ids = _build_channels(
         db,

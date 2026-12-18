@@ -21,6 +21,7 @@ from .openbot_files_writer import apply_files_changes
 from .planning import plan_openbot
 from .rendering import render_plan
 from .safe_storage import SafeStorageResolver
+from .skill_ignore import SkillIgnoreMatcher
 from .skills import index_shared_skills, sync_agent_workspace_skills
 
 
@@ -221,7 +222,8 @@ def apply_openbot(
 
     _, prev_managed_skills = load_binding_state(resolved_config, resolved_data_dir)
     desired = load_desired_state(resolved_config)
-    shared_skills = index_shared_skills(resolved_config)
+    ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_config)
+    shared_skills = index_shared_skills(resolved_config, ignore_matcher=ignore_matcher)
     target_owner = resolve_target_ownership(resolved_data_dir)
     effective_agents_root = (
         agents_root if agents_root is not None else default_agents_root(resolved_data_dir)
@@ -271,6 +273,7 @@ def apply_openbot(
             desired_managed,
             set(prev_managed_skills.get(agent_key, ())),
             owner=target_owner,
+            ignore_matcher=ignore_matcher,
         )
         sync_agent_workspace_instructions(
             workspace_path,
