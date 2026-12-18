@@ -31,6 +31,7 @@ from .local_state import (
 from .openbot_db import OpenBotDatabaseSnapshot, read_database_snapshot
 from .openbot_files import OpenBotFilesSnapshot, read_files_snapshot
 from .safe_storage import SafeStorageResolver
+from .skill_ignore import SkillIgnoreMatcher
 from .skills import resolve_agent_workspace_skills
 from .snapshot import build_export_snapshot
 
@@ -329,6 +330,7 @@ def plan_openbot(
     db = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     files = read_files_snapshot(resolved_data_dir, storage)
 
+    ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_config)
     return build_plan(
         desired=desired,
         db=db,
@@ -336,6 +338,7 @@ def plan_openbot(
         bindings=bindings,
         openbot_dir=resolved_data_dir,
         prev_managed_skills=prev_managed_skills,
+        ignore_matcher=ignore_matcher,
     )
 
 
@@ -347,6 +350,7 @@ def build_plan(
     bindings: Sequence[ResourceBinding],
     openbot_dir: Path,
     prev_managed_skills: dict[str, tuple[str, ...]] | None = None,
+    ignore_matcher: SkillIgnoreMatcher | None = None,
 ) -> Plan:
     desired_channel_keys = {str(c["key"]) for c in desired.channels}
     db_channel_ids = {str(c["id"]) for c in db.channels}
@@ -464,6 +468,7 @@ def build_plan(
     }
     raw_channel_by_id = {str(c["id"]): c for c in db.channels}
     desired_skill_digest_map = dict(desired.managed_skill_digests)
+    shared_skill_paths = {slug: Path(path) for slug, path in desired.shared_skill_paths}
     desired_instructions = dict(desired.agent_instructions)
     prev_managed = prev_managed_skills or {}
     current_agent_skills: dict[str, dict[str, str]] = {}
@@ -519,6 +524,8 @@ def build_plan(
                 workspace_path if isinstance(workspace_path, str) else None,
                 managed_desired_digests=desired_managed_map,
                 prev_managed_slugs=agent_prev_managed,
+                ignore_matcher=ignore_matcher,
+                shared_skill_paths=shared_skill_paths,
             )
         except PlanError as exc:
             workspace_skill_errors.extend(exc.errors)
