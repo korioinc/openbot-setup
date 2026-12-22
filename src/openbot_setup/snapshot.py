@@ -20,6 +20,8 @@ from .domain import (
     ResourceBinding,
     is_one_time_schedule,
     is_valid_agent_key,
+    normalize_channel_parallel_limit,
+    normalize_channel_retry_rule,
     resolve_agent_runtime_defaults,
 )
 from .errors import ExportError, OpenBotSetupError
@@ -199,6 +201,8 @@ def _agent_preferences(
         "fastMode",
     ):
         if opt_key in agent and agent[opt_key] is not None:
+            if opt_key == "allowNewChat" and not isinstance(agent[opt_key], bool):
+                continue
             prefs[opt_key] = agent[opt_key]
     if agent.get("memory") is False:
         prefs["memory"] = False
@@ -423,6 +427,12 @@ def _build_channels(
             channel_input["isolated"] = channel["isolated"]
         if channel.get("icon"):
             channel_input["icon"] = channel["icon"]
+        retry_rule = normalize_channel_retry_rule(channel.get("retryRule"))
+        if retry_rule is not None:
+            channel_input["retryRule"] = retry_rule
+        parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
+        if parallel_limit is not None:
+            channel_input["parallelLimit"] = parallel_limit
         if channel_id in files.pinned_channel_ids:
             channel_input["pinned"] = True
         channel_entries.append((channel_id, canonical_channel(channel_input)))

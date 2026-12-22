@@ -10,6 +10,8 @@
     ],
     "lead": "code-reviewer",
     "isolated": true,
+    "retryRule": "backup",
+    "parallelLimit": 4,
     "image": null,
     "archived": false,
     "pinned": true,

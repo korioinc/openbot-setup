@@ -1098,3 +1098,84 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             pre_snap = build_export_snapshot(pre_db, files)
             failed_snap = build_export_snapshot(failed_db, files)
             self.assertEqual(failed_snap.agents, pre_snap.agents)
+
+    def test_agent_allow_new_chat_override_inheritance_and_invalid_db_value(self) -> None:
+        files = _empty_files_snapshot()
+        cases: list[tuple[dict[str, Any], bool | None]] = [
+            ({"id": "agent-inherit", "name": "Inherit"}, None),
+            ({"id": "agent-on", "name": "On", "allowNewChat": True}, True),
+            ({"id": "agent-off", "name": "Off", "allowNewChat": False}, False),
+            ({"id": "agent-null", "name": "Null", "allowNewChat": None}, None),
+            ({"id": "agent-str", "name": "Str", "allowNewChat": "true"}, None),
+            ({"id": "agent-int", "name": "Int", "allowNewChat": 1}, None),
+            ({"id": "agent-zero", "name": "Zero", "allowNewChat": 0}, None),
+        ]
+        for raw_agent, expected in cases:
+            db = OpenBotDatabaseSnapshot(
+                schema_version=77,
+                agents=(raw_agent,),
+                agent_routines={},
+                channels=(),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            snap = build_export_snapshot(db, files)
+            prefs = snap.agents[0]["preferences"]
+            if expected is None:
+                self.assertNotIn("allowNewChat", prefs, msg=f"unexpected key for {raw_agent!r}")
+            else:
+                self.assertIs(prefs.get("allowNewChat"), expected, msg=f"wrong value for {raw_agent!r}")
+
+    def test_snapshot_channel_retry_rule_and_parallel_limit_defaults_and_invalid_db_values(self) -> None:
+        files = _empty_files_snapshot()
+        cases: list[tuple[dict[str, Any], str | None, int | None]] = [
+            ({}, None, None),
+            ({"retryRule": "wait", "parallelLimit": 2}, None, None),
+            ({"retryRule": "backup", "parallelLimit": 1}, "backup", 1),
+            ({"retryRule": "lead", "parallelLimit": 8, "leadAgentId": None}, "lead", 8),
+            ({"retryRule": "lead", "parallelLimit": 4, "leadAgentId": "agent-a"}, "lead", 4),
+            ({"retryRule": None, "parallelLimit": None}, None, None),
+            ({"retryRule": "", "parallelLimit": 0}, None, None),
+            ({"retryRule": "WAIT", "parallelLimit": 9}, None, None),
+            ({"retryRule": "invalid", "parallelLimit": -1}, None, None),
+            ({"retryRule": 1, "parallelLimit": True}, None, None),
+            ({"retryRule": True, "parallelLimit": False}, None, None),
+            ({"retryRule": ["backup"], "parallelLimit": "4"}, None, None),
+            ({"retryRule": "backup", "parallelLimit": 4.0}, "backup", None),
+        ]
+        for idx, (extra, expected_retry, expected_parallel) in enumerate(cases):
+            raw_channel: dict[str, Any] = {
+                "id": f"ch-{idx}",
+                "name": f"room-{idx}",
+                "members": [{"agentId": "agent-a"}],
+                "leadAgentId": "agent-a",
+                **extra,
+            }
+            db = OpenBotDatabaseSnapshot(
+                schema_version=77,
+                agents=({"id": "agent-a", "name": "Alpha"},),
+                agent_routines={},
+                channels=(raw_channel,),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            snap = build_export_snapshot(db, files)
+            exported = snap.channels[0]
+            if expected_retry is None:
+                self.assertNotIn("retryRule", exported, msg=f"unexpected retryRule for {extra!r}")
+            else:
+                self.assertEqual(exported.get("retryRule"), expected_retry, msg=f"wrong retryRule for {extra!r}")
+            if expected_parallel is None:
+                self.assertNotIn("parallelLimit", exported, msg=f"unexpected parallelLimit for {extra!r}")
+            else:
+                self.assertEqual(
+                    exported.get("parallelLimit"),
+                    expected_parallel,
+                    msg=f"wrong parallelLimit for {extra!r}",
+                )

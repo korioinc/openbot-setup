@@ -1371,3 +1371,205 @@ class PlanTests(unittest.TestCase):
             )
             self.assertEqual(plan_res.returncode, 1)
             self.assertIn("one-time routines", plan_res.stderr)
+
+    def test_plan_and_fmt_reject_non_boolean_allow_new_chat_and_default_true(self) -> None:
+        password = "plan-allow-new-chat-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            server_path = cfg_dir / "server.json"
+            server_obj = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertIs(server_obj["agentDefaults"]["allowNewChat"], True)
+
+            server_obj["agentDefaults"].pop("allowNewChat")
+            server_path.write_text(json.dumps(server_obj, indent=2) + "\n", encoding="utf-8")
+            desired = load_desired_state(cfg_dir)
+            self.assertIs(desired.server["agentDefaults"]["allowNewChat"], True)
+
+            for bad_value in ("true", "false", 1, 0, None, []):
+                server_bad = json.loads(server_path.read_text(encoding="utf-8"))
+                server_bad["agentDefaults"]["allowNewChat"] = bad_value
+                server_path.write_text(json.dumps(server_bad, indent=2) + "\n", encoding="utf-8")
+
+                meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+                meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                meta_a["preferences"]["allowNewChat"] = bad_value
+                meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+                with self.assertRaises(PlanError) as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertIn(
+                    "server.json.agentDefaults.allowNewChat: expected boolean",
+                    ctx.exception.errors,
+                    msg=f"server.json accepted {bad_value!r}",
+                )
+                self.assertIn(
+                    "agents/agent-a/metadata.json.preferences.allowNewChat: expected boolean",
+                    ctx.exception.errors,
+                    msg=f"metadata.json accepted {bad_value!r}",
+                )
+
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("server.json.agentDefaults.allowNewChat: expected boolean", fmt_res.stderr)
+            self.assertIn("agents/agent-a/metadata.json.preferences.allowNewChat: expected boolean", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("server.json.agentDefaults.allowNewChat: expected boolean", plan_res.stderr)
+            self.assertIn("agents/agent-a/metadata.json.preferences.allowNewChat: expected boolean", plan_res.stderr)
+
+    def test_channel_retry_rule_and_parallel_limit_validation_defaults_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        example_channels = {str(c["key"]): c for c in example_desired.channels}
+        self.assertEqual(example_channels["code-review"].get("retryRule"), "backup")
+        self.assertEqual(example_channels["code-review"].get("parallelLimit"), 4)
+        self.assertNotIn("retryRule", example_channels["engineering"])
+        self.assertNotIn("parallelLimit", example_channels["engineering"])
+
+        password = "plan-channel-retry-parallel-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            channels_path = cfg_dir / "channels.json"
+            original_channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertNotIn("retryRule", original_channels[0])
+            self.assertNotIn("parallelLimit", original_channels[0])
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            ch_db = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            ch_db["retryRule"] = "wait"
+            ch_db["parallelLimit"] = 2
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_db),),
+            )
+            conn.commit()
+            conn.close()
+
+            default_db_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(default_db_plan.operations, ())
+            self.assertEqual(default_db_plan.local_fingerprint, default_db_plan.remote_fingerprint)
+
+            explicit_defaults = json.loads(json.dumps(original_channels))
+            explicit_defaults[0]["retryRule"] = "wait"
+            explicit_defaults[0]["parallelLimit"] = 2
+            channels_path.write_text(json.dumps(explicit_defaults, indent=2) + "\n", encoding="utf-8")
+            explicit_default_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(explicit_default_plan.operations, ())
+            self.assertEqual(explicit_default_plan.local_fingerprint, default_db_plan.local_fingerprint)
+
+            updated = json.loads(json.dumps(original_channels))
+            updated[0]["retryRule"] = "backup"
+            updated[0]["parallelLimit"] = 6
+            updated.append(
+                {
+                    "key": "ch-new",
+                    "name": "new-room",
+                    "title": "",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": None,
+                    "retryRule": "lead",
+                    "parallelLimit": 1,
+                    "image": None,
+                    "archived": False,
+                    "routines": [],
+                }
+            )
+            channels_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            update_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            rendered = render_plan(update_plan)
+            self.assertIn('~ retryRule: null -> "backup"', rendered)
+            self.assertIn("~ parallelLimit: null -> 6", rendered)
+            self.assertIn('+ channel "ch-new"', rendered)
+            self.assertIn('+ retryRule: "lead"', rendered)
+            self.assertIn("+ parallelLimit: 1", rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            ch_db["retryRule"] = "backup"
+            ch_db["parallelLimit"] = 6
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_db),),
+            )
+            conn.commit()
+            conn.close()
+
+            channels_path.write_text(json.dumps(explicit_defaults, indent=2) + "\n", encoding="utf-8")
+            revert_explicit_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            channels_path.write_text(json.dumps(original_channels, indent=2) + "\n", encoding="utf-8")
+            revert_omitted_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(revert_explicit_plan.local_fingerprint, revert_omitted_plan.local_fingerprint)
+            self.assertEqual(render_plan(revert_explicit_plan), render_plan(revert_omitted_plan))
+            self.assertIn('~ retryRule: "backup" -> null', render_plan(revert_omitted_plan))
+            self.assertIn("~ parallelLimit: 6 -> null", render_plan(revert_omitted_plan))
+
+            for bad_retry in (None, "", "WAIT", "other", 1, True, []):
+                bad = json.loads(json.dumps(original_channels))
+                bad[0]["retryRule"] = bad_retry
+                channels_path.write_text(json.dumps(bad, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError) as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertIn(
+                    "channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'",
+                    ctx.exception.errors,
+                    msg=f"accepted bad retryRule {bad_retry!r}",
+                )
+
+            for bad_parallel in (None, True, False, 0, -1, 9, 2.5, "4", []):
+                bad = json.loads(json.dumps(original_channels))
+                bad[0]["parallelLimit"] = bad_parallel
+                channels_path.write_text(json.dumps(bad, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError) as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertIn(
+                    "channels.json[0].parallelLimit: expected integer between 1 and 8",
+                    ctx.exception.errors,
+                    msg=f"accepted bad parallelLimit {bad_parallel!r}",
+                )
+
+            both_bad = json.loads(json.dumps(original_channels))
+            both_bad[0]["retryRule"] = "invalid"
+            both_bad[0]["parallelLimit"] = 0
+            channels_path.write_text(json.dumps(both_bad, indent=2) + "\n", encoding="utf-8")
+
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'", fmt_res.stderr)
+            self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'", plan_res.stderr)
+            self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", plan_res.stderr)

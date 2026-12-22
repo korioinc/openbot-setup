@@ -14,7 +14,11 @@ from .constants import (
     AGENT_METADATA_FILENAME,
 )
 from .context import current_repository_root
-from .domain import is_one_time_schedule
+from .domain import (
+    is_one_time_schedule,
+    normalize_channel_parallel_limit,
+    normalize_channel_retry_rule,
+)
 from .errors import FormatError
 from .filesystem import is_regular_file, render_json_bytes, write_bytes_atomic
 from .local_state import (
@@ -182,6 +186,12 @@ def canonical_channel(channel: dict[str, Any]) -> dict[str, Any]:
         entry["isolated"] = channel["isolated"]
     if channel.get("icon"):
         entry["icon"] = channel["icon"]
+    retry_rule = normalize_channel_retry_rule(channel.get("retryRule"))
+    if retry_rule is not None:
+        entry["retryRule"] = retry_rule
+    parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
+    if parallel_limit is not None:
+        entry["parallelLimit"] = parallel_limit
     entry["image"] = None
     entry["archived"] = bool(channel.get("archived", False))
     if channel.get("pinned"):

@@ -102,6 +102,13 @@ MAX_WORKFLOWS = 200
 MAX_ROUTINES_TEXT_LIMIT = 8192
 ONE_TIME_ROUTINE_SCHEDULE_KIND = "once"
 
+CHANNEL_RETRY_RULES = ("wait", "backup", "lead")
+CHANNEL_RETRY_RULE_SET = frozenset(CHANNEL_RETRY_RULES)
+DEFAULT_CHANNEL_RETRY_RULE = "wait"
+CHANNEL_PARALLEL_LIMIT_MIN = 1
+CHANNEL_PARALLEL_LIMIT_MAX = 8
+DEFAULT_CHANNEL_PARALLEL_LIMIT = 2
+
 API_KEY_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 AGENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 AGENT_IMPORT_KEY_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -155,7 +162,7 @@ DEFAULT_SERVER_PREFERENCES = {
     "busyMessageMode": {"mode": "steer"},
     "agentDefaults": {
         "allowAutomation": False,
-        "allowNewChat": False,
+        "allowNewChat": True,
         "quickAcknowledgement": False,
         "planStartAfterMs": 10000,
         "automationRunsPerHour": 30,

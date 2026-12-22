@@ -4,7 +4,15 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from .constants import MAX_AGENT_KEY_LENGTH, ONE_TIME_ROUTINE_SCHEDULE_KIND
+from .constants import (
+    CHANNEL_PARALLEL_LIMIT_MAX,
+    CHANNEL_PARALLEL_LIMIT_MIN,
+    CHANNEL_RETRY_RULE_SET,
+    DEFAULT_CHANNEL_PARALLEL_LIMIT,
+    DEFAULT_CHANNEL_RETRY_RULE,
+    MAX_AGENT_KEY_LENGTH,
+    ONE_TIME_ROUTINE_SCHEDULE_KIND,
+)
 
 
 def is_valid_agent_key(key: str) -> bool:
@@ -22,6 +30,30 @@ def is_valid_agent_key(key: str) -> bool:
 
 def is_one_time_schedule(schedule: Any) -> bool:
     return isinstance(schedule, dict) and schedule.get("kind") == ONE_TIME_ROUTINE_SCHEDULE_KIND
+
+
+def is_valid_channel_retry_rule(value: Any) -> bool:
+    return isinstance(value, str) and value in CHANNEL_RETRY_RULE_SET
+
+
+def normalize_channel_retry_rule(value: Any) -> str | None:
+    if is_valid_channel_retry_rule(value) and value != DEFAULT_CHANNEL_RETRY_RULE:
+        return value
+    return None
+
+
+def is_valid_channel_parallel_limit(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and CHANNEL_PARALLEL_LIMIT_MIN <= value <= CHANNEL_PARALLEL_LIMIT_MAX
+    )
+
+
+def normalize_channel_parallel_limit(value: Any) -> int | None:
+    if is_valid_channel_parallel_limit(value) and value != DEFAULT_CHANNEL_PARALLEL_LIMIT:
+        return value
+    return None
 
 
 def _valid_runtime_override(value: Any) -> dict[str, Any] | None:

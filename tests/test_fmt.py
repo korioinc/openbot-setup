@@ -1052,6 +1052,10 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                         "archived": rng.choice((True, False)),
                         "routines": c_routines,
                     }
+                    if rng.random() < 0.7:
+                        ch_obj["retryRule"] = rng.choice(("wait", "backup", "lead"))
+                    if rng.random() < 0.7:
+                        ch_obj["parallelLimit"] = rng.randint(1, 8)
                     if rng.random() < 0.5:
                         ch_obj["pinned"] = rng.choice((True, False))
                     channels_out.append(ch_obj)
@@ -1422,3 +1426,102 @@ class FormatCliAndPropertyTests(unittest.TestCase):
 
             self.assertTrue((data_dir / SERVER_PREFERENCE_FILES["claudeCompactWindow"]).is_file())
             self.assertTrue((data_dir / SERVER_PREFERENCE_FILES["contextCompactionSizes"]).is_file())
+
+    def test_fmt_channel_retry_rule_and_parallel_limit_key_order_and_default_omission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            _write_minimal_config(cfg_dir)
+            agent_a_dir = cfg_dir / AGENTS_DIRNAME / "agent-a"
+            agent_a_dir.mkdir(parents=True)
+            (agent_a_dir / AGENT_METADATA_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "name": "Agent A",
+                        "title": "",
+                        "description": "",
+                        "avatarSeed": "seed-a",
+                        "avatarHue": 30,
+                        "avatar": None,
+                        "provider": "pi",
+                        "model": "local/gpt-test",
+                        "reasoningEffort": "high",
+                        "notifications": True,
+                        "skills": [],
+                        "mcpServers": [],
+                        "files": None,
+                        "routines": [],
+                        "preferences": {"autoApprove": True},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "channels.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "routines": [],
+                            "archived": False,
+                            "image": None,
+                            "parallelLimit": 2,
+                            "retryRule": "wait",
+                            "isolated": True,
+                            "lead": "agent-a",
+                            "members": ["agent-a"],
+                            "instructions": "",
+                            "title": "",
+                            "name": "defaults-room",
+                            "key": "ch-defaults",
+                        },
+                        {
+                            "routines": [],
+                            "archived": False,
+                            "image": None,
+                            "parallelLimit": 5,
+                            "retryRule": "backup",
+                            "icon": {"name": "code", "hue": 55},
+                            "isolated": False,
+                            "lead": "agent-a",
+                            "members": ["agent-a"],
+                            "instructions": "",
+                            "title": "",
+                            "name": "custom-room",
+                            "key": "ch-custom",
+                        },
+                    ],
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            fp_before = load_desired_state(cfg_dir).fingerprint
+            res = format_openbot(config_dir=cfg_dir)
+            self.assertIn("channels.json", res.changed_files)
+            self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before)
+
+            channels = json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["key"] for c in channels], ["ch-custom", "ch-defaults"])
+            self.assertEqual(
+                list(channels[0].keys()),
+                [
+                    "key",
+                    "name",
+                    "title",
+                    "instructions",
+                    "members",
+                    "lead",
+                    "isolated",
+                    "icon",
+                    "retryRule",
+                    "parallelLimit",
+                    "image",
+                    "archived",
+                    "routines",
+                ],
+            )
+            self.assertEqual(channels[0]["retryRule"], "backup")
+            self.assertEqual(channels[0]["parallelLimit"], 5)
+            self.assertNotIn("retryRule", channels[1])
+            self.assertNotIn("parallelLimit", channels[1])
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)

@@ -11,13 +11,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .constants import RESERVED_AGENT_IDS, RUN_MARKER_FILENAME, RUN_MARKER_STALE_SECONDS
+from .constants import (
+    DEFAULT_CHANNEL_PARALLEL_LIMIT,
+    DEFAULT_CHANNEL_RETRY_RULE,
+    RESERVED_AGENT_IDS,
+    RUN_MARKER_FILENAME,
+    RUN_MARKER_STALE_SECONDS,
+)
 from .context import default_agents_root
 from .domain import (
     DesiredState,
     Plan,
     active_agent_runtime_override,
     is_one_time_schedule,
+    is_valid_channel_parallel_limit,
+    normalize_channel_parallel_limit,
+    normalize_channel_retry_rule,
     resolve_agent_runtime_defaults,
 )
 from .errors import ApplyError
@@ -243,6 +252,27 @@ def _apply_desired_channel_fields(
         record["icon"] = desired_channel["icon"]
     else:
         record.pop("icon", None)
+    retry_rule = normalize_channel_retry_rule(desired_channel.get("retryRule"))
+    if retry_rule is not None:
+        record["retryRule"] = retry_rule
+    elif (
+        existing_channel is not None
+        and existing_channel.get("retryRule") == DEFAULT_CHANNEL_RETRY_RULE
+    ):
+        record["retryRule"] = DEFAULT_CHANNEL_RETRY_RULE
+    else:
+        record.pop("retryRule", None)
+    parallel_limit = normalize_channel_parallel_limit(desired_channel.get("parallelLimit"))
+    if parallel_limit is not None:
+        record["parallelLimit"] = parallel_limit
+    elif (
+        existing_channel is not None
+        and is_valid_channel_parallel_limit(existing_channel.get("parallelLimit"))
+        and existing_channel.get("parallelLimit") == DEFAULT_CHANNEL_PARALLEL_LIMIT
+    ):
+        record["parallelLimit"] = DEFAULT_CHANNEL_PARALLEL_LIMIT
+    else:
+        record.pop("parallelLimit", None)
     record["archived"] = bool(desired_channel.get("archived", False))
     existing_created = existing_channel.get("createdAt") if existing_channel is not None else None
     record["createdAt"] = (
