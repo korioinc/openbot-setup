@@ -12,6 +12,9 @@ from .constants import (
     AGENT_INSTRUCTIONS_FILENAME,
     AGENT_METADATA_FILENAME,
     API_KEY_NAME_PATTERN,
+    CHANNEL_PARALLEL_LIMIT_MAX,
+    CHANNEL_PARALLEL_LIMIT_MIN,
+    CHANNEL_RETRY_RULES,
     CONTEXT_COMPACTION_SIZE_MAX_TOKENS,
     CONTEXT_COMPACTION_SIZE_MIN_TOKENS,
     CONTEXT_COMPACTION_SIZE_PROVIDER_SET,
@@ -29,7 +32,14 @@ from .constants import (
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
 )
-from .domain import DesiredState, is_valid_agent_key
+from .domain import (
+    DesiredState,
+    is_valid_agent_key,
+    is_valid_channel_parallel_limit,
+    is_valid_channel_retry_rule,
+    normalize_channel_parallel_limit,
+    normalize_channel_retry_rule,
+)
 from .errors import ExportError, PlanError, raise_if_errors
 from .filesystem import is_regular_directory, is_regular_file, read_utf8_text
 from .skill_ignore import SkillIgnoreMatcher
@@ -251,6 +261,12 @@ def normalize_channel_for_plan(channel: dict[str, Any]) -> dict[str, Any]:
         normalized["isolated"] = channel["isolated"]
     if channel.get("icon"):
         normalized["icon"] = channel["icon"]
+    retry_rule = normalize_channel_retry_rule(channel.get("retryRule"))
+    if retry_rule is not None:
+        normalized["retryRule"] = retry_rule
+    parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
+    if parallel_limit is not None:
+        normalized["parallelLimit"] = parallel_limit
     if channel.get("pinned"):
         normalized["pinned"] = True
     return normalized
@@ -529,6 +545,12 @@ def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(value, dict):
                 errors.append(f"server.json.{key}: expected JSON object")
                 continue
+            if key == "agentDefaults" and "allowNewChat" in value:
+                _check_bool(
+                    value["allowNewChat"],
+                    "server.json.agentDefaults.allowNewChat",
+                    errors,
+                )
             merged[key] = {**merged[key], **copy.deepcopy(value)}
         else:
             merged[key] = copy.deepcopy(value)
@@ -747,6 +769,12 @@ def _load_agents(
             )
         prefs = _check_dict(agent.get("preferences", {}), f"{label}.preferences", errors)
         if prefs is not None:
+            if "allowNewChat" in prefs:
+                _check_bool(
+                    prefs["allowNewChat"],
+                    f"{label}.preferences.allowNewChat",
+                    errors,
+                )
             if "pinned" in prefs:
                 _check_bool(prefs["pinned"], f"{label}.preferences.pinned", errors)
             if "apiKeyNames" in prefs:
@@ -830,6 +858,14 @@ def _load_channels(
             )
         if "pinned" in channel:
             _check_bool(channel["pinned"], f"{label}.pinned", errors)
+        if "retryRule" in channel and not is_valid_channel_retry_rule(channel["retryRule"]):
+            allowed_rules = ", ".join(repr(rule) for rule in CHANNEL_RETRY_RULES)
+            errors.append(f"{label}.retryRule: expected one of {allowed_rules}")
+        if "parallelLimit" in channel and not is_valid_channel_parallel_limit(channel["parallelLimit"]):
+            errors.append(
+                f"{label}.parallelLimit: expected integer between "
+                f"{CHANNEL_PARALLEL_LIMIT_MIN} and {CHANNEL_PARALLEL_LIMIT_MAX}"
+            )
         channels.append(copy.deepcopy(channel))
     return channels, channel_key_set, True
 

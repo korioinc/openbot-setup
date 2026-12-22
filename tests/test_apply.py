@@ -26,6 +26,9 @@ from openbot_setup.constants import (
     AGENT_API_KEYS_DIRNAME,
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     APPROVAL_AUTOMATION_FILES,
+    CHANNEL_PARALLEL_LIMIT_MAX,
+    CHANNEL_PARALLEL_LIMIT_MIN,
+    CHANNEL_RETRY_RULES,
     DEFAULT_SERVER_PREFERENCES,
     MAX_AGENT_INSTRUCTIONS_CHARS,
     MCP_ACCESS_FILENAME,
@@ -50,6 +53,7 @@ from openbot_setup.domain import Plan
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.filesystem import ensure_directory, resolve_target_ownership
+from openbot_setup.formatting import format_openbot
 from openbot_setup.local_state import load_desired_state
 from openbot_setup.openbot_db_writer import apply_database_changes, check_openbot_not_running
 from openbot_setup.openbot_files import (
@@ -135,6 +139,14 @@ def _assert_valid_channel_record(
         test_case.assertTrue(bool(member.get("agentId")))
     lead_id = payload.get("leadAgentId")
     test_case.assertTrue(lead_id is None or isinstance(lead_id, str))
+    if "retryRule" in payload:
+        test_case.assertIn(payload["retryRule"], CHANNEL_RETRY_RULES)
+    if "parallelLimit" in payload:
+        parallel_limit = payload["parallelLimit"]
+        test_case.assertIsInstance(parallel_limit, int)
+        test_case.assertNotIsInstance(parallel_limit, bool)
+        test_case.assertGreaterEqual(parallel_limit, CHANNEL_PARALLEL_LIMIT_MIN)
+        test_case.assertLessEqual(parallel_limit, CHANNEL_PARALLEL_LIMIT_MAX)
     test_case.assertIsInstance(payload.get("archived"), bool)
     revision = payload.get("revision")
     test_case.assertIsInstance(revision, int)
@@ -4903,3 +4915,498 @@ class ApplyTests(unittest.TestCase):
                     plan_openbot(config_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password).operations,
                     (),
                 )
+
+    def test_property_allow_new_chat_defaults_overrides_and_effective_permission_roundtrip(self) -> None:
+        rng = random.Random(20261222)
+        password = "apply-prop-allow-new-chat-pw"
+        server_modes = ("missing", "partial", "true", "false", "bad_value", "bad_version")
+        agent_modes: tuple[Any, ...] = (None, True, False, "invalid", 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for step in range(20):
+                src_dir = root / f"src-{step}"
+                src_dir.mkdir()
+                _seed_full_openbot_dir(src_dir, lambda s: _encrypt_host_secret(s, password))
+
+                server_mode = (
+                    server_modes[step] if step < len(server_modes) else rng.choice(server_modes)
+                )
+                defaults_path = src_dir / SERVER_PREFERENCE_FILES["agentDefaults"]
+                if server_mode == "missing":
+                    defaults_path.unlink(missing_ok=True)
+                elif server_mode == "partial":
+                    defaults_path.write_text(json.dumps({"version": 1}), encoding="utf-8")
+                elif server_mode == "true":
+                    defaults_path.write_text(
+                        json.dumps({"version": 1, "allowNewChat": True}),
+                        encoding="utf-8",
+                    )
+                elif server_mode == "false":
+                    defaults_path.write_text(
+                        json.dumps({"version": 1, "allowNewChat": False}),
+                        encoding="utf-8",
+                    )
+                elif server_mode == "bad_value":
+                    defaults_path.write_text(
+                        json.dumps({"version": 1, "allowNewChat": "false"}),
+                        encoding="utf-8",
+                    )
+                elif server_mode == "bad_version":
+                    defaults_path.write_text(
+                        json.dumps({"version": True, "allowNewChat": False}),
+                        encoding="utf-8",
+                    )
+
+                expected_server_default = server_mode != "false"
+                raw_overrides = {
+                    "agent-a": rng.choice(agent_modes),
+                    "agent-b": rng.choice(agent_modes),
+                }
+                expected_overrides = {
+                    aid: (val if isinstance(val, bool) else None)
+                    for aid, val in raw_overrides.items()
+                }
+
+                db_path = src_dir / OPENBOT_DB_FILENAME
+                conn = sqlite3.connect(db_path)
+                for aid, raw_val in raw_overrides.items():
+                    rec = json.loads(
+                        conn.execute(
+                            "SELECT agent_json FROM projection_agents WHERE agent_id = ?",
+                            (aid,),
+                        ).fetchone()[0]
+                    )
+                    if raw_val is None:
+                        rec.pop("allowNewChat", None)
+                    else:
+                        rec["allowNewChat"] = raw_val
+                    conn.execute(
+                        "UPDATE projection_agents SET agent_json = ? WHERE agent_id = ?",
+                        (json.dumps(rec), aid),
+                    )
+                conn.commit()
+                conn.close()
+
+                cfg_dir = root / f"cfg-{step}"
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+
+                exported_server = json.loads((cfg_dir / "server.json").read_text(encoding="utf-8"))
+                self.assertIs(
+                    exported_server["agentDefaults"]["allowNewChat"],
+                    expected_server_default,
+                )
+                for aid, exp_override in expected_overrides.items():
+                    meta = json.loads(
+                        (cfg_dir / "agents" / aid / "metadata.json").read_text(encoding="utf-8")
+                    )
+                    prefs = meta["preferences"]
+                    if exp_override is None:
+                        self.assertNotIn("allowNewChat", prefs)
+                    else:
+                        self.assertIs(prefs.get("allowNewChat"), exp_override)
+
+                fmt_res = format_openbot(config_dir=cfg_dir, check=True)
+                self.assertFalse(fmt_res.changed)
+
+                src_plan = plan_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=src_dir,
+                    vault_key=password,
+                )
+                self.assertEqual(src_plan.operations, ())
+
+                fresh_cfg = root / f"fresh-cfg-{step}"
+                shutil.copytree(cfg_dir, fresh_cfg)
+                binding_path(fresh_cfg).unlink()
+                shutil.rmtree(fresh_cfg / "skills" / ".cache", ignore_errors=True)
+                fresh_dir = root / f"fresh-{step}"
+                fresh_dir.mkdir()
+                create_empty_v73_db(fresh_dir / OPENBOT_DB_FILENAME)
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"fresh-ws-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                fresh_defaults = json.loads(
+                    (fresh_dir / SERVER_PREFERENCE_FILES["agentDefaults"]).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(fresh_defaults["version"], 1)
+                self.assertIs(fresh_defaults["allowNewChat"], expected_server_default)
+
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                fresh_agents = {
+                    rec["name"]: rec
+                    for (raw,) in conn.execute("SELECT agent_json FROM projection_agents").fetchall()
+                    for rec in (json.loads(raw),)
+                }
+                conn.close()
+                for name, aid in (("Agent A", "agent-a"), ("Agent B", "agent-b")):
+                    rec = fresh_agents[name]
+                    exp_override = expected_overrides[aid]
+                    if exp_override is None:
+                        self.assertNotIn("allowNewChat", rec)
+                    else:
+                        self.assertIs(rec.get("allowNewChat"), exp_override)
+                    effective_before = (
+                        exp_override if exp_override is not None else expected_server_default
+                    )
+                    effective_after = (
+                        rec["allowNewChat"]
+                        if isinstance(rec.get("allowNewChat"), bool)
+                        else fresh_defaults["allowNewChat"]
+                    )
+                    self.assertIs(effective_after, effective_before)
+
+                self.assertEqual(
+                    plan_openbot(
+                        config_dir=fresh_cfg,
+                        openbot_data_dir=fresh_dir,
+                        vault_key=password,
+                    ).operations,
+                    (),
+                )
+                re_export = export_openbot(
+                    output_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                )
+                self.assertFalse(re_export.changed)
+
+                next_server_default = not expected_server_default
+                next_a_override = rng.choice((None, True, False))
+                server_path = fresh_cfg / "server.json"
+                server_data = json.loads(server_path.read_text(encoding="utf-8"))
+                server_data["agentDefaults"]["allowNewChat"] = next_server_default
+                server_path.write_text(json.dumps(server_data, indent=2) + "\n", encoding="utf-8")
+
+                meta_a_path = fresh_cfg / "agents" / "agent-a" / "metadata.json"
+                meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                if next_a_override is None:
+                    meta_a["preferences"].pop("allowNewChat", None)
+                else:
+                    meta_a["preferences"]["allowNewChat"] = next_a_override
+                meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"fresh-ws-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                updated_defaults = json.loads(
+                    (fresh_dir / SERVER_PREFERENCE_FILES["agentDefaults"]).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertIs(updated_defaults["allowNewChat"], next_server_default)
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                updated_a = json.loads(
+                    conn.execute(
+                        "SELECT agent_json FROM projection_agents WHERE json_extract(agent_json, '$.name') = 'Agent A'"
+                    ).fetchone()[0]
+                )
+                conn.close()
+                if next_a_override is None:
+                    self.assertNotIn("allowNewChat", updated_a)
+                else:
+                    self.assertIs(updated_a.get("allowNewChat"), next_a_override)
+                self.assertEqual(
+                    plan_openbot(
+                        config_dir=fresh_cfg,
+                        openbot_data_dir=fresh_dir,
+                        vault_key=password,
+                    ).operations,
+                    (),
+                )
+
+    def test_apply_rejects_non_boolean_allow_new_chat_before_mutation(self) -> None:
+        password = "apply-invalid-allow-new-chat-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            db_before = (data_dir / OPENBOT_DB_FILENAME).read_bytes()
+            defaults_path = data_dir / SERVER_PREFERENCE_FILES["agentDefaults"]
+            defaults_existed = defaults_path.exists()
+
+            server_path = cfg_dir / "server.json"
+            server_data = json.loads(server_path.read_text(encoding="utf-8"))
+            server_data["agentDefaults"]["allowNewChat"] = "yes"
+            server_path.write_text(json.dumps(server_data, indent=2) + "\n", encoding="utf-8")
+
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["preferences"]["allowNewChat"] = 1
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(PlanError) as ctx:
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn("server.json.agentDefaults.allowNewChat: expected boolean", ctx.exception.errors)
+            self.assertIn(
+                "agents/agent-a/metadata.json.preferences.allowNewChat: expected boolean",
+                ctx.exception.errors,
+            )
+            self.assertEqual((data_dir / OPENBOT_DB_FILENAME).read_bytes(), db_before)
+            self.assertEqual(defaults_path.exists(), defaults_existed)
+
+    def test_property_channel_retry_rule_and_parallel_limit_roundtrip_and_default_preservation(self) -> None:
+        rng = random.Random(2026122201)
+        password = "apply-prop-ch-retry-parallel-pw"
+        raw_retry_choices: tuple[Any, ...] = (None, "wait", "backup", "lead", "invalid", 1)
+        raw_parallel_choices: tuple[Any, ...] = (None, 1, 2, 3, 4, 8, 0, 9, True, "4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for step in range(20):
+                src_dir = root / f"src-{step}"
+                src_dir.mkdir()
+                _seed_full_openbot_dir(src_dir, lambda s: _encrypt_host_secret(s, password))
+
+                raw_retry = (
+                    raw_retry_choices[step] if step < len(raw_retry_choices) else rng.choice(raw_retry_choices)
+                )
+                raw_parallel = (
+                    raw_parallel_choices[step] if step < len(raw_parallel_choices) else rng.choice(raw_parallel_choices)
+                )
+                expected_retry = raw_retry if raw_retry in ("backup", "lead") else None
+                expected_parallel = (
+                    raw_parallel
+                    if isinstance(raw_parallel, int)
+                    and not isinstance(raw_parallel, bool)
+                    and 1 <= raw_parallel <= 8
+                    and raw_parallel != 2
+                    else None
+                )
+
+                src_db = src_dir / OPENBOT_DB_FILENAME
+                conn = sqlite3.connect(src_db)
+                ch_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+                )
+                if raw_retry is None:
+                    ch_rec.pop("retryRule", None)
+                else:
+                    ch_rec["retryRule"] = raw_retry
+                if raw_parallel is None:
+                    ch_rec.pop("parallelLimit", None)
+                else:
+                    ch_rec["parallelLimit"] = raw_parallel
+                conn.execute(
+                    "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                    (json.dumps(ch_rec),),
+                )
+                conn.commit()
+                conn.close()
+
+                cfg_dir = root / f"cfg-{step}"
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                exported_channels = json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(exported_channels), 1)
+                if expected_retry is None:
+                    self.assertNotIn("retryRule", exported_channels[0])
+                else:
+                    self.assertEqual(exported_channels[0]["retryRule"], expected_retry)
+                if expected_parallel is None:
+                    self.assertNotIn("parallelLimit", exported_channels[0])
+                else:
+                    self.assertEqual(exported_channels[0]["parallelLimit"], expected_parallel)
+
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+                src_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                self.assertEqual(src_plan.operations, ())
+
+                fresh_dir = root / f"fresh-{step}"
+                fresh_dir.mkdir()
+                create_empty_v73_db(fresh_dir / OPENBOT_DB_FILENAME)
+                fresh_cfg = root / f"fresh-cfg-{step}"
+                shutil.copytree(cfg_dir, fresh_cfg, ignore=shutil.ignore_patterns(".cache"))
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"agents-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                assert_valid_openbot_db_records(self, fresh_dir / OPENBOT_DB_FILENAME)
+
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                applied_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels").fetchone()[0]
+                )
+                conn.close()
+                if expected_retry is None:
+                    self.assertNotIn("retryRule", applied_rec)
+                else:
+                    self.assertEqual(applied_rec.get("retryRule"), expected_retry)
+                if expected_parallel is None:
+                    self.assertNotIn("parallelLimit", applied_rec)
+                else:
+                    self.assertEqual(applied_rec.get("parallelLimit"), expected_parallel)
+
+                self.assertEqual(
+                    plan_openbot(config_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password).operations,
+                    (),
+                )
+                reexport = export_openbot(output_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password)
+                self.assertFalse(reexport.changed)
+
+                next_retry = rng.choice((None, "wait", "backup", "lead"))
+                next_parallel = rng.choice((None, 1, 2, 3, 5, 8))
+                desired_channels = json.loads((fresh_cfg / "channels.json").read_text(encoding="utf-8"))
+                if next_retry is None:
+                    desired_channels[0].pop("retryRule", None)
+                else:
+                    desired_channels[0]["retryRule"] = next_retry
+                if next_parallel is None:
+                    desired_channels[0].pop("parallelLimit", None)
+                else:
+                    desired_channels[0]["parallelLimit"] = next_parallel
+                (fresh_cfg / "channels.json").write_text(
+                    json.dumps(desired_channels, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"agents-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                assert_valid_openbot_db_records(self, fresh_dir / OPENBOT_DB_FILENAME)
+
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                updated_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels").fetchone()[0]
+                )
+                conn.close()
+                expected_next_retry = next_retry if next_retry in ("backup", "lead") else None
+                expected_next_parallel = next_parallel if next_parallel not in (None, 2) else None
+                if expected_next_retry is None:
+                    self.assertNotIn("retryRule", updated_rec)
+                else:
+                    self.assertEqual(updated_rec.get("retryRule"), expected_next_retry)
+                if expected_next_parallel is None:
+                    self.assertNotIn("parallelLimit", updated_rec)
+                else:
+                    self.assertEqual(updated_rec.get("parallelLimit"), expected_next_parallel)
+
+                self.assertEqual(
+                    plan_openbot(config_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password).operations,
+                    (),
+                )
+
+            untouched_dir = root / "untouched-openbot"
+            untouched_dir.mkdir()
+            _seed_full_openbot_dir(untouched_dir, lambda s: _encrypt_host_secret(s, password))
+            untouched_cfg = root / "untouched-cfg"
+            export_openbot(output_dir=untouched_cfg, openbot_data_dir=untouched_dir, vault_key=password)
+
+            conn = sqlite3.connect(untouched_dir / OPENBOT_DB_FILENAME)
+            ch_row = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            ch_row["retryRule"] = "wait"
+            ch_row["parallelLimit"] = 2
+            rev_before = ch_row["revision"]
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_row),),
+            )
+            events_before = conn.execute(
+                "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_type = 'channel' AND aggregate_id = 'ch-1'"
+            ).fetchone()[0]
+            conn.commit()
+            conn.close()
+
+            meta_a_path = untouched_cfg / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["title"] = "Updated Title Only"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            untouched_plan = plan_openbot(
+                config_dir=untouched_cfg,
+                openbot_data_dir=untouched_dir,
+                vault_key=password,
+            )
+            self.assertEqual([(op.resource_type, op.key) for op in untouched_plan.operations], [("agent", "agent-a")])
+
+            apply_openbot(
+                config_dir=untouched_cfg,
+                openbot_data_dir=untouched_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "untouched-agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(untouched_dir / OPENBOT_DB_FILENAME)
+            ch_after = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            events_after = conn.execute(
+                "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_type = 'channel' AND aggregate_id = 'ch-1'"
+            ).fetchone()[0]
+            conn.close()
+            self.assertEqual(ch_after["revision"], rev_before)
+            self.assertEqual(ch_after["retryRule"], "wait")
+            self.assertEqual(ch_after["parallelLimit"], 2)
+            self.assertEqual(events_after, events_before)
+
+    def test_apply_rejects_invalid_channel_retry_rule_and_parallel_limit_before_mutation(self) -> None:
+        password = "apply-invalid-ch-retry-parallel-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            db_before = (data_dir / OPENBOT_DB_FILENAME).read_bytes()
+            channels_path = cfg_dir / "channels.json"
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            channels[0]["retryRule"] = "auto"
+            channels[0]["parallelLimit"] = 9
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(PlanError) as ctx:
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn("channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'", ctx.exception.errors)
+            self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", ctx.exception.errors)
+            self.assertEqual((data_dir / OPENBOT_DB_FILENAME).read_bytes(), db_before)

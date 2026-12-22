@@ -636,3 +636,39 @@ class OpenBotFilesTests(unittest.TestCase):
                     {"provider": "pi", "tokens": 600_000},
                 ],
             )
+
+    def test_agent_defaults_allow_new_chat_default_true_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            defaults_path = data_dir / SERVER_PREFERENCE_FILES["agentDefaults"]
+
+            self.assertIs(DEFAULT_SERVER_PREFERENCES["agentDefaults"]["allowNewChat"], True)
+            self.assertIs(read_server_preferences(data_dir)["agentDefaults"]["allowNewChat"], True)
+
+            defaults_path.write_text(json.dumps({"version": 1}), encoding="utf-8")
+            self.assertIs(read_server_preferences(data_dir)["agentDefaults"]["allowNewChat"], True)
+
+            for explicit in (False, True):
+                defaults_path.write_text(
+                    json.dumps({"version": 1, "allowNewChat": explicit}),
+                    encoding="utf-8",
+                )
+                self.assertIs(
+                    read_server_preferences(data_dir)["agentDefaults"]["allowNewChat"],
+                    explicit,
+                )
+
+            for bad_payload in (
+                {"version": 1, "allowNewChat": "false"},
+                {"version": 1, "allowNewChat": 0},
+                {"version": 1, "allowNewChat": 1},
+                {"version": 1, "allowNewChat": None},
+                {"version": True, "allowNewChat": False},
+                {"version": 2, "allowNewChat": False},
+            ):
+                defaults_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+                self.assertIs(
+                    read_server_preferences(data_dir)["agentDefaults"]["allowNewChat"],
+                    True,
+                    msg=f"failed fallback for {bad_payload!r}",
+                )

@@ -172,7 +172,11 @@ def read_server_preferences(data_dir: Path) -> dict[str, Any]:
         data_dir / SERVER_PREFERENCE_FILES["agentDefaults"],
         "agent defaults",
     )
-    if agent_defaults is not None and agent_defaults.get("version") == 1:
+    if (
+        agent_defaults is not None
+        and _is_int(agent_defaults.get("version"))
+        and agent_defaults.get("version") == 1
+    ):
         merged = dict(prefs["agentDefaults"])
         for bool_key in (
             "allowAutomation",
