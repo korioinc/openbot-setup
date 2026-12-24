@@ -47,6 +47,10 @@ def is_one_time_schedule(schedule: Any) -> bool:
     return isinstance(schedule, dict) and schedule.get("kind") == ONE_TIME_ROUTINE_SCHEDULE_KIND
 
 
+def is_managed_routine(schedule: Any, active: Any) -> bool:
+    return bool(active) and not is_one_time_schedule(schedule)
+
+
 def is_valid_channel_retry_rule(value: Any) -> bool:
     return isinstance(value, str) and value in CHANNEL_RETRY_RULE_SET
 

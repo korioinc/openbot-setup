@@ -520,7 +520,8 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             ),
             agent_routines={
                 "agent-1": [
-                    _routine("r-z", active=False),
+                    _routine("r-z", active=True),
+                    _routine("r-paused", active=False),
                     _routine("o-z", once=True, active=True),
                     _routine("r-a", active=True),
                     _routine("o-a", once=True, active=False),
@@ -542,7 +543,8 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             ),
             channel_routines={
                 "ch-a-id": [
-                    _routine("cr-z", active=False),
+                    _routine("cr-z", active=True),
+                    _routine("cr-paused", active=False),
                     _routine("co-z", once=True, active=True),
                     _routine("cr-a", active=True),
                     _routine("co-a", once=True, active=False),
@@ -550,12 +552,14 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             },
             mcp_servers=(),
             routine_flow_links=(
+                {"id": "l4", "routineId": "r-paused", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "paused"},
                 {"id": "l3", "routineId": "o-z", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "once"},
                 {"id": "l2", "routineId": "r-z", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "2"},
                 {"id": "l1", "routineId": "r-a", "fromAgentId": "agent-1", "toAgentId": "agent-2", "instruction": "1"},
             ),
             routine_flow_positions={
                 "agent-1": [
+                    {"nodeKey": "routine:r-paused", "x": 40.0, "y": 40.0},
                     {"nodeKey": "routine:o-z", "x": 30.0, "y": 30.0},
                     {"nodeKey": "routine:r-z", "x": 20.0, "y": 20.0},
                     {"nodeKey": "agent:agent-2", "x": 10.0, "y": 10.0},
@@ -572,14 +576,14 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         )
         snap = build_export_snapshot(db, _empty_files_snapshot())
         self.assertEqual([r["key"] for r in snap.agents[0]["routines"]], ["r-a", "r-z"])
-        self.assertEqual([r["active"] for r in snap.agents[0]["routines"]], [True, False])
+        self.assertEqual([r["active"] for r in snap.agents[0]["routines"]], [True, True])
         self.assertNotIn("oneTimeRoutines", snap.agents[0])
         self.assertEqual([c["key"] for c in snap.channels], ["ch-a-id", "ch-z-id"])
         self.assertEqual(snap.channel_ids, ("ch-a-id", "ch-z-id"))
         self.assertEqual(snap.channels[0]["members"], ["alpha", "beta"])
         self.assertEqual(snap.channels[1]["members"], ["beta", "alpha"])
         self.assertEqual([r["key"] for r in snap.channels[0]["routines"]], ["cr-a", "cr-z"])
-        self.assertEqual([r["active"] for r in snap.channels[0]["routines"]], [True, False])
+        self.assertEqual([r["active"] for r in snap.channels[0]["routines"]], [True, True])
         self.assertNotIn("oneTimeRoutines", snap.channels[0])
         self.assertEqual([w["title"] for w in snap.workflows], ["Alpha WF", "Zeta WF"])
         self.assertEqual(snap.workflow_ids, ("wf-a", "wf-z"))
