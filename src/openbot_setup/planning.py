@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from .bindings import load_binding_state
-from .constants import MAX_CHANNELS, MAX_WORKFLOWS, OPENBOT_DB_FILENAME, RESERVED_AGENT_IDS
+from .constants import (
+    AGENT_MEMORY_APPS,
+    MAX_CHANNELS,
+    MAX_WORKFLOWS,
+    OPENBOT_DB_FILENAME,
+    RESERVED_AGENT_IDS,
+)
 from .domain import (
     DesiredState,
     FieldChange,
@@ -16,6 +22,10 @@ from .domain import (
     Plan,
     ResourceBinding,
     ResourceMatch,
+    agent_memory_app_server_id,
+    agent_memory_source_record_for_db,
+    build_agent_memory_app_mcp_record,
+    desired_agent_memory_source,
 )
 from .errors import PlanError, raise_if_errors
 from .local_state import (
@@ -178,6 +188,51 @@ def _agent_missing_stored_fields(raw_agent: dict[str, Any]) -> tuple[str, ...]:
     if not isinstance(raw_agent.get("workspacePath"), str) or not raw_agent["workspacePath"]:
         missing.append("workspacePath")
     return tuple(sorted(missing))
+
+
+def _agent_memory_source_repair_issues(
+    raw_agent: dict[str, Any],
+    desired_agent: dict[str, Any],
+    agent_id: str,
+    db: OpenBotDatabaseSnapshot,
+    files: OpenBotFilesSnapshot,
+) -> tuple[str, ...]:
+    desired_ms = desired_agent_memory_source(desired_agent.get("preferences"))
+    issues: list[str] = []
+    if desired_ms is None:
+        if "memorySource" in raw_agent:
+            issues.append("staleMemorySource")
+        for app in AGENT_MEMORY_APPS:
+            stale_id = agent_memory_app_server_id(app, agent_id)
+            if stale_id in db.memory_app_mcp_servers:
+                issues.append(f"staleMemoryServer:{app}")
+            elif stale_id in files.mcp_server_agents:
+                issues.append(f"staleMemoryAccess:{app}")
+        return tuple(sorted(issues))
+
+    expected_source = agent_memory_source_record_for_db(desired_ms, agent_id)
+    if raw_agent.get("memory") is False or raw_agent.get("memorySource") != expected_source:
+        issues.append("memorySource")
+
+    expected_server = build_agent_memory_app_mcp_record(desired_ms, agent_id)
+    expected_server_id = str(expected_server["id"])
+    actual_server = db.memory_app_mcp_servers.get(expected_server_id)
+    if actual_server != expected_server:
+        issues.append("memorySourceServer")
+
+    if files.mcp_server_agents.get(expected_server_id) != frozenset():
+        issues.append("memorySourceAccess")
+
+    for app in AGENT_MEMORY_APPS:
+        other_id = agent_memory_app_server_id(app, agent_id)
+        if other_id == expected_server_id:
+            continue
+        if other_id in db.memory_app_mcp_servers:
+            issues.append(f"staleMemoryServer:{app}")
+        elif other_id in files.mcp_server_agents:
+            issues.append(f"staleMemoryAccess:{app}")
+
+    return tuple(sorted(issues))
 
 
 def _channel_missing_stored_fields(raw_channel: dict[str, Any]) -> tuple[str, ...]:
@@ -557,6 +612,24 @@ def build_plan(
                 FieldChange(
                     field="storedProfile",
                     before=f"missing {','.join(missing_stored)}",
+                    after="valid",
+                )
+            )
+        memory_source_issues = _agent_memory_source_repair_issues(
+            raw_agent_by_id[remote_id],
+            agent,
+            remote_id,
+            db,
+            files,
+        )
+        if memory_source_issues and not any(c.field == "preferences" for c in changes):
+            agent_repair_fields.setdefault(remote_id, []).extend(
+                f"memorySource:{issue}" for issue in memory_source_issues
+            )
+            changes.append(
+                FieldChange(
+                    field="memorySourceStorage",
+                    before=f"invalid ({','.join(memory_source_issues)})",
                     after="valid",
                 )
             )

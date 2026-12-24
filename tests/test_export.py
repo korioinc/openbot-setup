@@ -21,6 +21,7 @@ from openbot_setup.constants import (
     AGENT_METADATA_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
     MANAGED_EXPORT_FILES,
+    MCP_ACCESS_FILENAME,
     OPENBOT_DB_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
     SIDEBAR_LAYOUT_FILENAME,
@@ -1002,3 +1003,131 @@ class ExportCliTests(unittest.TestCase):
             plan_restored = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan_restored.operations, ())
             self.assertEqual(plan_restored.local_fingerprint, plan_restored.remote_fingerprint)
+
+    def test_export_agent_memory_source_excludes_backing_mcp_and_converges_with_fmt_and_plan(self) -> None:
+        password = "export-memory-source-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            db_path = data_dir / OPENBOT_DB_FILENAME
+            conn = sqlite3.connect(db_path)
+            agent_a = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            agent_b = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-b'").fetchone()[0]
+            )
+            agent_a["memory"] = True
+            agent_a["memorySource"] = {
+                "app": "hindsight",
+                "mcpServerId": "memory-hindsight-agent-a",
+                "bankId": "agent-a-bank",
+            }
+            agent_b["memory"] = True
+            agent_b["memorySource"] = {
+                "app": "mem0",
+                "mcpServerId": "memory-mem0-agent-b",
+            }
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+                (json.dumps(agent_a),),
+            )
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-b'",
+                (json.dumps(agent_b),),
+            )
+            for pos, (sid, name, url, headers) in enumerate(
+                (
+                    (
+                        "memory-hindsight-agent-a",
+                        "Hindsight memory-agent-a",
+                        "http://localhost:8888/mcp#account-memory-agent-a",
+                        [{"key": "Authorization", "value": "Bearer hs-export-secret"}],
+                    ),
+                    (
+                        "memory-mem0-agent-b",
+                        "Mem0 memory-agent-b",
+                        "https://mcp.mem0.ai/mcp/#account-memory-agent-b",
+                        [],
+                    ),
+                    (
+                        f"memory-hindsight-{WORKFLOW_BUILDER_AGENT_ID}",
+                        f"Hindsight memory-{WORKFLOW_BUILDER_AGENT_ID}",
+                        f"http://localhost:8888/mcp#account-memory-{WORKFLOW_BUILDER_AGENT_ID}",
+                        [],
+                    ),
+                ),
+                start=10,
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO projection_mcp_servers (
+                        mcp_server_id, name, transport, enabled, command, args_json,
+                        env_json, env_passthrough_json, working_directory, url, headers_json,
+                        position, created_at, updated_at
+                    ) VALUES (?, ?, 'http', 1, '', '[]', '[]', '[]', '', ?, ?, ?, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')
+                    """,
+                    (sid, name, url, json.dumps(headers), pos),
+                )
+            conn.commit()
+            conn.close()
+
+            (data_dir / MCP_ACCESS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 1,
+                        "servers": {
+                            "memory-hindsight-agent-a": {"agents": [], "everyone": "use", "roles": {}},
+                            "memory-mem0-agent-b": {"agents": [], "everyone": "use", "roles": {}},
+                            f"memory-hindsight-{WORKFLOW_BUILDER_AGENT_ID}": {
+                                "agents": [],
+                                "everyone": "use",
+                                "roles": {},
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out_dir = root / "repo-export"
+            result = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(result.changed)
+
+            meta_a = json.loads((out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+            meta_b = json.loads((out_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(
+                meta_a["preferences"]["memorySource"],
+                {
+                    "app": "hindsight",
+                    "url": "http://localhost:8888/mcp",
+                    "apiKey": "hs-export-secret",
+                    "bankId": "agent-a-bank",
+                },
+            )
+            self.assertEqual(meta_b["preferences"]["memorySource"], {"app": "mem0"})
+
+            exported_mcp = json.loads((out_dir / "mcp.json").read_text(encoding="utf-8"))
+            exported_mcp_names = [m["name"] for m in exported_mcp]
+            self.assertNotIn("Hindsight memory-agent-a", exported_mcp_names)
+            self.assertNotIn("Mem0 memory-agent-b", exported_mcp_names)
+            self.assertNotIn(f"Hindsight memory-{WORKFLOW_BUILDER_AGENT_ID}", exported_mcp_names)
+            self.assertTrue(len(exported_mcp) >= 1)
+
+            bindings = load_bindings(out_dir, data_dir)
+            mcp_binding_ids = {b.remote_id for b in bindings if b.resource_type == "mcp"}
+            self.assertNotIn("memory-hindsight-agent-a", mcp_binding_ids)
+            self.assertNotIn("memory-mem0-agent-b", mcp_binding_ids)
+
+            fmt_check = self._run_cli(["fmt", "--check", "--dir", str(out_dir)], cwd=root)
+            self.assertEqual(fmt_check.returncode, 0, fmt_check.stderr)
+
+            plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(plan.operations, ())
+            self.assertEqual(plan.local_fingerprint, plan.remote_fingerprint)

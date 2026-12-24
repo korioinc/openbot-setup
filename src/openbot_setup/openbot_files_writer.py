@@ -30,7 +30,12 @@ from .constants import (
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
-from .domain import DesiredState
+from .domain import (
+    DesiredState,
+    agent_memory_app_server_id,
+    desired_agent_memory_source,
+    is_reserved_agent_memory_app_server_id,
+)
 from .filesystem import (
     ensure_directory,
     is_regular_directory,
@@ -721,6 +726,30 @@ def _write_vault(
     )
 
 
+def _preserved_mcp_access_policy(
+    prev_servers: dict[str, Any],
+    server_id: str,
+) -> tuple[str, dict[str, str]]:
+    prev_entry = prev_servers.get(server_id)
+    everyone = DEFAULT_MCP_ACCESS_EVERYONE
+    roles: dict[str, str] = {}
+    if isinstance(prev_entry, dict):
+        raw_everyone = prev_entry.get("everyone")
+        if isinstance(raw_everyone, str) and raw_everyone in MCP_ACCESS_LEVELS:
+            everyone = raw_everyone
+        raw_roles = prev_entry.get("roles")
+        if isinstance(raw_roles, dict):
+            roles = {
+                str(role_id): str(level)
+                for role_id, level in raw_roles.items()
+                if isinstance(role_id, str)
+                and role_id
+                and isinstance(level, str)
+                and level in MCP_ACCESS_LEVELS
+            }
+    return everyone, roles
+
+
 def _write_mcp_access(
     data_dir: Path,
     desired: DesiredState,
@@ -769,23 +798,7 @@ def _write_mcp_access(
     for server in desired.mcp:
         nfc_name = unicodedata.normalize("NFC", str(server["name"]))
         server_id = mcp_ids[nfc_name]
-        prev_entry = prev_servers.get(server_id)
-        everyone = DEFAULT_MCP_ACCESS_EVERYONE
-        roles: dict[str, str] = {}
-        if isinstance(prev_entry, dict):
-            raw_everyone = prev_entry.get("everyone")
-            if isinstance(raw_everyone, str) and raw_everyone in MCP_ACCESS_LEVELS:
-                everyone = raw_everyone
-            raw_roles = prev_entry.get("roles")
-            if isinstance(raw_roles, dict):
-                roles = {
-                    str(role_id): str(level)
-                    for role_id, level in raw_roles.items()
-                    if isinstance(role_id, str)
-                    and role_id
-                    and isinstance(level, str)
-                    and level in MCP_ACCESS_LEVELS
-                }
+        everyone, roles = _preserved_mcp_access_policy(prev_servers, server_id)
 
         allow_all = bool(server.get("allowAllAgents", False))
         agents_val: list[str] | None = (
@@ -798,6 +811,29 @@ def _write_mcp_access(
             "everyone": everyone,
             "roles": roles,
         }
+
+    for agent in sorted(desired.agents, key=lambda item: str(item["key"])):
+        memory_source = desired_agent_memory_source(agent.get("preferences"))
+        if memory_source is None:
+            continue
+        server_id = agent_memory_app_server_id(
+            str(memory_source["app"]),
+            agent_ids[str(agent["key"])],
+        )
+        everyone, roles = _preserved_mcp_access_policy(prev_servers, server_id)
+        servers_out[server_id] = {
+            "agents": [],
+            "everyone": everyone,
+            "roles": roles,
+        }
+
+    for server_id, prev_entry in sorted(prev_servers.items()):
+        if not isinstance(server_id, str) or server_id in servers_out:
+            continue
+        if not is_reserved_agent_memory_app_server_id(server_id):
+            continue
+        if isinstance(prev_entry, dict):
+            servers_out[server_id] = copy.deepcopy(prev_entry)
 
     if existing is None and not servers_out:
         return

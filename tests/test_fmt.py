@@ -1525,3 +1525,114 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertNotIn("retryRule", channels[1])
             self.assertNotIn("parallelLimit", channels[1])
             self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+    def test_fmt_canonicalizes_agent_memory_source_key_order_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            _write_minimal_config(cfg_dir)
+            agents_specs = {
+                "agent-local": {
+                    "memory": True,
+                    "memorySource": {
+                        "bankId": "shared-bank",
+                        "apiKey": "hs-secret",
+                        "url": "http://localhost:8888/mcp",
+                        "app": "hindsight",
+                    },
+                    "autoApprove": True,
+                },
+                "agent-cloud-default": {
+                    "memorySource": {
+                        "url": "https://api.hindsight.ai/mcp",
+                        "app": "hindsight",
+                    },
+                    "autoApprove": True,
+                },
+                "agent-cloud-key": {
+                    "memorySource": {
+                        "apiKey": "hs-cloud-key",
+                        "app": "hindsight",
+                    },
+                    "autoApprove": True,
+                },
+                "agent-mem0": {
+                    "memorySource": {
+                        "url": "https://mcp.mem0.ai/mcp/",
+                        "app": "mem0",
+                    },
+                    "autoApprove": True,
+                },
+            }
+            for key, prefs in agents_specs.items():
+                agent_dir = cfg_dir / AGENTS_DIRNAME / key
+                agent_dir.mkdir(parents=True, exist_ok=True)
+                (agent_dir / AGENT_METADATA_FILENAME).write_text(
+                    json.dumps(
+                        {
+                            "name": key,
+                            "title": "",
+                            "description": "",
+                            "avatarSeed": key,
+                            "avatarHue": None,
+                            "avatar": None,
+                            "provider": "pi",
+                            "model": "local/m",
+                            "reasoningEffort": "high",
+                            "notifications": True,
+                            "skills": [],
+                            "mcpServers": [],
+                            "files": None,
+                            "routines": [],
+                            "preferences": prefs,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            fp_before = load_desired_state(cfg_dir).fingerprint
+            res = format_openbot(config_dir=cfg_dir)
+            self.assertTrue(res.changed)
+            self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before)
+
+            local_meta = json.loads(
+                (cfg_dir / AGENTS_DIRNAME / "agent-local" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertNotIn("memory", local_meta["preferences"])
+            self.assertEqual(
+                list(local_meta["preferences"]["memorySource"].keys()),
+                ["app", "url", "apiKey", "bankId"],
+            )
+            self.assertEqual(
+                local_meta["preferences"]["memorySource"],
+                {
+                    "app": "hindsight",
+                    "url": "http://localhost:8888/mcp",
+                    "apiKey": "hs-secret",
+                    "bankId": "shared-bank",
+                },
+            )
+
+            cloud_meta = json.loads(
+                (cfg_dir / AGENTS_DIRNAME / "agent-cloud-default" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(cloud_meta["preferences"]["memorySource"], {"app": "hindsight"})
+
+            cloud_key_meta = json.loads(
+                (cfg_dir / AGENTS_DIRNAME / "agent-cloud-key" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                cloud_key_meta["preferences"]["memorySource"],
+                {
+                    "app": "hindsight",
+                    "url": "https://api.hindsight.ai/mcp",
+                    "apiKey": "hs-cloud-key",
+                },
+            )
+
+            mem0_meta = json.loads(
+                (cfg_dir / AGENTS_DIRNAME / "agent-mem0" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(mem0_meta["preferences"]["memorySource"], {"app": "mem0"})
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)

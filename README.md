@@ -115,7 +115,7 @@ By default, `export`, `fmt`, `plan`, and `apply` read and write configuration fi
 
 Managed files in the repository directory (see [example/](example/) for a sample layout):
 
-- `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md` (manages recurring routines only, including disabled ones; one-time `once` routines are excluded from `export`, rejected by `fmt`/`plan`/`apply`, and preserved untouched in OpenBot during `apply`; active backup-model failovers (`usageLimitReturn`) and queued next-turn model switches (`pendingRuntime`) are resolved back to the agent's configured default model during `export`/`plan` and cleared during `apply`)
+- `agents/<key>/metadata.json` and optional `agents/<key>/AGENTS.md` (manages recurring routines only, including disabled ones; one-time `once` routines are excluded from `export`, rejected by `fmt`/`plan`/`apply`, and preserved untouched in OpenBot during `apply`; active backup-model failovers (`usageLimitReturn`) and queued next-turn model switches (`pendingRuntime`) are resolved back to the agent's configured default model during `export`/`plan` and cleared during `apply`; external memory sources (`preferences.memorySource` for Hindsight—including local/self-hosted `url`, `apiKey`, and `bankId`—and Mem0) are managed declaratively alongside their backing OpenBot memory MCP server rows and kept out of `mcp.json`)
 - `channels.json` (supports optional `"retryRule"` (`"wait"` default, `"backup"`, `"lead"`), `"parallelLimit"` (`1`–`8`, default `2`), and `"pinned": true` for pinned sidebar channels; manages recurring routines only under the same rule as agents)
 - `mcp.json` (each server supports `"allowAllAgents": true` for all-agent access or `false` to restrict access to agents listing it in `mcpServers`)
 - `server.json` (`contextCompactionSizes` stores per-provider overrides differing from OpenBot's `200000`-token default as `[{"provider", "tokens"}]`, accepting `100000`–`1000000`; legacy `claudeCompactWindow` is accepted and migrated by `fmt`)
@@ -125,7 +125,7 @@ Managed files in the repository directory (see [example/](example/) for a sample
 - `skills/` (shared skill library synced declaratively; OpenBot built-in and OpenBot-installed skills are left untouched; `export` overwrites differing shared skills in `skills/` from agent workspaces with a warning—picking the most recently modified copy if multiple agents diverge—and copies non-shared workspace skills to `skills/.cache/` without adding them to `metadata.json`; inside a Git repository, `.gitignore`-matched paths within skills such as `__pycache__/`, `*.pyc`, `.venv/`, and `node_modules/` are excluded from `export`, including `skills/.cache/`, and `plan`, and preserved in agent workspaces when `apply` updates a skill)
 - `.cache/bindings.json` (tracks local-key-to-OpenBot-ID bindings for your OpenBot data directory)
 
-> **Security note:** Exported `vault.json`, `settings.json` (custom provider/agent secrets), and `mcp.json` (headers/env values) contain decrypted plaintext secrets. Review before committing to a repository.
+> **Security note:** Exported `vault.json`, `settings.json` (custom provider/agent secrets), `mcp.json` (headers/env values), and `agents/*/metadata.json` (`preferences.memorySource.apiKey`) contain decrypted plaintext secrets. Review before committing to a repository.
 
 ### Version and help
 

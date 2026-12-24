@@ -1,18 +1,33 @@
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from .constants import (
+    AGENT_MEMORY_API_KEY_MAX_LENGTH,
+    AGENT_MEMORY_APPS,
+    AGENT_MEMORY_APP_NAMES,
+    AGENT_MEMORY_APP_SET,
+    AGENT_MEMORY_APP_URLS,
+    AGENT_MEMORY_BANK_ID_LIMIT,
+    AGENT_MEMORY_URL_MAX_LENGTH,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULE_SET,
     DEFAULT_CHANNEL_PARALLEL_LIMIT,
     DEFAULT_CHANNEL_RETRY_RULE,
     MAX_AGENT_KEY_LENGTH,
+    MCP_ACCOUNT_FRAGMENT_PATTERN,
     ONE_TIME_ROUTINE_SCHEDULE_KIND,
+    RESERVED_AGENT_IDS,
 )
+
+_BEARER_TOKEN_PATTERN = re.compile(r"^bearer\s+(.+)$", re.IGNORECASE)
+_HTTP_SCHEME_PREFIX_PATTERN = re.compile(r"^https?://", re.IGNORECASE)
+_AGENT_MEMORY_ACCOUNT_UNSAFE = re.compile(r"[^A-Za-z0-9-]")
 
 
 def is_valid_agent_key(key: str) -> bool:
@@ -54,6 +69,232 @@ def normalize_channel_parallel_limit(value: Any) -> int | None:
     if is_valid_channel_parallel_limit(value) and value != DEFAULT_CHANNEL_PARALLEL_LIMIT:
         return value
     return None
+
+
+def has_control_char(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def is_agent_memory_app_server_id(mcp_server_id: str) -> bool:
+    return any(mcp_server_id.startswith(f"memory-{app}-") for app in AGENT_MEMORY_APPS)
+
+
+def is_reserved_agent_memory_app_server_id(mcp_server_id: str) -> bool:
+    return any(
+        mcp_server_id == f"memory-{app}-{reserved_id}"
+        for app in AGENT_MEMORY_APPS
+        for reserved_id in RESERVED_AGENT_IDS
+    )
+
+
+def agent_memory_app_server_id(app: str, agent_id: str) -> str:
+    return f"memory-{app}-{agent_id}"
+
+
+def agent_memory_app_account_id(agent_id: str) -> str:
+    safe = _AGENT_MEMORY_ACCOUNT_UNSAFE.sub("-", agent_id)[:48]
+    return f"memory-{safe or 'agent'}"
+
+
+def without_mcp_account_fragment(url: str) -> str:
+    index = url.find("#")
+    if index < 0:
+        return url
+    fragment = url[index:].strip()
+    if MCP_ACCOUNT_FRAGMENT_PATTERN.match(fragment):
+        return url[:index]
+    return url
+
+
+def mcp_account_url(url: str, account_id: str) -> str:
+    fragment = f"#account-{account_id}"
+    if not MCP_ACCOUNT_FRAGMENT_PATTERN.match(fragment):
+        raise ValueError(f"invalid MCP account id: {account_id!r}")
+    index = url.find("#")
+    base = url if index < 0 else url[:index]
+    return f"{base}{fragment}"
+
+
+def is_valid_agent_memory_bank_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= AGENT_MEMORY_BANK_ID_LIMIT
+        and value == value.strip()
+        and not has_control_char(value)
+    )
+
+
+def is_valid_memory_app_url(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > AGENT_MEMORY_URL_MAX_LENGTH
+        or has_control_char(value)
+        or "#" in value
+        or any(ch.isspace() for ch in value)
+        or not _HTTP_SCHEME_PREFIX_PATTERN.match(value)
+    ):
+        return False
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if not parsed.hostname or "@" in parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+def is_valid_agent_memory_api_key(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= AGENT_MEMORY_API_KEY_MAX_LENGTH
+        and value == value.strip()
+        and not has_control_char(value)
+    )
+
+
+def extract_memory_app_api_key(headers: Any) -> str | None:
+    if not isinstance(headers, list):
+        return None
+    for item in headers:
+        if not isinstance(item, dict):
+            continue
+        raw_key = item.get("key")
+        raw_val = item.get("value")
+        if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            continue
+        if raw_key.strip().lower() != "authorization":
+            continue
+        trimmed = raw_val.strip()
+        if not trimmed or trimmed.lower() == "bearer":
+            continue
+        matched = _BEARER_TOKEN_PATTERN.match(trimmed)
+        token = matched.group(1).strip() if matched is not None else trimmed
+        if is_valid_agent_memory_api_key(token):
+            return token
+    return None
+
+
+def canonical_agent_memory_source(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    app = raw.get("app")
+    if not isinstance(app, str) or app not in AGENT_MEMORY_APP_SET:
+        return None
+    if app == "mem0":
+        return {"app": "mem0"}
+    default_url = AGENT_MEMORY_APP_URLS["hindsight"]
+    raw_url = raw.get("url")
+    url = raw_url if is_valid_memory_app_url(raw_url) else default_url
+    raw_api_key = raw.get("apiKey")
+    api_key = raw_api_key if is_valid_agent_memory_api_key(raw_api_key) else None
+    raw_bank_id = raw.get("bankId")
+    bank_id = raw_bank_id if is_valid_agent_memory_bank_id(raw_bank_id) else None
+    self_hosted = (url != default_url) or (api_key is not None)
+    out: dict[str, Any] = {"app": "hindsight"}
+    if self_hosted:
+        out["url"] = url
+    if api_key is not None:
+        out["apiKey"] = api_key
+    if bank_id is not None:
+        out["bankId"] = bank_id
+    return out
+
+
+def desired_agent_memory_source(prefs: Any) -> dict[str, Any] | None:
+    if not isinstance(prefs, dict) or prefs.get("memory") is False:
+        return None
+    return canonical_agent_memory_source(prefs.get("memorySource"))
+
+
+def extract_agent_memory_source_from_db(
+    agent: dict[str, Any],
+    memory_app_servers: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    if agent.get("memory") is False:
+        return None
+    raw_source = agent.get("memorySource")
+    if not isinstance(raw_source, dict):
+        return None
+    app = raw_source.get("app")
+    mcp_server_id = raw_source.get("mcpServerId")
+    if (
+        not isinstance(app, str)
+        or app not in AGENT_MEMORY_APP_SET
+        or not isinstance(mcp_server_id, str)
+        or not mcp_server_id
+    ):
+        return None
+    candidate: dict[str, Any] = {"app": app}
+    if app == "hindsight":
+        backing = memory_app_servers.get(mcp_server_id)
+        if isinstance(backing, dict) and backing.get("transport") == "http":
+            raw_url = backing.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                base_url = without_mcp_account_fragment(raw_url.strip())
+                if is_valid_memory_app_url(base_url):
+                    candidate["url"] = base_url
+            api_key = extract_memory_app_api_key(backing.get("headers"))
+            if api_key is not None:
+                candidate["apiKey"] = api_key
+        bank_id = raw_source.get("bankId")
+        if is_valid_agent_memory_bank_id(bank_id):
+            candidate["bankId"] = bank_id
+    return canonical_agent_memory_source(candidate)
+
+
+def agent_memory_source_record_for_db(
+    memory_source: dict[str, Any],
+    agent_id: str,
+) -> dict[str, Any]:
+    app = str(memory_source["app"])
+    record: dict[str, Any] = {
+        "app": app,
+        "mcpServerId": agent_memory_app_server_id(app, agent_id),
+    }
+    if app == "hindsight":
+        bank_id = memory_source.get("bankId")
+        if is_valid_agent_memory_bank_id(bank_id):
+            record["bankId"] = bank_id
+    return record
+
+
+def build_agent_memory_app_mcp_record(
+    memory_source: dict[str, Any],
+    agent_id: str,
+) -> dict[str, Any]:
+    app = str(memory_source["app"])
+    server_id = agent_memory_app_server_id(app, agent_id)
+    account_id = agent_memory_app_account_id(agent_id)
+    raw_url = memory_source.get("url")
+    base_url = raw_url if is_valid_memory_app_url(raw_url) else AGENT_MEMORY_APP_URLS[app]
+    raw_api_key = memory_source.get("apiKey")
+    headers = (
+        [{"key": "Authorization", "value": f"Bearer {raw_api_key}"}]
+        if app == "hindsight" and is_valid_agent_memory_api_key(raw_api_key)
+        else []
+    )
+    return {
+        "id": server_id,
+        "name": f"{AGENT_MEMORY_APP_NAMES[app]} {account_id}",
+        "transport": "http",
+        "enabled": True,
+        "command": "",
+        "args": [],
+        "env": [],
+        "envPassthrough": [],
+        "workingDirectory": "",
+        "url": mcp_account_url(base_url, account_id),
+        "headers": headers,
+    }
 
 
 def _valid_runtime_override(value: Any) -> dict[str, Any] | None:

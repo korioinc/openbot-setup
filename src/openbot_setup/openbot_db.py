@@ -4,13 +4,13 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from .constants import RESERVED_AGENT_IDS
-from .domain import is_one_time_schedule
+from .domain import is_agent_memory_app_server_id, is_one_time_schedule
 from .errors import ExportError
 from .filesystem import is_regular_file
 
@@ -28,6 +28,7 @@ class OpenBotDatabaseSnapshot:
     workflows: tuple[dict[str, Any], ...]
     mcp_server_ids: tuple[str, ...] = ()
     workflow_ids: tuple[str, ...] = ()
+    memory_app_mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @contextmanager
@@ -230,12 +231,12 @@ def read_channel_routines(
     return by_channel
 
 
-def read_mcp_servers_with_ids(
+def _read_mcp_servers_partitioned(
     conn: sqlite3.Connection,
     tables: set[str],
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], dict[str, dict[str, Any]]]:
     if "projection_mcp_servers" not in tables:
-        return [], []
+        return [], [], {}
     rows = conn.execute(
         """
         SELECT
@@ -256,29 +257,40 @@ def read_mcp_servers_with_ids(
     ).fetchall()
     result: list[dict[str, Any]] = []
     server_ids: list[str] = []
+    memory_app_servers: dict[str, dict[str, Any]] = {}
     for row in rows:
         server_id = str(row["mcp_server_id"])
-        server_ids.append(server_id)
         label = f"projection_mcp_servers[{server_id}]"
-        result.append(
-            {
-                "id": "",
-                "name": str(row["name"]),
-                "transport": str(row["transport"]),
-                "enabled": bool(row["enabled"]),
-                "command": str(row["command"]),
-                "args": _decode_json_array(row["args_json"], f"{label}.args"),
-                "env": _decode_json_array(row["env_json"], f"{label}.env"),
-                "envPassthrough": _decode_json_array(
-                    row["env_passthrough_json"],
-                    f"{label}.envPassthrough",
-                ),
-                "workingDirectory": str(row["working_directory"]),
-                "url": str(row["url"]),
-                "headers": _decode_json_array(row["headers_json"], f"{label}.headers"),
-            }
-        )
-    return result, server_ids
+        entry = {
+            "id": "",
+            "name": str(row["name"]),
+            "transport": str(row["transport"]),
+            "enabled": bool(row["enabled"]),
+            "command": str(row["command"]),
+            "args": _decode_json_array(row["args_json"], f"{label}.args"),
+            "env": _decode_json_array(row["env_json"], f"{label}.env"),
+            "envPassthrough": _decode_json_array(
+                row["env_passthrough_json"],
+                f"{label}.envPassthrough",
+            ),
+            "workingDirectory": str(row["working_directory"]),
+            "url": str(row["url"]),
+            "headers": _decode_json_array(row["headers_json"], f"{label}.headers"),
+        }
+        if is_agent_memory_app_server_id(server_id):
+            memory_app_servers[server_id] = {**entry, "id": server_id}
+            continue
+        server_ids.append(server_id)
+        result.append(entry)
+    return result, server_ids, memory_app_servers
+
+
+def read_mcp_servers_with_ids(
+    conn: sqlite3.Connection,
+    tables: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    servers, server_ids, _ = _read_mcp_servers_partitioned(conn, tables)
+    return servers, server_ids
 
 
 def read_mcp_servers(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, Any]]:
@@ -444,7 +456,10 @@ def read_database_snapshot(db_path: Path) -> OpenBotDatabaseSnapshot:
             agent_routines = read_agent_routines(conn, tables)
             channels = read_channels(conn, tables)
             channel_routines = read_channel_routines(conn, tables)
-            mcp_servers, mcp_server_ids = read_mcp_servers_with_ids(conn, tables)
+            mcp_servers, mcp_server_ids, memory_app_mcp_servers = _read_mcp_servers_partitioned(
+                conn,
+                tables,
+            )
             routine_flow_links = read_routine_flow_links(conn, tables)
             routine_flow_positions = read_routine_flow_positions(conn, tables)
             workflows, workflow_ids = read_workflows_with_ids(conn, tables)
@@ -462,4 +477,5 @@ def read_database_snapshot(db_path: Path) -> OpenBotDatabaseSnapshot:
         workflows=tuple(workflows),
         mcp_server_ids=tuple(mcp_server_ids),
         workflow_ids=tuple(workflow_ids),
+        memory_app_mcp_servers=memory_app_mcp_servers,
     )

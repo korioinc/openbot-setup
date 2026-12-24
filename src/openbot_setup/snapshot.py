@@ -18,6 +18,7 @@ from .constants import (
 )
 from .domain import (
     ResourceBinding,
+    extract_agent_memory_source_from_db,
     is_one_time_schedule,
     is_valid_agent_key,
     normalize_channel_parallel_limit,
@@ -188,6 +189,7 @@ def _agent_api_key_names(
 def _agent_preferences(
     agent: dict[str, Any],
     files: OpenBotFilesSnapshot,
+    memory_app_servers: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     agent_id = str(agent["id"])
     prefs: dict[str, Any] = {}
@@ -206,6 +208,13 @@ def _agent_preferences(
             prefs[opt_key] = agent[opt_key]
     if agent.get("memory") is False:
         prefs["memory"] = False
+    else:
+        memory_source = extract_agent_memory_source_from_db(
+            agent,
+            memory_app_servers or {},
+        )
+        if memory_source is not None:
+            prefs["memorySource"] = memory_source
     if agent.get("ultrafast"):
         prefs["ultrafast"] = True
     if agent.get("backupModels") is not None:
@@ -323,7 +332,11 @@ def _build_agents(
             routine_keys.add(str(routine["key"]))
         mcp_servers = _agent_mcp_servers(agent_id, db, files)
         effective_agent = resolve_agent_runtime_defaults(agent)
-        prefs = _agent_preferences(effective_agent, files)
+        prefs = _agent_preferences(
+            effective_agent,
+            files,
+            db.memory_app_mcp_servers,
+        )
         metadata = canonical_agent_metadata(
             {
                 **effective_agent,

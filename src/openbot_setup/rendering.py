@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -39,6 +40,20 @@ def _format_value(value: Any, *, sensitive: bool) -> str:
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:12]
         return f"sha256:{digest}"
     return encoded
+
+
+def _sanitize_preferences_value(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    memory_source = value.get("memorySource")
+    if not isinstance(memory_source, dict) or "apiKey" not in memory_source:
+        return value
+    sanitized = copy.deepcopy(value)
+    sanitized["memorySource"]["apiKey"] = _format_value(
+        memory_source["apiKey"],
+        sensitive=True,
+    )
+    return sanitized
 
 
 def _format_dict_diff_lines(
@@ -156,10 +171,20 @@ def _format_change_lines(change: FieldChange, action: str) -> list[str]:
                             f"      ~ sidebarSections.{sec_label}.{sub}: {before_val} -> {after_val}"
                         )
         return lines
-    after = _format_value(change.after, sensitive=change.sensitive)
+    before_raw = (
+        _sanitize_preferences_value(change.before)
+        if change.field == "preferences"
+        else change.before
+    )
+    after_raw = (
+        _sanitize_preferences_value(change.after)
+        if change.field == "preferences"
+        else change.after
+    )
+    after = _format_value(after_raw, sensitive=change.sensitive)
     if action == "create":
         return [f"      + {change.field}: {after}"]
-    before = _format_value(change.before, sensitive=change.sensitive)
+    before = _format_value(before_raw, sensitive=change.sensitive)
     return [f"      ~ {change.field}: {before} -> {after}"]
 
 

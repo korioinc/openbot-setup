@@ -70,6 +70,23 @@ RESERVED_MCP_SERVER_NAMES = frozenset({"computer_use"})
 WORKFLOW_BUILDER_AGENT_ID = "openbot-workflow-builder"
 RESERVED_AGENT_IDS = frozenset({WORKFLOW_BUILDER_AGENT_ID})
 
+AGENT_MEMORY_APPS = ("hindsight", "mem0")
+AGENT_MEMORY_APP_SET = frozenset(AGENT_MEMORY_APPS)
+AGENT_MEMORY_APP_URLS = {
+    "hindsight": "https://api.hindsight.ai/mcp",
+    "mem0": "https://mcp.mem0.ai/mcp/",
+}
+AGENT_MEMORY_APP_NAMES = {
+    "hindsight": "Hindsight",
+    "mem0": "Mem0",
+}
+AGENT_MEMORY_SELF_HOSTED_APPS = frozenset({"hindsight"})
+AGENT_MEMORY_BANK_ID_LIMIT = 128
+AGENT_MEMORY_URL_MAX_LENGTH = 2048 - 65
+AGENT_MEMORY_API_KEY_MAX_LENGTH = 8192 - len("Bearer ")
+AGENT_MEMORY_SOURCE_ALLOWED_KEYS = frozenset({"app", "url", "apiKey", "bankId"})
+MCP_ACCOUNT_FRAGMENT_PATTERN = re.compile(r"^#account-[A-Za-z0-9-]{1,64}$")
+
 MANAGED_SKILL_FOLDERS = (
     (".agents", "skills"),
     (".claude", "skills"),

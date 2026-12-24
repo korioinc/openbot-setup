@@ -10,6 +10,14 @@ from typing import Any
 from .constants import (
     AGENTS_DIRNAME,
     AGENT_INSTRUCTIONS_FILENAME,
+    AGENT_MEMORY_API_KEY_MAX_LENGTH,
+    AGENT_MEMORY_APPS,
+    AGENT_MEMORY_APP_SET,
+    AGENT_MEMORY_APP_URLS,
+    AGENT_MEMORY_BANK_ID_LIMIT,
+    AGENT_MEMORY_SELF_HOSTED_APPS,
+    AGENT_MEMORY_SOURCE_ALLOWED_KEYS,
+    AGENT_MEMORY_URL_MAX_LENGTH,
     AGENT_METADATA_FILENAME,
     API_KEY_NAME_PATTERN,
     CHANNEL_PARALLEL_LIMIT_MAX,
@@ -34,9 +42,13 @@ from .constants import (
 )
 from .domain import (
     DesiredState,
+    desired_agent_memory_source,
     is_valid_agent_key,
+    is_valid_agent_memory_api_key,
+    is_valid_agent_memory_bank_id,
     is_valid_channel_parallel_limit,
     is_valid_channel_retry_rule,
+    is_valid_memory_app_url,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
 )
@@ -178,6 +190,10 @@ def normalize_agent_for_plan(
             normalized_prefs[opt_key] = copy.deepcopy(val)
     if prefs.get("memory") is False:
         normalized_prefs["memory"] = False
+    else:
+        memory_source = desired_agent_memory_source(prefs)
+        if memory_source is not None:
+            normalized_prefs["memorySource"] = memory_source
     if prefs.get("ultrafast"):
         normalized_prefs["ultrafast"] = True
     if prefs.get("hidden"):
@@ -633,6 +649,78 @@ def _validate_routines(
     return validated
 
 
+def _validate_agent_memory_source(
+    prefs: dict[str, Any],
+    label: str,
+    errors: list[str],
+) -> None:
+    if "memory" in prefs:
+        _check_bool(
+            prefs["memory"],
+            f"{label}.preferences.memory",
+            errors,
+        )
+    if "memorySource" not in prefs:
+        return
+    ms_label = f"{label}.preferences.memorySource"
+    if prefs.get("memory") is False:
+        errors.append(
+            f"{label}.preferences: cannot set both memory=false and memorySource"
+        )
+    raw_ms = _check_dict(prefs["memorySource"], ms_label, errors)
+    if raw_ms is None:
+        return
+    unexpected_ms_keys = sorted(
+        set(raw_ms.keys()) - AGENT_MEMORY_SOURCE_ALLOWED_KEYS
+    )
+    for bad_key in unexpected_ms_keys:
+        errors.append(f"{ms_label}: unexpected key {bad_key!r}")
+    app = _check_str(raw_ms.get("app"), f"{ms_label}.app", errors)
+    if app is not None and app not in AGENT_MEMORY_APP_SET:
+        allowed_apps = ", ".join(repr(item) for item in AGENT_MEMORY_APPS)
+        errors.append(f"{ms_label}.app: expected one of {allowed_apps}")
+        app = None
+    if "url" in raw_ms:
+        url_val = _check_str(raw_ms["url"], f"{ms_label}.url", errors)
+        if url_val is not None:
+            if not is_valid_memory_app_url(url_val):
+                errors.append(
+                    f"{ms_label}.url: expected valid http or https URL "
+                    f"without credentials, fragment, control characters, "
+                    f"or exceeding {AGENT_MEMORY_URL_MAX_LENGTH} characters"
+                )
+            elif (
+                app is not None
+                and app not in AGENT_MEMORY_SELF_HOSTED_APPS
+                and url_val != AGENT_MEMORY_APP_URLS[app]
+            ):
+                errors.append(
+                    f"{ms_label}.url: custom URL is only supported for 'hindsight'"
+                )
+    if "apiKey" in raw_ms:
+        key_val = _check_str(raw_ms["apiKey"], f"{ms_label}.apiKey", errors)
+        if app is not None and app not in AGENT_MEMORY_SELF_HOSTED_APPS:
+            errors.append(
+                f"{ms_label}.apiKey: API key is only supported for 'hindsight'"
+            )
+        elif key_val is not None and not is_valid_agent_memory_api_key(key_val):
+            errors.append(
+                f"{ms_label}.apiKey: expected non-empty trimmed string "
+                f"without control characters up to {AGENT_MEMORY_API_KEY_MAX_LENGTH} characters"
+            )
+    if "bankId" in raw_ms:
+        bank_val = _check_str(raw_ms["bankId"], f"{ms_label}.bankId", errors)
+        if app is not None and app != "hindsight":
+            errors.append(
+                f"{ms_label}.bankId: bankId is only supported for 'hindsight'"
+            )
+        elif bank_val is not None and not is_valid_agent_memory_bank_id(bank_val):
+            errors.append(
+                f"{ms_label}.bankId: expected non-empty trimmed string "
+                f"without control characters up to {AGENT_MEMORY_BANK_ID_LIMIT} characters"
+            )
+
+
 def _load_agents(
     agents_root: Path,
     shared_skills: dict[str, Path] | None,
@@ -769,6 +857,7 @@ def _load_agents(
             )
         prefs = _check_dict(agent.get("preferences", {}), f"{label}.preferences", errors)
         if prefs is not None:
+            _validate_agent_memory_source(prefs, label, errors)
             if "allowNewChat" in prefs:
                 _check_bool(
                     prefs["allowNewChat"],

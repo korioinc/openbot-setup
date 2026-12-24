@@ -15,6 +15,7 @@ from .constants import (
 )
 from .context import current_repository_root
 from .domain import (
+    desired_agent_memory_source,
     is_one_time_schedule,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -103,6 +104,10 @@ def canonical_agent_preferences(prefs: dict[str, Any]) -> dict[str, Any]:
             out[opt_key] = copy.deepcopy(prefs[opt_key])
     if prefs.get("memory") is False:
         out["memory"] = False
+    else:
+        memory_source = desired_agent_memory_source(prefs)
+        if memory_source is not None:
+            out["memorySource"] = memory_source
     if "fastMode" in prefs and prefs["fastMode"] is not None:
         out["fastMode"] = copy.deepcopy(prefs["fastMode"])
     if prefs.get("ultrafast"):
