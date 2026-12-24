@@ -1179,3 +1179,223 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                     expected_parallel,
                     msg=f"wrong parallelLimit for {extra!r}",
                 )
+
+    def test_snapshot_agent_memory_source_variants_and_mcp_exclusion(self) -> None:
+        files = _empty_files_snapshot(
+            mcp_server_agents={
+                "mcp-regular": frozenset({"agent-hindsight-local"}),
+                "memory-hindsight-agent-hindsight-local": frozenset(),
+                "memory-hindsight-agent-hindsight-cloud": frozenset(),
+                "memory-hindsight-agent-hindsight-cloud-key": frozenset(),
+                "memory-hindsight-agent-hindsight-single": frozenset(),
+                "memory-mem0-agent-mem0": frozenset(),
+            }
+        )
+        memory_app_servers = {
+            "memory-hindsight-agent-hindsight-local": {
+                "id": "memory-hindsight-agent-hindsight-local",
+                "name": "Hindsight memory-agent-hindsight-local",
+                "transport": "http",
+                "enabled": True,
+                "command": "",
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "http://localhost:8888/mcp#account-memory-agent-hindsight-local",
+                "headers": [{"key": "Authorization", "value": "Bearer hs-local-token"}],
+            },
+            "memory-hindsight-agent-hindsight-cloud": {
+                "id": "memory-hindsight-agent-hindsight-cloud",
+                "name": "Hindsight memory-agent-hindsight-cloud",
+                "transport": "http",
+                "enabled": True,
+                "command": "",
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "https://api.hindsight.ai/mcp#account-memory-agent-hindsight-cloud",
+                "headers": [],
+            },
+            "memory-hindsight-agent-hindsight-cloud-key": {
+                "id": "memory-hindsight-agent-hindsight-cloud-key",
+                "name": "Hindsight memory-agent-hindsight-cloud-key",
+                "transport": "http",
+                "enabled": True,
+                "command": "",
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "https://api.hindsight.ai/mcp#account-memory-agent-hindsight-cloud-key",
+                "headers": [{"key": "Authorization", "value": "Bearer hs-cloud-token"}],
+            },
+            "memory-hindsight-agent-hindsight-single": {
+                "id": "memory-hindsight-agent-hindsight-single",
+                "name": "Hindsight memory-agent-hindsight-single",
+                "transport": "http",
+                "enabled": True,
+                "command": "",
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "http://localhost:8888/mcp/solo-bank/#account-memory-agent-hindsight-single",
+                "headers": [],
+            },
+            "memory-mem0-agent-mem0": {
+                "id": "memory-mem0-agent-mem0",
+                "name": "Mem0 memory-agent-mem0",
+                "transport": "http",
+                "enabled": True,
+                "command": "",
+                "args": [],
+                "env": [],
+                "envPassthrough": [],
+                "workingDirectory": "",
+                "url": "https://mcp.mem0.ai/mcp/#account-memory-agent-mem0",
+                "headers": [],
+            },
+        }
+        agents = (
+            {"id": "agent-openbot", "name": "OpenBot Default"},
+            {"id": "agent-openbot-true", "name": "OpenBot True", "memory": True},
+            {
+                "id": "agent-off",
+                "name": "Memory Off",
+                "memory": False,
+                "memorySource": {
+                    "app": "hindsight",
+                    "mcpServerId": "memory-hindsight-agent-off",
+                    "bankId": "ignored",
+                },
+            },
+            {
+                "id": "agent-hindsight-local",
+                "name": "Hindsight Local",
+                "memory": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "mcpServerId": "memory-hindsight-agent-hindsight-local",
+                    "bankId": "team-bank",
+                },
+            },
+            {
+                "id": "agent-hindsight-cloud",
+                "name": "Hindsight Cloud",
+                "memory": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "mcpServerId": "memory-hindsight-agent-hindsight-cloud",
+                },
+            },
+            {
+                "id": "agent-hindsight-cloud-key",
+                "name": "Hindsight Cloud Key",
+                "memory": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "mcpServerId": "memory-hindsight-agent-hindsight-cloud-key",
+                },
+            },
+            {
+                "id": "agent-hindsight-single",
+                "name": "Hindsight Single",
+                "memory": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "mcpServerId": "memory-hindsight-agent-hindsight-single",
+                },
+            },
+            {
+                "id": "agent-mem0",
+                "name": "Mem0 Cloud",
+                "memory": True,
+                "memorySource": {
+                    "app": "mem0",
+                    "mcpServerId": "memory-mem0-agent-mem0",
+                    "bankId": "ignored-for-mem0",
+                },
+            },
+            {
+                "id": "agent-malformed",
+                "name": "Malformed Source",
+                "memory": True,
+                "memorySource": {"app": "unknown", "mcpServerId": "memory-unknown-agent"},
+            },
+        )
+        regular_mcp = {
+            "id": "",
+            "name": "regular-mcp",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "npx",
+            "args": ["-y", "regular-mcp"],
+            "env": [],
+            "envPassthrough": [],
+            "workingDirectory": "",
+            "url": "",
+            "headers": [],
+        }
+        db = OpenBotDatabaseSnapshot(
+            schema_version=77,
+            agents=agents,
+            agent_routines={},
+            channels=(),
+            channel_routines={},
+            mcp_servers=(regular_mcp,),
+            mcp_server_ids=("mcp-regular",),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+            memory_app_mcp_servers=memory_app_servers,
+        )
+        snap = build_export_snapshot(db, files)
+        by_key = {a["key"]: a for a in snap.agents}
+
+        self.assertNotIn("memory", by_key["open-bot-default"]["preferences"])
+        self.assertNotIn("memorySource", by_key["open-bot-default"]["preferences"])
+        self.assertNotIn("memory", by_key["open-bot-true"]["preferences"])
+        self.assertNotIn("memorySource", by_key["open-bot-true"]["preferences"])
+        self.assertIs(by_key["memory-off"]["preferences"]["memory"], False)
+        self.assertNotIn("memorySource", by_key["memory-off"]["preferences"])
+        self.assertEqual(
+            by_key["hindsight-local"]["preferences"]["memorySource"],
+            {
+                "app": "hindsight",
+                "url": "http://localhost:8888/mcp",
+                "apiKey": "hs-local-token",
+                "bankId": "team-bank",
+            },
+        )
+        self.assertEqual(
+            by_key["hindsight-cloud"]["preferences"]["memorySource"],
+            {"app": "hindsight"},
+        )
+        self.assertEqual(
+            by_key["hindsight-cloud-key"]["preferences"]["memorySource"],
+            {
+                "app": "hindsight",
+                "url": "https://api.hindsight.ai/mcp",
+                "apiKey": "hs-cloud-token",
+            },
+        )
+        self.assertEqual(
+            by_key["hindsight-single"]["preferences"]["memorySource"],
+            {
+                "app": "hindsight",
+                "url": "http://localhost:8888/mcp/solo-bank/",
+            },
+        )
+        self.assertEqual(
+            by_key["mem0-cloud"]["preferences"]["memorySource"],
+            {"app": "mem0"},
+        )
+        self.assertNotIn("memorySource", by_key["malformed-source"]["preferences"])
+        self.assertEqual([m["name"] for m in snap.mcp], ["regular-mcp"])
+        self.assertEqual(by_key["hindsight-local"]["mcpServers"], ["regular-mcp"])
+        self.assertEqual(
+            [b.remote_id for b in snap.bindings if b.resource_type == "mcp"],
+            ["mcp-regular"],
+        )

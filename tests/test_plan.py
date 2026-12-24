@@ -15,6 +15,7 @@ from unittest.mock import patch
 from openbot_setup.bindings import binding_path
 from openbot_setup.constants import (
     DEFAULT_CONTEXT_COMPACTION_SIZE,
+    MCP_ACCESS_FILENAME,
     OPENBOT_DB_FILENAME,
     SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
@@ -1573,3 +1574,339 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(plan_res.returncode, 1)
             self.assertIn("channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'", plan_res.stderr)
             self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", plan_res.stderr)
+
+    def test_agent_memory_source_validation_redaction_and_storage_repair_detection(self) -> None:
+        password = "plan-memory-source-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            meta_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            original_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+            short_secret = "k1"
+            short_meta = json.loads(json.dumps(original_meta))
+            short_meta["preferences"] = {
+                "autoApprove": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "url": "http://a",
+                    "apiKey": short_secret,
+                },
+            }
+            meta_path.write_text(json.dumps(short_meta, indent=2) + "\n", encoding="utf-8")
+            short_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            short_rendered = render_plan(short_plan)
+            self.assertNotIn(f'"{short_secret}"', short_rendered)
+            self.assertIn("sha256:", short_rendered)
+
+            secret_v1 = "hs-very-secret-key-alpha"
+            secret_v2 = "hs-very-secret-key-beta"
+            full_meta = json.loads(json.dumps(original_meta))
+            full_meta["preferences"]["memorySource"] = {
+                "app": "hindsight",
+                "url": "http://localhost:8888/mcp",
+                "apiKey": secret_v1,
+                "bankId": "my-bank",
+            }
+            meta_path.write_text(json.dumps(full_meta, indent=2) + "\n", encoding="utf-8")
+            update_rendered = render_plan(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            )
+            self.assertNotIn(secret_v1, update_rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            db_agent = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            db_agent["memory"] = True
+            db_agent["memorySource"] = {
+                "app": "hindsight",
+                "mcpServerId": "memory-hindsight-agent-a",
+                "bankId": "my-bank",
+            }
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+                (json.dumps(db_agent),),
+            )
+            conn.execute(
+                """
+                INSERT INTO projection_mcp_servers (
+                    mcp_server_id, name, transport, enabled, command, args_json,
+                    env_json, env_passthrough_json, working_directory, url, headers_json,
+                    position, created_at, updated_at
+                ) VALUES (
+                    'memory-hindsight-agent-a', 'Hindsight memory-agent-a', 'http', 0,
+                    '', '[]', '[]', '[]', '',
+                    'http://localhost:8888/mcp#account-memory-agent-a', ?,
+                    5, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'
+                )
+                """,
+                (json.dumps([{"key": "Authorization", "value": f"Bearer {secret_v1}"}]),),
+            )
+            conn.commit()
+            conn.close()
+
+            repair_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            repair_rendered = render_plan(repair_plan)
+            self.assertIn("memorySourceStorage", repair_rendered)
+            self.assertIn("memorySourceServer", repair_rendered)
+            self.assertIn("memorySourceAccess", repair_rendered)
+            self.assertNotIn(secret_v1, repair_rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "UPDATE projection_mcp_servers SET enabled = 1 WHERE mcp_server_id = 'memory-hindsight-agent-a'"
+            )
+            conn.commit()
+            conn.close()
+            (data_dir / MCP_ACCESS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 1,
+                        "servers": {
+                            "memory-hindsight-agent-a": {"agents": [], "everyone": "use", "roles": {}},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            clean_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(clean_plan.operations, ())
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                """
+                INSERT INTO projection_mcp_servers (
+                    mcp_server_id, name, transport, enabled, command, args_json,
+                    env_json, env_passthrough_json, working_directory, url, headers_json,
+                    position, created_at, updated_at
+                ) VALUES (
+                    'memory-mem0-agent-a', 'Mem0 memory-agent-a', 'http', 1,
+                    '', '[]', '[]', '[]', '',
+                    'https://mcp.mem0.ai/mcp/#account-memory-agent-a', '[]',
+                    6, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+            other_app_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            other_app_rendered = render_plan(other_app_plan)
+            self.assertIn("memorySourceStorage", other_app_rendered)
+            self.assertIn("staleMemoryServer:mem0", other_app_rendered)
+            self.assertNotIn(secret_v1, other_app_rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("DELETE FROM projection_mcp_servers WHERE mcp_server_id = 'memory-mem0-agent-a'")
+            conn.commit()
+            conn.close()
+            (data_dir / MCP_ACCESS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 2,
+                        "servers": {
+                            "memory-hindsight-agent-a": {"agents": [], "everyone": "use", "roles": {}},
+                            "memory-mem0-agent-a": {"agents": [], "everyone": "use", "roles": {}},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            other_access_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertIn("staleMemoryAccess:mem0", render_plan(other_access_plan))
+
+            off_meta = json.loads(json.dumps(original_meta))
+            off_meta["preferences"]["memory"] = False
+            meta_path.write_text(json.dumps(off_meta, indent=2) + "\n", encoding="utf-8")
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            stale_off_agent = json.loads(
+                conn.execute("SELECT agent_json FROM projection_agents WHERE agent_id = 'agent-a'").fetchone()[0]
+            )
+            stale_off_agent["memory"] = False
+            stale_off_agent["memorySource"] = {
+                "app": "hindsight",
+                "mcpServerId": "memory-hindsight-agent-a",
+            }
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+                (json.dumps(stale_off_agent),),
+            )
+            conn.commit()
+            conn.close()
+            stale_off_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            stale_off_rendered = render_plan(stale_off_plan)
+            self.assertIn("memorySourceStorage", stale_off_rendered)
+            self.assertIn("staleMemorySource", stale_off_rendered)
+            self.assertIn("staleMemoryServer:hindsight", stale_off_rendered)
+            self.assertIn("staleMemoryAccess:mem0", stale_off_rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'agent-a'",
+                (json.dumps(db_agent),),
+            )
+            conn.commit()
+            conn.close()
+            (data_dir / MCP_ACCESS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 3,
+                        "servers": {
+                            "memory-hindsight-agent-a": {"agents": [], "everyone": "use", "roles": {}},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            full_meta["preferences"]["memorySource"]["apiKey"] = secret_v2
+            meta_path.write_text(json.dumps(full_meta, indent=2) + "\n", encoding="utf-8")
+            rotate_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            rotate_rendered = render_plan(rotate_plan)
+            self.assertEqual(len(rotate_plan.operations), 1)
+            self.assertNotIn(secret_v1, rotate_rendered)
+            self.assertNotIn(secret_v2, rotate_rendered)
+
+            invalid_cases: list[tuple[dict[str, object], str]] = [
+                ({"memory": "hindsight"}, "preferences.memory: expected boolean"),
+                (
+                    {"memory": False, "memorySource": {"app": "hindsight"}},
+                    "preferences: cannot set both memory=false and memorySource",
+                ),
+                ({"memorySource": "hindsight"}, "preferences.memorySource: expected JSON object"),
+                ({"memorySource": None}, "preferences.memorySource: expected JSON object"),
+                (
+                    {"memorySource": {"app": "hindsight", "bank_id": "x"}},
+                    "preferences.memorySource: unexpected key 'bank_id'",
+                ),
+                (
+                    {"memorySource": {"app": "other"}},
+                    "preferences.memorySource.app: expected one of 'hindsight', 'mem0'",
+                ),
+                (
+                    {
+                        "memorySource": {
+                            "app": "other",
+                            "url": "http://localhost:8888/mcp",
+                            "apiKey": "hs-key",
+                            "bankId": "my-bank",
+                        }
+                    },
+                    "preferences.memorySource.app: expected one of 'hindsight', 'mem0'",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://user:pass@localhost:8888/mcp"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://@localhost:8888/mcp"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://localhost:8888/mcp#frag"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://localhost:8888/mc\np"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "ftp://localhost:8888/mcp"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://localhost:99999/mcp"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://local host/mcp"}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "url": "http://localhost/" + "a" * 2000}},
+                    "preferences.memorySource.url:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "apiKey": " "}},
+                    "preferences.memorySource.apiKey:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "apiKey": "bad\nkey"}},
+                    "preferences.memorySource.apiKey:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "bankId": " lead"}},
+                    "preferences.memorySource.bankId:",
+                ),
+                (
+                    {"memorySource": {"app": "hindsight", "bankId": "b" * 129}},
+                    "preferences.memorySource.bankId:",
+                ),
+                (
+                    {"memorySource": {"app": "mem0", "url": "http://localhost:8888/mcp"}},
+                    "preferences.memorySource.url: custom URL is only supported for 'hindsight'",
+                ),
+                (
+                    {"memorySource": {"app": "mem0", "apiKey": "secret"}},
+                    "preferences.memorySource.apiKey: API key is only supported for 'hindsight'",
+                ),
+                (
+                    {"memorySource": {"app": "mem0", "bankId": "bank-1"}},
+                    "preferences.memorySource.bankId: bankId is only supported for 'hindsight'",
+                ),
+            ]
+            for bad_prefs, expected_substr in invalid_cases:
+                bad_meta = json.loads(json.dumps(original_meta))
+                bad_meta["preferences"] = {"autoApprove": True, **bad_prefs}
+                meta_path.write_text(json.dumps(bad_meta, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"accepted {bad_prefs!r}") as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertTrue(
+                    any(expected_substr in err for err in ctx.exception.errors),
+                    msg=f"expected {expected_substr!r} in {ctx.exception.errors!r} for {bad_prefs!r}",
+                )
+
+            multi_bad = json.loads(json.dumps(original_meta))
+            multi_bad["preferences"] = {
+                "autoApprove": True,
+                "memorySource": {
+                    "app": "hindsight",
+                    "url": "ftp://bad",
+                    "apiKey": "",
+                    "bankId": " bad ",
+                },
+            }
+            meta_path.write_text(json.dumps(multi_bad, indent=2) + "\n", encoding="utf-8")
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("preferences.memorySource.url:", fmt_res.stderr)
+            self.assertIn("preferences.memorySource.apiKey:", fmt_res.stderr)
+            self.assertIn("preferences.memorySource.bankId:", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("preferences.memorySource.url:", plan_res.stderr)
+            self.assertIn("preferences.memorySource.apiKey:", plan_res.stderr)
+            self.assertIn("preferences.memorySource.bankId:", plan_res.stderr)

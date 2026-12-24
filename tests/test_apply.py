@@ -49,7 +49,13 @@ from openbot_setup.constants import (
     VAULT_FILENAME,
     WORKFLOW_BUILDER_AGENT_ID,
 )
-from openbot_setup.domain import Plan
+from openbot_setup.domain import (
+    Plan,
+    agent_memory_app_account_id,
+    agent_memory_app_server_id,
+    is_agent_memory_app_server_id,
+    mcp_account_url,
+)
 from openbot_setup.errors import ApplyCancelled, ApplyError, PlanError
 from openbot_setup.export import export_openbot
 from openbot_setup.filesystem import ensure_directory, resolve_target_ownership
@@ -65,6 +71,7 @@ from openbot_setup.openbot_files import (
     validate_sidebar_layout_payload,
 )
 from openbot_setup.planning import plan_openbot
+from openbot_setup.rendering import render_plan
 from openbot_setup.safe_storage import SafeStorageResolver, encrypt_obk1_base64
 from test_export import CLI_BIN, _encrypt_host_secret, _seed_full_openbot_dir
 from test_openbot_db import create_empty_v73_db
@@ -5410,3 +5417,623 @@ class ApplyTests(unittest.TestCase):
             self.assertIn("channels.json[0].retryRule: expected one of 'wait', 'backup', 'lead'", ctx.exception.errors)
             self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", ctx.exception.errors)
             self.assertEqual((data_dir / OPENBOT_DB_FILENAME).read_bytes(), db_before)
+
+    def test_agent_memory_source_lifecycle_fresh_db_transitions_repairs_and_reserved_preservation(self) -> None:
+        password = "apply-memory-source-lifecycle-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "fresh-openbot"
+            data_dir.mkdir()
+            db_path = data_dir / OPENBOT_DB_FILENAME
+            create_empty_v73_db(db_path)
+
+            reserved_server_id = f"memory-hindsight-{WORKFLOW_BUILDER_AGENT_ID}"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                INSERT INTO projection_agents (
+                    agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence
+                ) VALUES (?, NULL, 'local/m', '2026-12-05T00:00:00Z', 0, ?, 0)
+                """,
+                (
+                    WORKFLOW_BUILDER_AGENT_ID,
+                    json.dumps(
+                        {
+                            "id": WORKFLOW_BUILDER_AGENT_ID,
+                            "name": "Workflow Builder",
+                            "title": "Built-in",
+                            "description": "Built-in",
+                            "avatarSeed": "wf",
+                            "avatarHue": None,
+                            "avatarUrl": None,
+                            "provider": "pi",
+                            "model": "local/m",
+                            "reasoningEffort": "high",
+                            "notifications": True,
+                            "threadId": None,
+                            "workspacePath": str(root / "reserved-ws"),
+                            "preview": "No messages yet",
+                            "updatedAt": "2026-12-05T00:00:00Z",
+                            "memory": True,
+                            "memorySource": {
+                                "app": "hindsight",
+                                "mcpServerId": reserved_server_id,
+                            },
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO projection_mcp_servers (
+                    mcp_server_id, name, transport, enabled, command, args_json,
+                    env_json, env_passthrough_json, working_directory, url, headers_json,
+                    position, created_at, updated_at
+                ) VALUES (
+                    ?, ?, 'http', 1, '', '[]', '[]', '[]', '', ?, '[]',
+                    0, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'
+                )
+                """,
+                (
+                    reserved_server_id,
+                    f"Hindsight memory-{WORKFLOW_BUILDER_AGENT_ID}",
+                    f"http://localhost:8888/mcp#account-memory-{WORKFLOW_BUILDER_AGENT_ID}",
+                ),
+            )
+            conn.commit()
+            conn.close()
+            (data_dir / MCP_ACCESS_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 1,
+                        "servers": {
+                            reserved_server_id: {"agents": [], "everyone": "use", "roles": {}},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "channels.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "mcp.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "",
+                            "name": "codebase-memory-mcp",
+                            "transport": "stdio",
+                            "enabled": True,
+                            "command": "codebase-memory-mcp",
+                            "args": [],
+                            "env": [],
+                            "envPassthrough": [],
+                            "workingDirectory": "",
+                            "url": "",
+                            "headers": [],
+                            "allowAllAgents": True,
+                        }
+                    ],
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "server.json").write_text(
+                json.dumps(DEFAULT_SERVER_PREFERENCES, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "customProviders": [],
+                        "customAgents": [],
+                        "sidebarSections": [],
+                        "routineFlows": [],
+                        "cleared": [],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "vault.json").write_text(
+                json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+
+            def _write_agent(key: str, name: str, prefs: dict[str, Any]) -> None:
+                agent_dir = cfg_dir / "agents" / key
+                agent_dir.mkdir(parents=True, exist_ok=True)
+                (agent_dir / "metadata.json").write_text(
+                    json.dumps(
+                        {
+                            "name": name,
+                            "title": "",
+                            "description": "",
+                            "avatarSeed": key,
+                            "avatarHue": None,
+                            "avatar": None,
+                            "provider": "pi",
+                            "model": "local/m",
+                            "reasoningEffort": "high",
+                            "notifications": True,
+                            "skills": [],
+                            "mcpServers": [],
+                            "files": None,
+                            "routines": [],
+                            "preferences": prefs,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            _write_agent(
+                "hs-local",
+                "HS Local",
+                {
+                    "autoApprove": True,
+                    "memorySource": {
+                        "app": "hindsight",
+                        "url": "http://localhost:8888/mcp",
+                        "apiKey": "hs-live-secret",
+                        "bankId": "shared-bank",
+                    },
+                },
+            )
+            _write_agent(
+                "hs-single",
+                "HS Single",
+                {
+                    "autoApprove": True,
+                    "memorySource": {
+                        "app": "hindsight",
+                        "url": "http://localhost:8888/mcp/solo-bank/",
+                    },
+                },
+            )
+            _write_agent(
+                "mem0-agent",
+                "Mem0 Agent",
+                {
+                    "autoApprove": True,
+                    "memorySource": {"app": "mem0"},
+                },
+            )
+            _write_agent("off-agent", "Off Agent", {"memory": False, "autoApprove": True})
+            _write_agent("builtin-agent", "Builtin Agent", {"autoApprove": True})
+
+            format_openbot(config_dir=cfg_dir)
+            pre_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertNotIn("hs-live-secret", render_plan(pre_plan))
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents-ws",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            assert_valid_openbot_db_records(self, db_path)
+
+            bindings = load_bindings(cfg_dir, data_dir)
+            agent_ids = {b.key: b.remote_id for b in bindings if b.resource_type == "agent"}
+            conn = sqlite3.connect(db_path)
+            agents_db = {
+                str(row[0]): json.loads(str(row[1]))
+                for row in conn.execute("SELECT agent_id, agent_json FROM projection_agents").fetchall()
+            }
+            mcps_db = {
+                str(row[0]): {
+                    "name": str(row[1]),
+                    "transport": str(row[2]),
+                    "enabled": bool(row[3]),
+                    "url": str(row[4]),
+                    "headers": json.loads(str(row[5])),
+                    "position": int(row[6]),
+                }
+                for row in conn.execute(
+                    "SELECT mcp_server_id, name, transport, enabled, url, headers_json, position FROM projection_mcp_servers"
+                ).fetchall()
+            }
+            conn.close()
+
+            hs_local_id = agent_ids["hs-local"]
+            hs_local_sid = agent_memory_app_server_id("hindsight", hs_local_id)
+            hs_local_acct = agent_memory_app_account_id(hs_local_id)
+            self.assertIs(agents_db[hs_local_id]["memory"], True)
+            self.assertEqual(
+                agents_db[hs_local_id]["memorySource"],
+                {"app": "hindsight", "mcpServerId": hs_local_sid, "bankId": "shared-bank"},
+            )
+            self.assertEqual(
+                mcps_db[hs_local_sid],
+                {
+                    "name": f"Hindsight {hs_local_acct}",
+                    "transport": "http",
+                    "enabled": True,
+                    "url": mcp_account_url("http://localhost:8888/mcp", hs_local_acct),
+                    "headers": [{"key": "Authorization", "value": "Bearer hs-live-secret"}],
+                    "position": 1,
+                },
+            )
+
+            hs_single_id = agent_ids["hs-single"]
+            hs_single_sid = agent_memory_app_server_id("hindsight", hs_single_id)
+            hs_single_acct = agent_memory_app_account_id(hs_single_id)
+            self.assertEqual(
+                agents_db[hs_single_id]["memorySource"],
+                {"app": "hindsight", "mcpServerId": hs_single_sid},
+            )
+            self.assertEqual(
+                mcps_db[hs_single_sid]["url"],
+                mcp_account_url("http://localhost:8888/mcp/solo-bank/", hs_single_acct),
+            )
+            self.assertEqual(mcps_db[hs_single_sid]["headers"], [])
+
+            mem0_id = agent_ids["mem0-agent"]
+            mem0_sid = agent_memory_app_server_id("mem0", mem0_id)
+            mem0_acct = agent_memory_app_account_id(mem0_id)
+            self.assertEqual(
+                agents_db[mem0_id]["memorySource"],
+                {"app": "mem0", "mcpServerId": mem0_sid},
+            )
+            self.assertEqual(
+                mcps_db[mem0_sid]["url"],
+                mcp_account_url("https://mcp.mem0.ai/mcp/", mem0_acct),
+            )
+
+            self.assertIs(agents_db[agent_ids["off-agent"]]["memory"], False)
+            self.assertNotIn("memorySource", agents_db[agent_ids["off-agent"]])
+            self.assertNotIn("memory", agents_db[agent_ids["builtin-agent"]])
+            self.assertNotIn("memorySource", agents_db[agent_ids["builtin-agent"]])
+            self.assertIn(reserved_server_id, mcps_db)
+
+            access_raw = json.loads((data_dir / MCP_ACCESS_FILENAME).read_text(encoding="utf-8"))
+            for sid in (hs_local_sid, hs_single_sid, mem0_sid, reserved_server_id):
+                self.assertEqual(access_raw["servers"][sid]["agents"], [])
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+            self.assertFalse(
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).changed
+            )
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE projection_mcp_servers SET enabled = 0, url = 'http://localhost:8888/mcp' WHERE mcp_server_id = ?",
+                (hs_local_sid,),
+            )
+            stale_mem0_sid = agent_memory_app_server_id("mem0", hs_local_id)
+            conn.execute(
+                """
+                INSERT INTO projection_mcp_servers (
+                    mcp_server_id, name, transport, enabled, command, args_json,
+                    env_json, env_passthrough_json, working_directory, url, headers_json,
+                    position, created_at, updated_at
+                ) VALUES (?, ?, 'http', 1, '', '[]', '[]', '[]', '', ?, '[]', 99, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')
+                """,
+                (
+                    stale_mem0_sid,
+                    f"Mem0 {hs_local_acct}",
+                    mcp_account_url("https://mcp.mem0.ai/mcp/", hs_local_acct),
+                ),
+            )
+            builtin_id = agent_ids["builtin-agent"]
+            stale_builtin_sid = agent_memory_app_server_id("hindsight", builtin_id)
+            builtin_acct = agent_memory_app_account_id(builtin_id)
+            conn.execute(
+                """
+                INSERT INTO projection_mcp_servers (
+                    mcp_server_id, name, transport, enabled, command, args_json,
+                    env_json, env_passthrough_json, working_directory, url, headers_json,
+                    position, created_at, updated_at
+                ) VALUES (?, ?, 'http', 1, '', '[]', '[]', '[]', '', ?, '[]', 100, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')
+                """,
+                (
+                    stale_builtin_sid,
+                    f"Hindsight {builtin_acct}",
+                    mcp_account_url("http://localhost:8888/mcp", builtin_acct),
+                ),
+            )
+            conn.commit()
+            conn.close()
+            del access_raw["servers"][hs_local_sid]
+            access_raw["servers"][stale_builtin_sid] = {"agents": [], "everyone": "use", "roles": {}}
+            (data_dir / MCP_ACCESS_FILENAME).write_text(json.dumps(access_raw, indent=2) + "\n", encoding="utf-8")
+
+            repair_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key) for op in repair_plan.operations],
+                [("agent", "builtin-agent"), ("agent", "hs-local")],
+            )
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents-ws",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(db_path)
+            repaired_mcp_ids = {
+                str(row[0])
+                for row in conn.execute("SELECT mcp_server_id FROM projection_mcp_servers").fetchall()
+            }
+            conn.close()
+            self.assertNotIn(stale_mem0_sid, repaired_mcp_ids)
+            self.assertNotIn(stale_builtin_sid, repaired_mcp_ids)
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            _write_agent("hs-local", "HS Local", {"autoApprove": True, "memorySource": {"app": "mem0"}})
+            _write_agent("mem0-agent", "Mem0 Agent", {"memory": False, "autoApprove": True})
+            shutil.rmtree(cfg_dir / "agents" / "hs-single")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents-ws",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(db_path)
+            after_mcp_ids = {
+                str(row[0])
+                for row in conn.execute("SELECT mcp_server_id FROM projection_mcp_servers").fetchall()
+            }
+            conn.close()
+            self.assertNotIn(hs_local_sid, after_mcp_ids)
+            self.assertNotIn(hs_single_sid, after_mcp_ids)
+            self.assertNotIn(mem0_sid, after_mcp_ids)
+            self.assertIn(agent_memory_app_server_id("mem0", hs_local_id), after_mcp_ids)
+            self.assertIn(reserved_server_id, after_mcp_ids)
+            access_after = json.loads((data_dir / MCP_ACCESS_FILENAME).read_text(encoding="utf-8"))
+            self.assertNotIn(hs_local_sid, access_after["servers"])
+            self.assertNotIn(hs_single_sid, access_after["servers"])
+            self.assertNotIn(mem0_sid, access_after["servers"])
+            self.assertEqual(
+                access_after["servers"][agent_memory_app_server_id("mem0", hs_local_id)]["agents"],
+                [],
+            )
+            self.assertIn(reserved_server_id, access_after["servers"])
+
+            db_before_invalid = db_path.read_bytes()
+            _write_agent(
+                "hs-local",
+                "HS Local",
+                {
+                    "memory": False,
+                    "memorySource": {"app": "hindsight", "url": "ftp://bad"},
+                    "autoApprove": True,
+                },
+            )
+            with self.assertRaises(PlanError):
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertEqual(db_path.read_bytes(), db_before_invalid)
+
+    def test_property_agent_memory_source_roundtrip_and_openbot_contract(self) -> None:
+        password = "prop-memory-source-pw"
+        rng = random.Random(20261225)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            db_path = data_dir / OPENBOT_DB_FILENAME
+            create_empty_v73_db(db_path)
+
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "channels.json").write_text("[]\n", encoding="utf-8")
+            (cfg_dir / "mcp.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "",
+                            "name": "shared-mcp",
+                            "transport": "stdio",
+                            "enabled": True,
+                            "command": "echo",
+                            "args": ["ok"],
+                            "env": [],
+                            "envPassthrough": [],
+                            "workingDirectory": "",
+                            "url": "",
+                            "headers": [],
+                            "allowAllAgents": True,
+                        }
+                    ],
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "server.json").write_text(
+                json.dumps(DEFAULT_SERVER_PREFERENCES, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "customProviders": [],
+                        "customAgents": [],
+                        "sidebarSections": [],
+                        "routineFlows": [],
+                        "cleared": [],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "vault.json").write_text(
+                json.dumps({"logins": [], "cards": [], "contact_info": [], "api_keys": {}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "workflows.json").write_text("[]\n", encoding="utf-8")
+
+            agent_keys = ("alpha", "beta", "gamma")
+            for step in range(25):
+                secrets_this_step: list[str] = []
+                for key in agent_keys:
+                    mode = rng.choice(
+                        ("openbot", "off", "mem0", "hs-cloud", "hs-cloud-key", "hs-local", "hs-single")
+                    )
+                    prefs: dict[str, Any] = {"autoApprove": True}
+                    if mode == "off":
+                        prefs["memory"] = False
+                    elif mode == "mem0":
+                        prefs["memorySource"] = {"app": "mem0"}
+                    elif mode == "hs-cloud":
+                        ms: dict[str, Any] = {"app": "hindsight"}
+                        if rng.random() < 0.5:
+                            ms["url"] = "https://api.hindsight.ai/mcp"
+                        if rng.random() < 0.4:
+                            ms["bankId"] = f"cloud-bank-{step}"
+                        prefs["memorySource"] = ms
+                    elif mode == "hs-cloud-key":
+                        secret = f"hs-secret-{key}-{step}"
+                        secrets_this_step.append(secret)
+                        ms = {"app": "hindsight", "apiKey": secret}
+                        if rng.random() < 0.5:
+                            ms["url"] = "https://api.hindsight.ai/mcp"
+                        if rng.random() < 0.5:
+                            ms["bankId"] = f"ck-bank-{key}-{step}"
+                        prefs["memorySource"] = ms
+                    elif mode == "hs-local":
+                        ms = {
+                            "app": "hindsight",
+                            "url": f"http://localhost:{8880 + (step % 10)}/mcp",
+                        }
+                        if rng.random() < 0.7:
+                            secret = f"hs-local-{key}-{step}"
+                            secrets_this_step.append(secret)
+                            ms["apiKey"] = secret
+                        if rng.random() < 0.7:
+                            ms["bankId"] = f"bank-{key}-{step}"
+                        prefs["memorySource"] = ms
+                    elif mode == "hs-single":
+                        ms = {
+                            "app": "hindsight",
+                            "url": f"http://localhost:8888/mcp/bank-{key}-{step}/",
+                        }
+                        if rng.random() < 0.5:
+                            secret = f"hs-single-{key}-{step}"
+                            secrets_this_step.append(secret)
+                            ms["apiKey"] = secret
+                        prefs["memorySource"] = ms
+
+                    agent_dir = cfg_dir / "agents" / key
+                    agent_dir.mkdir(parents=True, exist_ok=True)
+                    (agent_dir / "metadata.json").write_text(
+                        json.dumps(
+                            {
+                                "name": key.title(),
+                                "title": "",
+                                "description": "",
+                                "avatarSeed": key,
+                                "avatarHue": None,
+                                "avatar": None,
+                                "provider": "pi",
+                                "model": "local/m",
+                                "reasoningEffort": "high",
+                                "notifications": True,
+                                "skills": [],
+                                "mcpServers": [],
+                                "files": None,
+                                "routines": [],
+                                "preferences": prefs,
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+
+                fp_before = load_desired_state(cfg_dir).fingerprint
+                format_openbot(config_dir=cfg_dir)
+                self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before, f"step={step}")
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed, f"step={step}")
+
+                planned = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                rendered = render_plan(planned)
+                for secret in secrets_this_step:
+                    self.assertNotIn(secret, rendered, f"step={step} leaked apiKey")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                assert_valid_openbot_db_records(self, db_path)
+
+                post = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post.operations, (), f"step={step}: {post.operations}")
+                self.assertEqual(post.local_fingerprint, post.remote_fingerprint, f"step={step}")
+
+                exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertFalse(exp.changed, f"step={step}: export changed after fmt+apply")
+
+                exported_mcp = json.loads((cfg_dir / "mcp.json").read_text(encoding="utf-8"))
+                self.assertEqual([m["name"] for m in exported_mcp], ["shared-mcp"], f"step={step}")
+
+                bindings = load_bindings(cfg_dir, data_dir)
+                agent_ids = {b.key: b.remote_id for b in bindings if b.resource_type == "agent"}
+                conn = sqlite3.connect(db_path)
+                db_mcps = {
+                    str(row[0]): (str(row[1]), str(row[2]), int(row[3]), str(row[4]), json.loads(str(row[5])))
+                    for row in conn.execute(
+                        "SELECT mcp_server_id, name, transport, enabled, url, headers_json FROM projection_mcp_servers"
+                    ).fetchall()
+                }
+                conn.close()
+                mem_server_ids = {sid for sid in db_mcps if is_agent_memory_app_server_id(sid)}
+                expected_mem_ids: set[str] = set()
+                for key in agent_keys:
+                    meta = json.loads((cfg_dir / "agents" / key / "metadata.json").read_text(encoding="utf-8"))
+                    ms_val = meta["preferences"].get("memorySource")
+                    if isinstance(ms_val, dict):
+                        sid = agent_memory_app_server_id(ms_val["app"], agent_ids[key])
+                        expected_mem_ids.add(sid)
+                        self.assertIn(sid, db_mcps, f"step={step} missing {sid}")
+                        name, transport, enabled, url, headers = db_mcps[sid]
+                        acct = agent_memory_app_account_id(agent_ids[key])
+                        self.assertEqual(transport, "http")
+                        self.assertEqual(enabled, 1)
+                        self.assertTrue(url.endswith(f"#account-{acct}"), f"step={step} bad url {url}")
+                        if "apiKey" in ms_val:
+                            self.assertEqual(
+                                headers,
+                                [{"key": "Authorization", "value": f"Bearer {ms_val['apiKey']}"}],
+                            )
+                        else:
+                            self.assertEqual(headers, [])
+                self.assertEqual(mem_server_ids, expected_mem_ids, f"step={step}")

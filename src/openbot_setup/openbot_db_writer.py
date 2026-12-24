@@ -23,7 +23,11 @@ from .domain import (
     DesiredState,
     Plan,
     active_agent_runtime_override,
+    agent_memory_source_record_for_db,
+    build_agent_memory_app_mcp_record,
+    desired_agent_memory_source,
     is_one_time_schedule,
+    is_reserved_agent_memory_app_server_id,
     is_valid_channel_parallel_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -166,8 +170,18 @@ def _apply_desired_agent_fields(
 
     if prefs.get("memory") is False:
         record["memory"] = False
+        record.pop("memorySource", None)
     else:
-        record.pop("memory", None)
+        memory_source = desired_agent_memory_source(prefs)
+        if memory_source is not None:
+            record["memory"] = True
+            record["memorySource"] = agent_memory_source_record_for_db(
+                memory_source,
+                agent_id,
+            )
+        else:
+            record.pop("memory", None)
+            record.pop("memorySource", None)
 
     if prefs.get("ultrafast"):
         record["ultrafast"] = True
@@ -739,6 +753,8 @@ def _sync_mcp_servers(
     desired_mcp: tuple[dict[str, Any], ...],
     mcp_ids: dict[str, str],
     now_iso: str,
+    desired_agents: tuple[dict[str, Any], ...] = (),
+    agent_ids: dict[str, str] | None = None,
 ) -> None:
     if "projection_mcp_servers" not in tables:
         return
@@ -747,21 +763,45 @@ def _sync_mcp_servers(
         str(row[0])
         for row in conn.execute("SELECT mcp_server_id FROM projection_mcp_servers").fetchall()
     }
-    kept_ids = set(mcp_ids.values())
+    resolved_agent_ids = agent_ids or {}
+    desired_memory_app_records: list[dict[str, Any]] = []
+    for agent in sorted(desired_agents, key=lambda item: str(item["key"])):
+        memory_source = desired_agent_memory_source(agent.get("preferences"))
+        if memory_source is None:
+            continue
+        desired_memory_app_records.append(
+            build_agent_memory_app_mcp_record(
+                memory_source,
+                resolved_agent_ids[str(agent["key"])],
+            )
+        )
+    preserved_reserved_ids = {
+        sid for sid in existing_ids if is_reserved_agent_memory_app_server_id(sid)
+    }
+    kept_managed_ids = set(mcp_ids.values()) | {
+        str(rec["id"]) for rec in desired_memory_app_records
+    }
+    kept_ids = kept_managed_ids | preserved_reserved_ids
     for removed_id in existing_ids - kept_ids:
         conn.execute(
             "DELETE FROM projection_mcp_servers WHERE mcp_server_id = ?",
             (removed_id,),
         )
-    for existing_id in existing_ids & kept_ids:
+    for existing_id in existing_ids & kept_managed_ids:
         conn.execute(
             "UPDATE projection_mcp_servers SET name = ? WHERE mcp_server_id = ?",
             (f"__openbot_setup_tmp_{existing_id}", existing_id),
         )
 
-    for position, server in enumerate(desired_mcp):
+    managed_rows: list[tuple[str, dict[str, Any]]] = [
+        (mcp_ids[str(server["name"])], server) for server in desired_mcp
+    ]
+    managed_rows.extend(
+        (str(record["id"]), record) for record in desired_memory_app_records
+    )
+
+    for position, (server_id, server) in enumerate(managed_rows):
         name = str(server["name"])
-        server_id = mcp_ids[name]
         cols = [
             "mcp_server_id",
             "name",
@@ -1203,7 +1243,15 @@ def apply_database_changes(
             sequence,
             now_iso,
         )
-        _sync_mcp_servers(conn, tables, desired.mcp, mcp_ids, now_iso)
+        _sync_mcp_servers(
+            conn,
+            tables,
+            desired.mcp,
+            mcp_ids,
+            now_iso,
+            desired_agents=desired.agents,
+            agent_ids=agent_ids,
+        )
         _sync_routine_flows(
             conn,
             tables,
