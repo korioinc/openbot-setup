@@ -26,6 +26,7 @@ from .domain import (
     agent_memory_source_record_for_db,
     build_agent_memory_app_mcp_record,
     desired_agent_memory_source,
+    is_managed_routine,
     is_one_time_schedule,
     is_reserved_agent_memory_app_server_id,
     is_valid_channel_parallel_limit,
@@ -399,8 +400,10 @@ def _sync_agent_routines(
     if "projection_agent_routines" not in tables:
         return set()
     existing_routines = {
-        str(row[0]): str(row[1])
-        for row in conn.execute("SELECT routine_id, agent_id FROM projection_agent_routines").fetchall()
+        str(row[0]): (str(row[1]), bool(row[2]))
+        for row in conn.execute(
+            "SELECT routine_id, agent_id, active FROM projection_agent_routines"
+        ).fetchall()
     }
     if "projection_routine_triggers" not in tables:
         return set(existing_routines)
@@ -419,17 +422,20 @@ def _sync_agent_routines(
         existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
 
     managed_existing_ids: set[str] = set()
-    unmanaged_routine_ids: set[str] = set()
-    for rid, owner_agent_id in existing_routines.items():
+    paused_recurring_owners: dict[str, str] = {}
+    hard_unmanaged_ids: set[str] = set()
+    for rid, (owner_agent_id, is_active) in existing_routines.items():
         trigger = existing_triggers.get(rid)
         if (
             owner_agent_id in RESERVED_AGENT_IDS
             or trigger is None
             or is_one_time_schedule(trigger[2])
         ):
-            unmanaged_routine_ids.add(rid)
-        else:
+            hard_unmanaged_ids.add(rid)
+        elif is_managed_routine(trigger[2], is_active):
             managed_existing_ids.add(rid)
+        else:
+            paused_recurring_owners[rid] = owner_agent_id
 
     existing_created: dict[str, str] = {}
     if "created_at" in routine_cols:
@@ -438,6 +444,7 @@ def _sync_agent_routines(
 
     desired_pairs: list[tuple[str, dict[str, Any]]] = []
     desired_ids: set[str] = set()
+    reclaimed_paused_ids: set[str] = set()
     for desired_agent in desired_agents:
         agent_id = agent_ids[str(desired_agent["key"])]
         for r in sorted(desired_agent.get("routines", []), key=lambda item: str(item["key"])):
@@ -446,10 +453,21 @@ def _sync_agent_routines(
                 raise ApplyError(
                     f"agent routine {routine_id!r}: one-time routines are not managed by openbot-setup"
                 )
-            if routine_id in unmanaged_routine_ids:
+            if not bool(r.get("active", True)):
+                raise ApplyError(
+                    f"agent routine {routine_id!r}: inactive routines are not managed by openbot-setup"
+                )
+            if routine_id in hard_unmanaged_ids:
                 raise ApplyError(
                     f"agent routine {routine_id!r} collides with an unmanaged OpenBot routine"
                 )
+            paused_owner = paused_recurring_owners.get(routine_id)
+            if paused_owner is not None:
+                if paused_owner != agent_id:
+                    raise ApplyError(
+                        f"agent routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                    )
+                reclaimed_paused_ids.add(routine_id)
             desired_ids.add(routine_id)
             desired_pairs.append((agent_id, r))
 
@@ -531,7 +549,7 @@ def _sync_agent_routines(
             t_vals,
         )
 
-    return unmanaged_routine_ids
+    return hard_unmanaged_ids | (set(paused_recurring_owners) - reclaimed_paused_ids)
 
 
 def _delete_removed_channels(
@@ -624,8 +642,10 @@ def _sync_channels_and_routines(
     routine_cols = _table_columns(conn, "projection_channel_routines")
     trigger_cols = _table_columns(conn, "projection_channel_routine_triggers")
     existing_routines = {
-        str(row[0])
-        for row in conn.execute("SELECT routine_id FROM projection_channel_routines").fetchall()
+        str(row[0]): (str(row[1]), bool(row[2]))
+        for row in conn.execute(
+            "SELECT routine_id, channel_id, active FROM projection_channel_routines"
+        ).fetchall()
     }
     existing_triggers: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for row in conn.execute(
@@ -638,12 +658,17 @@ def _sync_channels_and_routines(
         )
         existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
 
-    managed_existing_ids = {
-        rid
-        for rid in existing_routines
-        if rid in existing_triggers and not is_one_time_schedule(existing_triggers[rid][2])
-    }
-    unmanaged_routine_ids = existing_routines - managed_existing_ids
+    managed_existing_ids: set[str] = set()
+    paused_recurring_owners: dict[str, str] = {}
+    hard_unmanaged_ids: set[str] = set()
+    for rid, (owner_channel_id, is_active) in existing_routines.items():
+        trigger = existing_triggers.get(rid)
+        if trigger is None or is_one_time_schedule(trigger[2]):
+            hard_unmanaged_ids.add(rid)
+        elif is_managed_routine(trigger[2], is_active):
+            managed_existing_ids.add(rid)
+        else:
+            paused_recurring_owners[rid] = owner_channel_id
 
     existing_created: dict[str, str] = {}
     if "created_at" in routine_cols:
@@ -660,7 +685,16 @@ def _sync_channels_and_routines(
                 raise ApplyError(
                     f"channel routine {routine_id!r}: one-time routines are not managed by openbot-setup"
                 )
-            if routine_id in unmanaged_routine_ids:
+            if not bool(r.get("active", True)):
+                raise ApplyError(
+                    f"channel routine {routine_id!r}: inactive routines are not managed by openbot-setup"
+                )
+            if routine_id in hard_unmanaged_ids:
+                raise ApplyError(
+                    f"channel routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                )
+            paused_owner = paused_recurring_owners.get(routine_id)
+            if paused_owner is not None and paused_owner != channel_id:
                 raise ApplyError(
                     f"channel routine {routine_id!r} collides with an unmanaged OpenBot routine"
                 )

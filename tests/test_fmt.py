@@ -33,7 +33,7 @@ from openbot_setup.constants import (
 from openbot_setup.domain import ResourceBinding
 from openbot_setup.errors import PlanError
 from openbot_setup.export import export_openbot
-from openbot_setup.formatting import format_openbot
+from openbot_setup.formatting import canonical_routines, format_openbot
 from openbot_setup.local_state import load_desired_state
 from openbot_setup.planning import plan_openbot
 from openbot_setup.safe_storage import SafeStorageResolver
@@ -407,7 +407,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "key": f"{agent_key}-z",
                             "name": "Z",
                             "instruction": "Run Z",
-                            "active": False,
+                            "active": True,
                             "timezone": "UTC",
                             "schedule": {"kind": "daily", "time": "10:00"},
                         },
@@ -452,7 +452,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                                     "key": "cr-a",
                                     "name": "A",
                                     "instruction": "A",
-                                    "active": False,
+                                    "active": True,
                                     "timezone": "UTC",
                                     "schedule": {"kind": "daily", "time": "09:00"},
                                 },
@@ -666,7 +666,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertEqual(meta_a["skills"], ["s-alpha", "s-zeta"])
             self.assertEqual(meta_a["mcpServers"], ["a-mcp", "z-mcp"])
             self.assertEqual([r["key"] for r in meta_a["routines"]], ["agent-a-a", "agent-a-z"])
-            self.assertEqual([r["active"] for r in meta_a["routines"]], [True, False])
+            self.assertEqual([r["active"] for r in meta_a["routines"]], [True, True])
             self.assertNotIn("oneTimeRoutines", meta_a)
             self.assertEqual(meta_a["routines"][0]["limitPolicy"], "wait")
             self.assertEqual(meta_a["routines"][0]["missedPolicy"], "skip")
@@ -682,7 +682,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertEqual([c["key"] for c in channels], ["ch-alpha", "ch-zeta"])
             self.assertEqual(channels[1]["members"], ["agent-b", "agent-a"])
             self.assertEqual([r["key"] for r in channels[1]["routines"]], ["cr-a", "cr-z"])
-            self.assertEqual([r["active"] for r in channels[1]["routines"]], [False, True])
+            self.assertEqual([r["active"] for r in channels[1]["routines"]], [True, True])
             self.assertNotIn("pinned", channels[1])
             self.assertNotIn("oneTimeRoutines", channels[1])
 
@@ -752,6 +752,25 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             self.assertIn("one-time routines", str(once_ctx.exception))
 
             meta_b["routines"] = [r for r in meta_b["routines"] if r["key"] != "agent-b-disallowed-once"]
+            meta_b["routines"].append(
+                {
+                    "key": "agent-b-disallowed-inactive",
+                    "name": "Disallowed Inactive",
+                    "instruction": "Reject inactive routine",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "daily", "time": "09:00"},
+                }
+            )
+            (cfg_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).write_text(
+                json.dumps(meta_b),
+                encoding="utf-8",
+            )
+            with self.assertRaises(PlanError) as inactive_ctx:
+                format_openbot(config_dir=cfg_dir)
+            self.assertIn("inactive routines", str(inactive_ctx.exception))
+
+            meta_b["routines"] = [r for r in meta_b["routines"] if r["key"] != "agent-b-disallowed-inactive"]
             (cfg_dir / AGENTS_DIRNAME / "agent-b" / AGENT_METADATA_FILENAME).write_text(
                 json.dumps(meta_b),
                 encoding="utf-8",
@@ -776,6 +795,52 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                 [(p["agentKey"], p["nodeKey"]) for p in settings_after["routineFlowPositions"]],
                 [("agent-a", "routine:agent-a-z"), ("agent-b", "routine:agent-b-z")],
             )
+
+    def test_canonical_routines_filters_one_time_and_inactive_entries(self) -> None:
+        raw_routines = [
+            {
+                "key": "r-z",
+                "name": "Active Explicit",
+                "instruction": "Run Z",
+                "active": True,
+                "timezone": "UTC",
+                "schedule": {"kind": "daily", "time": "09:00"},
+            },
+            {
+                "key": "r-a",
+                "name": "Active Default",
+                "instruction": "Run A",
+                "timezone": "UTC",
+                "schedule": {"kind": "weekly", "weekday": 1, "time": "08:00"},
+            },
+            {
+                "key": "r-paused",
+                "name": "Paused Callback",
+                "instruction": "Manual local completion event",
+                "active": False,
+                "timezone": "UTC",
+                "schedule": {"kind": "daily", "time": "09:00"},
+            },
+            {
+                "key": "r-once",
+                "name": "Once Reminder",
+                "instruction": "Remind once",
+                "active": True,
+                "timezone": "UTC",
+                "schedule": {"kind": "once", "date": "2026-12-25", "time": "09:00"},
+            },
+        ]
+        agent_out = canonical_routines(raw_routines, is_agent=True)
+        self.assertEqual([(r["key"], r["active"], r["runIn"]) for r in agent_out], [
+            ("r-a", True, "chat"),
+            ("r-z", True, "chat"),
+        ])
+        channel_out = canonical_routines(raw_routines, is_agent=False)
+        self.assertEqual([(r["key"], r["active"]) for r in channel_out], [
+            ("r-a", True),
+            ("r-z", True),
+        ])
+        self.assertTrue(all("runIn" not in r for r in channel_out))
 
     def test_fmt_rejects_invalid_config_and_symlinks_with_exit_code_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -955,7 +1020,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "key": rk,
                             "name": f"Routine {rk} {step}",
                             "instruction": f"Run {rk}",
-                            "active": rng.choice((True, False)),
+                            **({"active": True} if rng.choice((True, False)) else {}),
                             "timezone": rng.choice(("UTC", "Asia/Seoul")),
                             "schedule": {"kind": "daily", "time": "09:00"},
                             "limitPolicy": rng.choice(("wait", "skip")),
@@ -1032,7 +1097,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "key": rk,
                             "name": rk,
                             "instruction": "Channel routine",
-                            "active": rng.choice((True, False)),
+                            **({"active": True} if rng.choice((True, False)) else {}),
                             "timezone": "UTC",
                             "schedule": {"kind": "daily", "time": "10:00"},
                             "limitPolicy": "wait",

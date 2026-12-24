@@ -1259,7 +1259,7 @@ class PlanTests(unittest.TestCase):
                     for item in expected_substrings:
                         self.assertIn(f"  - {item}", rendered_error)
 
-    def test_plan_and_fmt_reject_one_time_routines_and_ignore_local_once_drift(self) -> None:
+    def test_plan_and_fmt_reject_one_time_and_inactive_routines_and_ignore_local_unmanaged_drift(self) -> None:
         password = "plan-once-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1290,10 +1290,28 @@ class PlanTests(unittest.TestCase):
                 "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-local-once', 42.0, 24.0, '2026-12-05T01:00:00Z')"
             )
             conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-local-paused-auto', 'agent-a', 'Local Completion Callback', 'Manual local completion event only', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-local-paused-auto', 'r-local-paused-auto', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-local-paused', 'r-local-paused-auto', 'agent-a', 'agent-b', 'paused link', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-local-paused-auto', 52.0, 34.0, '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
                 "INSERT INTO projection_channel_routines VALUES ('cr-local-once', 'ch-1', 'Channel Local Once', 'Once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once')"
             )
             conn.execute(
                 "INSERT INTO projection_channel_routine_triggers VALUES ('ct-local-once', 'cr-local-once', '{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"10:00\"}', '2026-12-20T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-local-paused', 'ch-1', 'Channel Local Paused', 'Paused', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-local-paused', 'cr-local-paused', '{\"kind\":\"daily\",\"time\":\"10:00\"}', '2026-12-06T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
             )
             conn.commit()
             conn.close()
@@ -1306,9 +1324,45 @@ class PlanTests(unittest.TestCase):
             conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
             conn.execute("UPDATE projection_agent_routines SET active = 0 WHERE routine_id = 'r-local-once'")
             conn.execute("UPDATE projection_channel_routines SET active = 0 WHERE routine_id = 'cr-local-once'")
+            conn.execute(
+                "UPDATE projection_agent_routines SET name = 'Edited Callback', instruction = 'Changed' WHERE routine_id = 'r-local-paused-auto'"
+            )
+            conn.execute(
+                "UPDATE projection_channel_routines SET name = 'Edited Channel Paused' WHERE routine_id = 'cr-local-paused'"
+            )
             conn.commit()
             conn.close()
 
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET active = 1 WHERE routine_id = 'r-local-paused-auto'")
+            conn.commit()
+            conn.close()
+            drift_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in drift_plan.operations],
+                [("agent", "agent-a", "update"), ("settings", "settings", "update")],
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET active = 0 WHERE routine_id = 'r-local-paused-auto'")
+            conn.execute("UPDATE projection_agent_routines SET active = 0 WHERE routine_id = 'r-daily'")
+            conn.commit()
+            conn.close()
+            paused_managed_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in paused_managed_plan.operations],
+                [("agent", "agent-a", "update"), ("settings", "settings", "update")],
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET active = 1 WHERE routine_id = 'r-daily'")
+            conn.commit()
+            conn.close()
             self.assertEqual(
                 plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
                 (),
@@ -1336,6 +1390,16 @@ class PlanTests(unittest.TestCase):
                     "schedule": {"kind": "once", "date": "2026-12-21", "time": "09:00"},
                 }
             )
+            meta_a["routines"].append(
+                {
+                    "key": "a-inline-paused",
+                    "name": "Inline Paused",
+                    "instruction": "Paused",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "daily", "time": "09:00"},
+                }
+            )
             meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
 
             channels_path = cfg_dir / "channels.json"
@@ -1351,20 +1415,34 @@ class PlanTests(unittest.TestCase):
                     "schedule": {"kind": "once", "date": "2026-12-22", "time": "10:00"},
                 }
             )
+            channels[0]["routines"].append(
+                {
+                    "key": "ch-inline-paused",
+                    "name": "Channel Inline Paused",
+                    "instruction": "Paused",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "daily", "time": "10:00"},
+                }
+            )
             channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
 
             with self.assertRaises(PlanError) as ctx:
                 load_desired_state(cfg_dir)
-            self.assertEqual(len(ctx.exception.errors), 4)
+            self.assertEqual(len(ctx.exception.errors), 7)
             joined = "\n".join(ctx.exception.errors)
+            self.assertIn("agents/agent-a/metadata.json.routines[1].active: inactive routines (active=false) are not supported", joined)
             self.assertIn("agents/agent-a/metadata.json.routines[1].schedule.kind: one-time routines ('once') are not supported", joined)
+            self.assertIn("agents/agent-a/metadata.json.routines[2].active: inactive routines (active=false) are not supported", joined)
             self.assertIn("agents/agent-a/metadata.json.oneTimeRoutines: one-time routines are not supported", joined)
             self.assertIn("channels.json[0].routines[1].schedule.kind: one-time routines ('once') are not supported", joined)
+            self.assertIn("channels.json[0].routines[2].active: inactive routines (active=false) are not supported", joined)
             self.assertIn("channels.json[0].oneTimeRoutines: one-time routines are not supported", joined)
 
             fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
             self.assertEqual(fmt_res.returncode, 1)
             self.assertIn("one-time routines", fmt_res.stderr)
+            self.assertIn("inactive routines", fmt_res.stderr)
 
             plan_res = self._run_cli(
                 ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
@@ -1372,6 +1450,7 @@ class PlanTests(unittest.TestCase):
             )
             self.assertEqual(plan_res.returncode, 1)
             self.assertIn("one-time routines", plan_res.stderr)
+            self.assertIn("inactive routines", plan_res.stderr)
 
     def test_plan_and_fmt_reject_non_boolean_allow_new_chat_and_default_true(self) -> None:
         password = "plan-allow-new-chat-pw"

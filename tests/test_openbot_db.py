@@ -683,7 +683,7 @@ class OpenBotDatabaseTests(unittest.TestCase):
             self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, [a["id"] for a in snap.agents])
             self.assertNotIn(WORKFLOW_BUILDER_AGENT_ID, snap.agent_routines)
 
-    def test_read_database_snapshot_excludes_one_time_routines_and_keeps_disabled_recurring(self) -> None:
+    def test_read_database_snapshot_excludes_one_time_and_inactive_routines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "openbot.db"
             create_fixture_db(db_path)
@@ -695,6 +695,12 @@ class OpenBotDatabaseTests(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO projection_routine_triggers VALUES ('t-disabled', 'r-disabled', '{\"kind\":\"weekly\",\"weekday\":1,\"time\":\"09:00\"}', '2026-12-07T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-paused-auto', 'agent-a', 'Local Completion Callback', 'Manual local completion event only', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-paused-auto', 'r-paused-auto', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
             )
             conn.execute(
                 "INSERT INTO projection_agent_routines VALUES ('r-once-pending', 'agent-a', 'Pending Once', 'Remind once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
@@ -733,9 +739,9 @@ class OpenBotDatabaseTests(unittest.TestCase):
             snap = read_database_snapshot(db_path)
             self.assertEqual(
                 [(r["key"], r["active"]) for r in snap.agent_routines["agent-a"]],
-                [("r-daily", True), ("r-disabled", False)],
+                [("r-daily", True)],
             )
             self.assertEqual(
                 [(r["key"], r["active"]) for r in snap.channel_routines["ch-1"]],
-                [("cr-1", True), ("cr-disabled", False)],
+                [("cr-1", True)],
             )

@@ -19,7 +19,7 @@ from .constants import (
 from .domain import (
     ResourceBinding,
     extract_agent_memory_source_from_db,
-    is_one_time_schedule,
+    is_managed_routine,
     is_valid_agent_key,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -323,12 +323,12 @@ def _build_agents(
             for slug, source_dir in cached_dirs.items():
                 cached_skills.append((key, slug, source_dir))
             skills = sorted(managed_refs)
-        recurring_routines = [
+        managed_routines = [
             routine
             for routine in db.agent_routines.get(agent_id, [])
-            if not is_one_time_schedule(routine.get("schedule"))
+            if is_managed_routine(routine.get("schedule"), routine.get("active", True))
         ]
-        for routine in recurring_routines:
+        for routine in managed_routines:
             routine_keys.add(str(routine["key"]))
         mcp_servers = _agent_mcp_servers(agent_id, db, files)
         effective_agent = resolve_agent_runtime_defaults(agent)
@@ -342,7 +342,7 @@ def _build_agents(
                 **effective_agent,
                 "skills": skills,
                 "mcpServers": mcp_servers,
-                "routines": recurring_routines,
+                "routines": managed_routines,
                 "preferences": prefs,
             }
         )
@@ -421,11 +421,6 @@ def _build_channels(
         channel_keys[channel_id] = key
         lead_id = channel.get("leadAgentId")
         lead = agent_keys.get(lead_id) if isinstance(lead_id, str) else None
-        recurring_routines = [
-            routine
-            for routine in db.channel_routines.get(channel_id, [])
-            if not is_one_time_schedule(routine.get("schedule"))
-        ]
         channel_input: dict[str, Any] = {
             "key": key,
             "name": channel.get("name", ""),
@@ -434,7 +429,7 @@ def _build_channels(
             "members": members,
             "lead": lead,
             "archived": bool(channel.get("archived", False)),
-            "routines": recurring_routines,
+            "routines": db.channel_routines.get(channel_id, []),
         }
         if "isolated" in channel and channel["isolated"] is not None:
             channel_input["isolated"] = channel["isolated"]

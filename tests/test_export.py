@@ -832,7 +832,7 @@ class ExportCliTests(unittest.TestCase):
             plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan.operations, ())
 
-    def test_export_excludes_one_time_routines_and_keeps_disabled_recurring(self) -> None:
+    def test_export_excludes_one_time_and_inactive_routines(self) -> None:
         password = "once-export-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -847,6 +847,18 @@ class ExportCliTests(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO projection_routine_triggers VALUES ('t-paused', 'r-paused', '{\"kind\":\"weekly\",\"weekday\":1,\"time\":\"09:00\"}', '2026-12-07T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-paused-auto', 'agent-a', 'Local Completion Callback', 'Manual local completion event only', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-paused-auto', 'r-paused-auto', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-paused', 'r-paused-auto', 'agent-a', 'agent-b', 'paused handoff', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-paused-auto', 77.0, 66.0, '2026-12-05T01:00:00Z')"
             )
             conn.execute(
                 "INSERT INTO projection_agent_routines VALUES ('r-once-pending', 'agent-a', 'Once Pending', 'Remind', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
@@ -905,23 +917,22 @@ class ExportCliTests(unittest.TestCase):
             meta_a = json.loads((out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(
                 [(r["key"], r["active"]) for r in meta_a["routines"]],
-                [("r-daily", True), ("r-paused", False)],
+                [("r-daily", True)],
             )
             self.assertNotIn("oneTimeRoutines", meta_a)
 
             channels = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 [(r["key"], r["active"]) for r in channels[0]["routines"]],
-                [("cr-1", True), ("cr-paused", False)],
+                [("cr-1", True)],
             )
             self.assertNotIn("oneTimeRoutines", channels[0])
 
             settings = json.loads((out_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual([f["routineKey"] for f in settings["routineFlows"]], ["r-daily"])
-            self.assertNotIn(
-                "routine:r-once-pending",
-                [p["nodeKey"] for p in settings.get("routineFlowPositions", [])],
-            )
+            position_node_keys = [p["nodeKey"] for p in settings.get("routineFlowPositions", [])]
+            self.assertNotIn("routine:r-once-pending", position_node_keys)
+            self.assertNotIn("routine:r-paused-auto", position_node_keys)
 
             plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan.operations, ())

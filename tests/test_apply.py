@@ -50,6 +50,7 @@ from openbot_setup.constants import (
     WORKFLOW_BUILDER_AGENT_ID,
 )
 from openbot_setup.domain import (
+    DesiredState,
     Plan,
     agent_memory_app_account_id,
     agent_memory_app_server_id,
@@ -1937,7 +1938,7 @@ class ApplyTests(unittest.TestCase):
                         **copy.deepcopy(base_routine),
                         "key": rk,
                         "name": f"Routine {rk} {step}",
-                        "active": rng.choice((True, False)),
+                        "active": True,
                     }
                     for rk in rng.sample(routine_keys, rng.randint(1, len(routine_keys)))
                 ]
@@ -3854,7 +3855,7 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(rc_noop, 0)
             self.assertNotIn("sudo openbot start", stdout_noop.getvalue())
 
-    def test_apply_preserves_local_one_time_routines_flows_positions_and_guards_collisions(self) -> None:
+    def test_apply_preserves_local_unmanaged_routines_flows_positions_and_guards_collisions(self) -> None:
         password = "apply-once-preserve-pw"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3865,10 +3866,16 @@ class ApplyTests(unittest.TestCase):
             conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute(
-                "INSERT INTO projection_agent_routines VALUES ('r-paused', 'agent-a', 'Paused Recurring', 'Run paused', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+                "INSERT INTO projection_agent_routines VALUES ('r-paused-auto', 'agent-a', 'Local Completion Callback', 'Manual local completion event only', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
             )
             conn.execute(
-                "INSERT INTO projection_routine_triggers VALUES ('t-paused', 'r-paused', '{\"kind\":\"weekly\",\"weekday\":1,\"time\":\"09:00\"}', '2026-12-07T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+                "INSERT INTO projection_routine_triggers VALUES ('t-paused-auto', 'r-paused-auto', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-paused-other-owner', 'agent-b', 'Paused On B', 'Owned by B', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_triggers VALUES ('t-paused-other-owner', 'r-paused-other-owner', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
             )
             conn.execute(
                 "INSERT INTO projection_agent_routines VALUES ('r-once-pending', 'agent-a', 'Once Pending', 'Remind me', 1, 'Asia/Seoul', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once', 'chat')"
@@ -3883,10 +3890,16 @@ class ApplyTests(unittest.TestCase):
                 "INSERT INTO projection_routine_triggers VALUES ('t-once-done', 'r-once-done', '{\"kind\":\"once\",\"date\":\"2026-12-06\",\"time\":\"09:00\"}', '2026-12-06T00:00:00Z', '2026-12-05T01:00:00Z', '2026-12-06T00:00:00Z', 1)"
             )
             conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-paused-auto', 'r-paused-auto', 'agent-a', 'agent-b', 'preserve paused auto link', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
                 "INSERT INTO routine_flow_links VALUES ('link-once', 'r-once-pending', 'agent-a', 'agent-b', 'preserve once link', '2026-12-05T01:00:00Z')"
             )
             conn.execute(
                 "INSERT INTO routine_flow_links VALUES ('link-webhook', 'r-webhook-only', 'agent-a', 'agent-b', 'preserve webhook link', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-paused-auto', 210.0, 320.0, '2026-12-05T01:00:00Z')"
             )
             conn.execute(
                 "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-once-pending', 310.0, 420.0, '2026-12-05T01:00:00Z')"
@@ -3895,10 +3908,34 @@ class ApplyTests(unittest.TestCase):
                 "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-webhook-only', 510.0, 620.0, '2026-12-05T01:00:00Z')"
             )
             conn.execute(
-                "INSERT INTO projection_channel_routines VALUES ('cr-paused', 'ch-1', 'Channel Paused', 'Weekly check', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+                "INSERT INTO projection_channels VALUES ('ch-2', ?)",
+                (
+                    json.dumps(
+                        {
+                            "id": "ch-2",
+                            "name": "ops",
+                            "title": "",
+                            "instructions": "",
+                            "members": [{"agentId": "agent-b"}],
+                            "leadAgentId": "agent-b",
+                            "archived": False,
+                            "revision": 1,
+                            "createdAt": "2026-12-05T01:00:00Z",
+                        }
+                    ),
+                ),
             )
             conn.execute(
-                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-paused', 'cr-paused', '{\"kind\":\"weekly\",\"weekday\":2,\"time\":\"10:00\"}', '2026-12-08T10:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+                "INSERT INTO projection_channel_routines VALUES ('cr-paused-keep', 'ch-1', 'Channel Paused Keep', 'Keep paused', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-paused-keep', 'cr-paused-keep', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '2026-12-06T09:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-paused-other-ch', 'ch-2', 'Channel 2 Paused', 'Owned by ch-2', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_triggers VALUES ('ct-paused-other-ch', 'cr-paused-other-ch', '{\"kind\":\"daily\",\"time\":\"12:00\"}', '2026-12-06T12:00:00Z', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
             )
             conn.execute(
                 "INSERT INTO projection_channel_routines VALUES ('cr-once-pending', 'ch-1', 'Channel Once Pending', 'Once', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'run-once')"
@@ -3926,43 +3963,39 @@ class ApplyTests(unittest.TestCase):
             meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 [(r["key"], r["active"]) for r in meta_a["routines"]],
-                [("r-daily", True), ("r-paused", False)],
+                [("r-daily", True)],
             )
             meta_a["routines"] = [
                 {
-                    "key": "r-new-disabled",
-                    "name": "New Disabled",
-                    "instruction": "Wait until turned on",
-                    "active": False,
+                    "key": "r-new-active",
+                    "name": "New Active",
+                    "instruction": "Run weekdays",
+                    "active": True,
                     "timezone": "UTC",
                     "schedule": {"kind": "weekdays", "time": "08:30"},
                     "limitPolicy": "wait",
                     "missedPolicy": "skip",
                     "runIn": "thread",
                 },
-                {
-                    **meta_a["routines"][1],
-                    "active": True,
-                },
             ]
             meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
 
             channels_path = cfg_dir / "channels.json"
             channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [(r["key"], r["active"]) for r in channels[0]["routines"]],
+                [("cr-1", True)],
+            )
             channels[0]["routines"] = [
                 {
-                    "key": "cr-new-disabled",
-                    "name": "Channel Disabled",
-                    "instruction": "Paused channel job",
-                    "active": False,
+                    "key": "cr-new-active",
+                    "name": "Channel Active",
+                    "instruction": "Daily channel job",
+                    "active": True,
                     "timezone": "UTC",
                     "schedule": {"kind": "daily", "time": "18:00"},
                     "limitPolicy": "wait",
                     "missedPolicy": "skip",
-                },
-                {
-                    **channels[0]["routines"][1],
-                    "active": True,
                 },
             ]
             channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
@@ -3971,14 +4004,14 @@ class ApplyTests(unittest.TestCase):
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
             settings["routineFlows"] = [
                 {
-                    "routineKey": "r-paused",
+                    "routineKey": "r-new-active",
                     "fromAgentKey": "agent-a",
                     "toAgentKey": "agent-b",
                     "instruction": "managed handoff",
                 }
             ]
             settings["routineFlowPositions"] = [
-                {"agentKey": "agent-a", "nodeKey": "routine:r-paused", "x": 15.0, "y": 25.0}
+                {"agentKey": "agent-a", "nodeKey": "routine:r-new-active", "x": 15.0, "y": 25.0}
             ]
             settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
@@ -4033,11 +4066,15 @@ class ApplyTests(unittest.TestCase):
                 conn.close()
 
             self.assertNotIn("r-daily", agent_rows)
-            self.assertEqual(agent_rows["r-paused"][0], 1)
-            self.assertEqual(agent_rows["r-new-disabled"][0], 0)
+            self.assertEqual(agent_rows["r-new-active"][0], 1)
+            self.assertEqual(agent_rows["r-paused-auto"], (0, "Local Completion Callback", "2026-12-05T02:00:00Z"))
             self.assertEqual(agent_rows["r-once-pending"], (1, "Once Pending", "2026-12-05T02:00:00Z"))
             self.assertEqual(agent_rows["r-once-done"], (0, "Once Done", "2026-12-06T00:00:00Z"))
             self.assertEqual(agent_rows["r-webhook-only"][0], 1)
+            self.assertEqual(
+                agent_triggers["r-paused-auto"],
+                ("t-paused-auto", '{"kind":"daily","time":"09:00"}', "2026-12-06T09:00:00Z"),
+            )
             self.assertEqual(
                 agent_triggers["r-once-pending"],
                 ("t-once-pending", '{"kind":"once","date":"2026-12-25","time":"09:00"}', "2026-12-25T00:00:00Z"),
@@ -4048,11 +4085,15 @@ class ApplyTests(unittest.TestCase):
             )
 
             self.assertNotIn("cr-1", channel_rows)
-            self.assertEqual(channel_rows["cr-paused"][0], 1)
-            self.assertEqual(channel_rows["cr-new-disabled"][0], 0)
+            self.assertEqual(channel_rows["cr-new-active"][0], 1)
+            self.assertEqual(channel_rows["cr-paused-keep"], (0, "Channel Paused Keep", "2026-12-05T02:00:00Z"))
             self.assertEqual(channel_rows["cr-once-pending"], (1, "Channel Once Pending", "2026-12-05T02:00:00Z"))
             self.assertEqual(channel_rows["cr-once-done"], (0, "Channel Once Done", "2026-12-06T10:00:00Z"))
             self.assertEqual(channel_rows["cr-webhook-only"][0], 1)
+            self.assertEqual(
+                channel_triggers["cr-paused-keep"],
+                ("ct-paused-keep", '{"kind":"daily","time":"09:00"}', "2026-12-06T09:00:00Z"),
+            )
             self.assertEqual(
                 channel_triggers["cr-once-pending"],
                 ("ct-once-pending", '{"kind":"once","date":"2026-12-25","time":"10:00"}', "2026-12-25T10:00:00Z"),
@@ -4061,7 +4102,8 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(
                 flow_links,
                 {
-                    "r-paused": ("agent-a", "agent-b", "managed handoff"),
+                    "r-new-active": ("agent-a", "agent-b", "managed handoff"),
+                    "r-paused-auto": ("agent-a", "agent-b", "preserve paused auto link"),
                     "r-once-pending": ("agent-a", "agent-b", "preserve once link"),
                     "r-webhook-only": ("agent-a", "agent-b", "preserve webhook link"),
                 },
@@ -4069,7 +4111,8 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(
                 flow_positions,
                 {
-                    ("agent-a", "routine:r-paused"): (15.0, 25.0),
+                    ("agent-a", "routine:r-new-active"): (15.0, 25.0),
+                    ("agent-a", "routine:r-paused-auto"): (210.0, 320.0),
                     ("agent-a", "routine:r-once-pending"): (310.0, 420.0),
                     ("agent-a", "routine:r-webhook-only"): (510.0, 620.0),
                 },
@@ -4082,72 +4125,197 @@ class ApplyTests(unittest.TestCase):
             exp_after = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertFalse(exp_after.changed)
 
-            meta_a_collision = copy.deepcopy(meta_a)
-            meta_a_collision["routines"].append(
-                {
-                    "key": "r-once-pending",
-                    "name": "Colliding Recurring",
-                    "instruction": "Should fail",
-                    "active": True,
-                    "timezone": "UTC",
-                    "schedule": {"kind": "daily", "time": "09:00"},
-                    "limitPolicy": "wait",
-                    "missedPolicy": "skip",
-                    "runIn": "chat",
-                }
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET active = 0 WHERE routine_id = 'r-new-active'")
+            conn.execute("UPDATE projection_channel_routines SET active = 0 WHERE routine_id = 'cr-new-active'")
+            conn.commit()
+            conn.close()
+
+            reclaim_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in reclaim_plan.operations],
+                [
+                    ("agent", "agent-a", "update"),
+                    ("channel", "ch-1", "update"),
+                    ("settings", "settings", "update"),
+                ],
             )
-            meta_a_path.write_text(json.dumps(meta_a_collision, indent=2) + "\n", encoding="utf-8")
-            with self.assertRaises(ApplyError) as collision_ctx:
-                apply_openbot(
-                    config_dir=cfg_dir,
-                    openbot_data_dir=data_dir,
-                    vault_key=password,
-                    auto_approve=True,
-                    output_stream=io.StringIO(),
-                    error_stream=io.StringIO(),
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            try:
+                reclaimed_agent = conn.execute(
+                    "SELECT active FROM projection_agent_routines WHERE routine_id = 'r-new-active'"
+                ).fetchone()
+                reclaimed_channel = conn.execute(
+                    "SELECT active FROM projection_channel_routines WHERE routine_id = 'cr-new-active'"
+                ).fetchone()
+                preserved_auto = conn.execute(
+                    "SELECT active, name FROM projection_agent_routines WHERE routine_id = 'r-paused-auto'"
+                ).fetchone()
+                preserved_ch_paused = conn.execute(
+                    "SELECT active, name FROM projection_channel_routines WHERE routine_id = 'cr-paused-keep'"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(reclaimed_agent, (1,))
+            self.assertEqual(reclaimed_channel, (1,))
+            self.assertEqual(preserved_auto, (0, "Local Completion Callback"))
+            self.assertEqual(preserved_ch_paused, (0, "Channel Paused Keep"))
+
+            for colliding_key in ("r-once-pending", "r-webhook-only", "r-paused-other-owner"):
+                meta_a_collision = copy.deepcopy(meta_a)
+                meta_a_collision["routines"].append(
+                    {
+                        "key": colliding_key,
+                        "name": "Colliding Recurring",
+                        "instruction": "Should fail",
+                        "active": True,
+                        "timezone": "UTC",
+                        "schedule": {"kind": "daily", "time": "09:00"},
+                        "limitPolicy": "wait",
+                        "missedPolicy": "skip",
+                        "runIn": "chat",
+                    }
                 )
-            self.assertIn("collides with an unmanaged OpenBot routine", str(collision_ctx.exception))
+                meta_a_path.write_text(json.dumps(meta_a_collision, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(ApplyError) as collision_ctx:
+                    apply_openbot(
+                        config_dir=cfg_dir,
+                        openbot_data_dir=data_dir,
+                        vault_key=password,
+                        auto_approve=True,
+                        output_stream=io.StringIO(),
+                        error_stream=io.StringIO(),
+                    )
+                self.assertIn("collides with an unmanaged OpenBot routine", str(collision_ctx.exception))
             meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
 
-            channels_collision = copy.deepcopy(channels)
-            channels_collision[0]["routines"].append(
-                {
-                    "key": "cr-once-pending",
-                    "name": "Colliding Channel Recurring",
-                    "instruction": "Should fail",
-                    "active": True,
-                    "timezone": "UTC",
-                    "schedule": {"kind": "daily", "time": "09:00"},
-                    "limitPolicy": "wait",
-                    "missedPolicy": "skip",
-                }
-            )
-            channels_path.write_text(json.dumps(channels_collision, indent=2) + "\n", encoding="utf-8")
-            with self.assertRaises(ApplyError) as ch_collision_ctx:
-                apply_openbot(
-                    config_dir=cfg_dir,
-                    openbot_data_dir=data_dir,
-                    vault_key=password,
-                    auto_approve=True,
-                    output_stream=io.StringIO(),
-                    error_stream=io.StringIO(),
+            for colliding_ch_key in ("cr-once-pending", "cr-webhook-only", "cr-paused-other-ch"):
+                channels_collision = copy.deepcopy(channels)
+                channels_collision[0]["routines"].append(
+                    {
+                        "key": colliding_ch_key,
+                        "name": "Colliding Channel Recurring",
+                        "instruction": "Should fail",
+                        "active": True,
+                        "timezone": "UTC",
+                        "schedule": {"kind": "daily", "time": "09:00"},
+                        "limitPolicy": "wait",
+                        "missedPolicy": "skip",
+                    }
                 )
-            self.assertIn("collides with an unmanaged OpenBot routine", str(ch_collision_ctx.exception))
+                channels_path.write_text(json.dumps(channels_collision, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(ApplyError) as ch_collision_ctx:
+                    apply_openbot(
+                        config_dir=cfg_dir,
+                        openbot_data_dir=data_dir,
+                        vault_key=password,
+                        auto_approve=True,
+                        output_stream=io.StringIO(),
+                        error_stream=io.StringIO(),
+                    )
+                self.assertIn("collides with an unmanaged OpenBot routine", str(ch_collision_ctx.exception))
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
 
             conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
             try:
                 still_once_agent = conn.execute(
                     "SELECT name, active FROM projection_agent_routines WHERE routine_id = 'r-once-pending'"
                 ).fetchone()
+                still_other_agent = conn.execute(
+                    "SELECT agent_id, name, active FROM projection_agent_routines WHERE routine_id = 'r-paused-other-owner'"
+                ).fetchone()
+                still_paused_agent = conn.execute(
+                    "SELECT name, active FROM projection_agent_routines WHERE routine_id = 'r-paused-auto'"
+                ).fetchone()
                 still_once_channel = conn.execute(
                     "SELECT name, active FROM projection_channel_routines WHERE routine_id = 'cr-once-pending'"
+                ).fetchone()
+                still_other_channel = conn.execute(
+                    "SELECT channel_id, name, active FROM projection_channel_routines WHERE routine_id = 'cr-paused-other-ch'"
+                ).fetchone()
+                still_paused_channel = conn.execute(
+                    "SELECT name, active FROM projection_channel_routines WHERE routine_id = 'cr-paused-keep'"
                 ).fetchone()
             finally:
                 conn.close()
             self.assertEqual(still_once_agent, ("Once Pending", 1))
+            self.assertEqual(still_other_agent, ("agent-b", "Paused On B", 0))
+            self.assertEqual(still_paused_agent, ("Local Completion Callback", 0))
             self.assertEqual(still_once_channel, ("Channel Once Pending", 1))
+            self.assertEqual(still_other_channel, ("ch-2", "Channel 2 Paused", 0))
+            self.assertEqual(still_paused_channel, ("Channel Paused Keep", 0))
 
-    def test_property_one_time_routines_excluded_and_preserved_across_random_mutations(self) -> None:
+            valid_desired = load_desired_state(cfg_dir)
+            valid_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            bad_agent_entries = copy.deepcopy(list(valid_desired.agents))
+            bad_agent_entries[0]["routines"].append(
+                {
+                    "key": "r-direct-inactive",
+                    "name": "Direct Inactive",
+                    "instruction": "Should fail",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "daily", "time": "09:00"},
+                }
+            )
+            with self.assertRaises(ApplyError) as direct_agent_ctx:
+                apply_database_changes(
+                    data_dir / OPENBOT_DB_FILENAME,
+                    DesiredState(
+                        agents=tuple(bad_agent_entries),
+                        channels=valid_desired.channels,
+                        mcp=valid_desired.mcp,
+                        workflows=valid_desired.workflows,
+                        settings=valid_desired.settings,
+                        server=valid_desired.server,
+                        vault=valid_desired.vault,
+                        fingerprint=valid_desired.fingerprint,
+                    ),
+                    valid_plan,
+                )
+            self.assertIn("inactive routines are not managed by openbot-setup", str(direct_agent_ctx.exception))
+
+            bad_channel_entries = copy.deepcopy(list(valid_desired.channels))
+            bad_channel_entries[0]["routines"].append(
+                {
+                    "key": "cr-direct-inactive",
+                    "name": "Channel Direct Inactive",
+                    "instruction": "Should fail",
+                    "active": False,
+                    "timezone": "UTC",
+                    "schedule": {"kind": "daily", "time": "09:00"},
+                }
+            )
+            with self.assertRaises(ApplyError) as direct_channel_ctx:
+                apply_database_changes(
+                    data_dir / OPENBOT_DB_FILENAME,
+                    DesiredState(
+                        agents=valid_desired.agents,
+                        channels=tuple(bad_channel_entries),
+                        mcp=valid_desired.mcp,
+                        workflows=valid_desired.workflows,
+                        settings=valid_desired.settings,
+                        server=valid_desired.server,
+                        vault=valid_desired.vault,
+                        fingerprint=valid_desired.fingerprint,
+                    ),
+                    valid_plan,
+                )
+            self.assertIn("inactive routines are not managed by openbot-setup", str(direct_channel_ctx.exception))
+
+    def test_property_unmanaged_one_time_and_inactive_routines_preserved_across_random_mutations(self) -> None:
         rng = random.Random(20261217)
         password = "prop-once-preserve-pw"
         recurring_schedules = (
@@ -4166,9 +4334,11 @@ class ApplyTests(unittest.TestCase):
             _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
 
             expected_agent_once: dict[str, tuple[int, str, str]] = {}
+            expected_agent_paused: dict[str, tuple[int, str, str, str]] = {}
             expected_channel_once: dict[str, tuple[int, str, str]] = {}
-            expected_once_links: dict[str, tuple[str, str, str]] = {}
-            expected_once_positions: dict[tuple[str, str], tuple[float, float]] = {}
+            expected_channel_paused: dict[str, tuple[int, str, str, str]] = {}
+            expected_unmanaged_links: dict[str, tuple[str, str, str]] = {}
+            expected_unmanaged_positions: dict[tuple[str, str], tuple[float, float]] = {}
 
             conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
             conn.execute("PRAGMA foreign_keys = ON")
@@ -4191,12 +4361,38 @@ class ApplyTests(unittest.TestCase):
                         "INSERT INTO routine_flow_links VALUES (?, ?, 'agent-a', 'agent-b', ?, '2026-12-05T01:00:00Z')",
                         (f"link-{rid}", rid, f"once-handoff-{idx}"),
                     )
-                    expected_once_links[rid] = ("agent-a", "agent-b", f"once-handoff-{idx}")
+                    expected_unmanaged_links[rid] = ("agent-a", "agent-b", f"once-handoff-{idx}")
                     conn.execute(
                         "INSERT INTO routine_flow_positions VALUES ('agent-a', ?, ?, ?, '2026-12-05T01:00:00Z')",
                         (f"routine:{rid}", float(100 + idx), float(200 + idx)),
                     )
-                    expected_once_positions[("agent-a", f"routine:{rid}")] = (float(100 + idx), float(200 + idx))
+                    expected_unmanaged_positions[("agent-a", f"routine:{rid}")] = (float(100 + idx), float(200 + idx))
+
+            for idx in range(3):
+                rid = f"local-a-paused-{idx}"
+                sched = json.dumps(recurring_schedules[idx % len(recurring_schedules)])
+                next_run = f"2026-12-{15 + idx:02d}T09:00:00Z"
+                name = f"Local Paused Auto {idx}"
+                conn.execute(
+                    "INSERT INTO projection_agent_routines VALUES (?, 'agent-a', ?, 'Manual callback', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')",
+                    (rid, name),
+                )
+                conn.execute(
+                    "INSERT INTO projection_routine_triggers VALUES (?, ?, ?, ?, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                    (f"t-{rid}", rid, sched, next_run),
+                )
+                expected_agent_paused[rid] = (0, name, sched, next_run)
+                if idx < 2:
+                    conn.execute(
+                        "INSERT INTO routine_flow_links VALUES (?, ?, 'agent-a', 'agent-b', ?, '2026-12-05T01:00:00Z')",
+                        (f"link-{rid}", rid, f"paused-handoff-{idx}"),
+                    )
+                    expected_unmanaged_links[rid] = ("agent-a", "agent-b", f"paused-handoff-{idx}")
+                    conn.execute(
+                        "INSERT INTO routine_flow_positions VALUES ('agent-a', ?, ?, ?, '2026-12-05T01:00:00Z')",
+                        (f"routine:{rid}", float(300 + idx), float(400 + idx)),
+                    )
+                    expected_unmanaged_positions[("agent-a", f"routine:{rid}")] = (float(300 + idx), float(400 + idx))
 
             for idx in range(3):
                 crid = f"local-c-once-{idx}"
@@ -4212,6 +4408,21 @@ class ApplyTests(unittest.TestCase):
                     (f"ct-{crid}", crid, sched, next_run),
                 )
                 expected_channel_once[crid] = (active, sched, next_run)
+
+            for idx in range(2):
+                crid = f"local-c-paused-{idx}"
+                sched = json.dumps(recurring_schedules[(idx + 1) % len(recurring_schedules)])
+                next_run = f"2026-12-{24 + idx:02d}T11:00:00Z"
+                name = f"Channel Paused {idx}"
+                conn.execute(
+                    "INSERT INTO projection_channel_routines VALUES (?, 'ch-1', ?, 'Paused', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')",
+                    (crid, name),
+                )
+                conn.execute(
+                    "INSERT INTO projection_channel_routine_triggers VALUES (?, ?, ?, ?, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                    (f"ct-{crid}", crid, sched, next_run),
+                )
+                expected_channel_paused[crid] = (0, name, sched, next_run)
             conn.commit()
             conn.close()
 
@@ -4233,7 +4444,7 @@ class ApplyTests(unittest.TestCase):
                         "key": rk,
                         "name": f"Agent Recurring {rk} {step}",
                         "instruction": f"Do {rk}",
-                        "active": rng.choice((True, False)),
+                        "active": True,
                         "timezone": "UTC",
                         "schedule": copy.deepcopy(rng.choice(recurring_schedules)),
                         "limitPolicy": rng.choice(("wait", "skip")),
@@ -4251,7 +4462,7 @@ class ApplyTests(unittest.TestCase):
                         "key": crk,
                         "name": f"Channel Recurring {crk} {step}",
                         "instruction": f"Check {crk}",
-                        "active": rng.choice((True, False)),
+                        "active": True,
                         "timezone": "UTC",
                         "schedule": copy.deepcopy(rng.choice(recurring_schedules)),
                         "limitPolicy": rng.choice(("wait", "skip")),
@@ -4301,6 +4512,18 @@ class ApplyTests(unittest.TestCase):
                         expected_agent_once[toggled_id][1],
                         expected_agent_once[toggled_id][2],
                     )
+                    mutated_paused = f"local-a-paused-{step % 3}"
+                    new_paused_name = f"Local Paused Auto {step}"
+                    conn.execute(
+                        "UPDATE projection_agent_routines SET name = ? WHERE routine_id = ?",
+                        (new_paused_name, mutated_paused),
+                    )
+                    expected_agent_paused[mutated_paused] = (
+                        0,
+                        new_paused_name,
+                        expected_agent_paused[mutated_paused][2],
+                        expected_agent_paused[mutated_paused][3],
+                    )
                     conn.commit()
 
                     db_agent_once = {
@@ -4311,6 +4534,17 @@ class ApplyTests(unittest.TestCase):
                             FROM projection_agent_routines r
                             INNER JOIN projection_routine_triggers t ON t.routine_id = r.routine_id
                             WHERE json_extract(t.schedule_json, '$.kind') = 'once'
+                            """
+                        ).fetchall()
+                    }
+                    db_agent_paused = {
+                        row[0]: (row[1], row[2], row[3], row[4])
+                        for row in conn.execute(
+                            """
+                            SELECT r.routine_id, r.active, r.name, t.schedule_json, t.next_run_at
+                            FROM projection_agent_routines r
+                            INNER JOIN projection_routine_triggers t ON t.routine_id = r.routine_id
+                            WHERE r.active = 0 AND json_extract(t.schedule_json, '$.kind') <> 'once'
                             """
                         ).fetchall()
                     }
@@ -4325,25 +4559,38 @@ class ApplyTests(unittest.TestCase):
                             """
                         ).fetchall()
                     }
-                    db_once_links = {
-                        row[0]: (row[1], row[2], row[3])
+                    db_channel_paused = {
+                        row[0]: (row[1], row[2], row[3], row[4])
                         for row in conn.execute(
-                            "SELECT routine_id, from_agent_id, to_agent_id, instruction FROM routine_flow_links WHERE routine_id LIKE 'local-a-once-%'"
+                            """
+                            SELECT r.routine_id, r.active, r.name, t.schedule_json, t.next_run_at
+                            FROM projection_channel_routines r
+                            INNER JOIN projection_channel_routine_triggers t ON t.routine_id = r.routine_id
+                            WHERE r.active = 0 AND json_extract(t.schedule_json, '$.kind') <> 'once'
+                            """
                         ).fetchall()
                     }
-                    db_once_positions = {
+                    db_unmanaged_links = {
+                        row[0]: (row[1], row[2], row[3])
+                        for row in conn.execute(
+                            "SELECT routine_id, from_agent_id, to_agent_id, instruction FROM routine_flow_links WHERE routine_id LIKE 'local-a-%'"
+                        ).fetchall()
+                    }
+                    db_unmanaged_positions = {
                         (row[0], row[1]): (row[2], row[3])
                         for row in conn.execute(
-                            "SELECT canvas_agent_id, node_key, x, y FROM routine_flow_positions WHERE node_key LIKE 'routine:local-a-once-%'"
+                            "SELECT canvas_agent_id, node_key, x, y FROM routine_flow_positions WHERE node_key LIKE 'routine:local-a-%'"
                         ).fetchall()
                     }
                 finally:
                     conn.close()
 
                 self.assertEqual(db_agent_once, expected_agent_once)
+                self.assertEqual(db_agent_paused, expected_agent_paused)
                 self.assertEqual(db_channel_once, expected_channel_once)
-                self.assertEqual(db_once_links, expected_once_links)
-                self.assertEqual(db_once_positions, expected_once_positions)
+                self.assertEqual(db_channel_paused, expected_channel_paused)
+                self.assertEqual(db_unmanaged_links, expected_unmanaged_links)
+                self.assertEqual(db_unmanaged_positions, expected_unmanaged_positions)
 
                 self.assertEqual(
                     plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
@@ -4362,8 +4609,12 @@ class ApplyTests(unittest.TestCase):
                     sorted((r["key"], r["active"]) for r in re_channels[0]["routines"]),
                     sorted((r["key"], r["active"]) for r in channels[0]["routines"]),
                 )
-                self.assertTrue(all(r["schedule"]["kind"] != "once" for r in re_meta_a["routines"]))
-                self.assertTrue(all(r["schedule"]["kind"] != "once" for r in re_channels[0]["routines"]))
+                self.assertTrue(
+                    all(r["active"] is True and r["schedule"]["kind"] != "once" for r in re_meta_a["routines"])
+                )
+                self.assertTrue(
+                    all(r["active"] is True and r["schedule"]["kind"] != "once" for r in re_channels[0]["routines"])
+                )
 
     def test_apply_from_failed_over_export_sets_default_model_on_fresh_db(self) -> None:
         password = "apply-failover-fresh-pw"

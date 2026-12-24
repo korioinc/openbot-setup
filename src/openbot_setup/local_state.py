@@ -625,7 +625,12 @@ def _validate_routines(
         _check_str(entry.get("name", ""), f"{entry_label}.name", errors)
         _check_str(entry.get("instruction", ""), f"{entry_label}.instruction", errors)
         if "active" in entry:
-            _check_bool(entry["active"], f"{entry_label}.active", errors)
+            active_val = _check_bool(entry["active"], f"{entry_label}.active", errors)
+            if active_val is False:
+                errors.append(
+                    f"{entry_label}.active: inactive routines (active=false) are not supported; "
+                    "only active recurring routines are managed by openbot-setup"
+                )
         _check_nonempty_nfc_str(entry.get("timezone"), f"{entry_label}.timezone", errors)
         schedule = _check_dict(entry.get("schedule"), f"{entry_label}.schedule", errors)
         if schedule is not None:
@@ -637,7 +642,7 @@ def _validate_routines(
             if schedule_kind == ONE_TIME_ROUTINE_SCHEDULE_KIND:
                 errors.append(
                     f"{entry_label}.schedule.kind: one-time routines ('{ONE_TIME_ROUTINE_SCHEDULE_KIND}') "
-                    "are not supported; only recurring routines are managed by openbot-setup"
+                    "are not supported; only active recurring routines are managed by openbot-setup"
                 )
         if "limitPolicy" in entry and entry["limitPolicy"] not in {"wait", "skip"}:
             errors.append(f"{entry_label}.limitPolicy: unsupported value")

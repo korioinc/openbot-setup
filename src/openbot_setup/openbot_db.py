@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .constants import RESERVED_AGENT_IDS
-from .domain import is_agent_memory_app_server_id, is_one_time_schedule
+from .domain import is_agent_memory_app_server_id, is_managed_routine
 from .errors import ExportError
 from .filesystem import is_regular_file
 
@@ -140,13 +140,14 @@ def read_agent_routines(
             row["schedule_json"],
             f"projection_routine_triggers[{routine_id}]",
         )
-        if is_one_time_schedule(schedule):
+        is_active = bool(row["active"])
+        if not is_managed_routine(schedule, is_active):
             continue
         entry: dict[str, Any] = {
             "key": routine_id,
             "name": str(row["name"]),
             "instruction": str(row["instruction"]),
-            "active": bool(row["active"]),
+            "active": is_active,
             "timezone": str(row["timezone"]),
             "schedule": schedule,
         }
@@ -213,13 +214,14 @@ def read_channel_routines(
             row["schedule_json"],
             f"projection_channel_routine_triggers[{routine_id}]",
         )
-        if is_one_time_schedule(schedule):
+        is_active = bool(row["active"])
+        if not is_managed_routine(schedule, is_active):
             continue
         entry: dict[str, Any] = {
             "key": routine_id,
             "name": str(row["name"]),
             "instruction": str(row["instruction"]),
-            "active": bool(row["active"]),
+            "active": is_active,
             "timezone": str(row["timezone"]),
             "schedule": schedule,
         }

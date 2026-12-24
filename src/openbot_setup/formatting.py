@@ -16,7 +16,7 @@ from .constants import (
 from .context import current_repository_root
 from .domain import (
     desired_agent_memory_source,
-    is_one_time_schedule,
+    is_managed_routine,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
 )
@@ -84,7 +84,8 @@ def canonical_routines(
         (
             canonical_routine(r, is_agent=is_agent)
             for r in routines
-            if isinstance(r, dict) and not is_one_time_schedule(r.get("schedule"))
+            if isinstance(r, dict)
+            and is_managed_routine(r.get("schedule"), r.get("active", True))
         ),
         key=lambda r: str(r["key"]),
     )
