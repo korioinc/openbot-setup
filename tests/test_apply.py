@@ -27,6 +27,8 @@ from openbot_setup.constants import (
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     AGENT_SKILL_LIMITS,
     APPROVAL_AUTOMATION_FILES,
+    CHANNEL_ASSIGNMENT_LIMIT_MAX,
+    CHANNEL_ASSIGNMENT_LIMIT_MIN,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULES,
@@ -157,6 +159,12 @@ def _assert_valid_channel_record(
         test_case.assertNotIsInstance(parallel_limit, bool)
         test_case.assertGreaterEqual(parallel_limit, CHANNEL_PARALLEL_LIMIT_MIN)
         test_case.assertLessEqual(parallel_limit, CHANNEL_PARALLEL_LIMIT_MAX)
+    if "assignmentLimit" in payload:
+        assignment_limit = payload["assignmentLimit"]
+        test_case.assertIsInstance(assignment_limit, int)
+        test_case.assertNotIsInstance(assignment_limit, bool)
+        test_case.assertGreaterEqual(assignment_limit, CHANNEL_ASSIGNMENT_LIMIT_MIN)
+        test_case.assertLessEqual(assignment_limit, CHANNEL_ASSIGNMENT_LIMIT_MAX)
     test_case.assertIsInstance(payload.get("archived"), bool)
     revision = payload.get("revision")
     test_case.assertIsInstance(revision, int)
@@ -6396,3 +6404,205 @@ class ApplyTests(unittest.TestCase):
 
                 exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
                 self.assertFalse(exp.changed, f"step={step}: export changed after fmt+apply")
+
+    def test_property_channel_assignment_limit_roundtrip_and_default_preservation(self) -> None:
+        rng = random.Random(2026122802)
+        password = "apply-prop-ch-assignment-limit-pw"
+        raw_assignment_choices: tuple[Any, ...] = (None, 1, 8, 16, 32, 64, 0, 65, True, "16")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for step in range(20):
+                src_dir = root / f"src-{step}"
+                src_dir.mkdir()
+                _seed_full_openbot_dir(src_dir, lambda s: _encrypt_host_secret(s, password))
+
+                raw_assignment = (
+                    raw_assignment_choices[step]
+                    if step < len(raw_assignment_choices)
+                    else rng.choice(raw_assignment_choices)
+                )
+                expected_assignment = (
+                    raw_assignment
+                    if isinstance(raw_assignment, int)
+                    and not isinstance(raw_assignment, bool)
+                    and 1 <= raw_assignment <= 64
+                    and raw_assignment != 8
+                    else None
+                )
+
+                src_db = src_dir / OPENBOT_DB_FILENAME
+                conn = sqlite3.connect(src_db)
+                ch_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+                )
+                if raw_assignment is None:
+                    ch_rec.pop("assignmentLimit", None)
+                else:
+                    ch_rec["assignmentLimit"] = raw_assignment
+                conn.execute(
+                    "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                    (json.dumps(ch_rec),),
+                )
+                conn.commit()
+                conn.close()
+
+                cfg_dir = root / f"cfg-{step}"
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                exported_channels = json.loads((cfg_dir / "channels.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(exported_channels), 1)
+                if expected_assignment is None:
+                    self.assertNotIn("assignmentLimit", exported_channels[0])
+                else:
+                    self.assertEqual(exported_channels[0]["assignmentLimit"], expected_assignment)
+
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+                src_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=src_dir, vault_key=password)
+                self.assertEqual(src_plan.operations, ())
+
+                fresh_dir = root / f"fresh-{step}"
+                fresh_dir.mkdir()
+                create_empty_v73_db(fresh_dir / OPENBOT_DB_FILENAME)
+                fresh_cfg = root / f"fresh-cfg-{step}"
+                shutil.copytree(cfg_dir, fresh_cfg, ignore=shutil.ignore_patterns(".cache"))
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"agents-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                assert_valid_openbot_db_records(self, fresh_dir / OPENBOT_DB_FILENAME)
+
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                applied_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels").fetchone()[0]
+                )
+                conn.close()
+                if expected_assignment is None:
+                    self.assertNotIn("assignmentLimit", applied_rec)
+                else:
+                    self.assertEqual(applied_rec.get("assignmentLimit"), expected_assignment)
+
+                self.assertEqual(
+                    plan_openbot(config_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password).operations,
+                    (),
+                )
+                reexport = export_openbot(output_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password)
+                self.assertFalse(reexport.changed)
+
+                next_assignment = rng.choice((None, 1, 8, 12, 32, 64))
+                desired_channels = json.loads((fresh_cfg / "channels.json").read_text(encoding="utf-8"))
+                if next_assignment is None:
+                    desired_channels[0].pop("assignmentLimit", None)
+                else:
+                    desired_channels[0]["assignmentLimit"] = next_assignment
+                (fresh_cfg / "channels.json").write_text(
+                    json.dumps(desired_channels, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+                apply_openbot(
+                    config_dir=fresh_cfg,
+                    openbot_data_dir=fresh_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / f"agents-{step}",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+                assert_valid_openbot_db_records(self, fresh_dir / OPENBOT_DB_FILENAME)
+
+                conn = sqlite3.connect(fresh_dir / OPENBOT_DB_FILENAME)
+                updated_rec = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels").fetchone()[0]
+                )
+                conn.close()
+                expected_next = next_assignment if next_assignment not in (None, 8) else None
+                if expected_next is None:
+                    self.assertNotIn("assignmentLimit", updated_rec)
+                else:
+                    self.assertEqual(updated_rec.get("assignmentLimit"), expected_next)
+
+                self.assertEqual(
+                    plan_openbot(config_dir=fresh_cfg, openbot_data_dir=fresh_dir, vault_key=password).operations,
+                    (),
+                )
+
+            untouched_dir = root / "untouched-openbot"
+            untouched_dir.mkdir()
+            _seed_full_openbot_dir(untouched_dir, lambda s: _encrypt_host_secret(s, password))
+            untouched_cfg = root / "untouched-cfg"
+            export_openbot(output_dir=untouched_cfg, openbot_data_dir=untouched_dir, vault_key=password)
+
+            conn = sqlite3.connect(untouched_dir / OPENBOT_DB_FILENAME)
+            ch_row = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            ch_row["assignmentLimit"] = 8
+            rev_before = ch_row["revision"]
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_row),),
+            )
+            events_before = conn.execute(
+                "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_type = 'channel' AND aggregate_id = 'ch-1'"
+            ).fetchone()[0]
+            conn.commit()
+            conn.close()
+
+            meta_a_path = untouched_cfg / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["title"] = "Updated Title Only"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            untouched_plan = plan_openbot(
+                config_dir=untouched_cfg,
+                openbot_data_dir=untouched_dir,
+                vault_key=password,
+            )
+            self.assertEqual([(op.resource_type, op.key) for op in untouched_plan.operations], [("agent", "agent-a")])
+
+            apply_openbot(
+                config_dir=untouched_cfg,
+                openbot_data_dir=untouched_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "untouched-agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(untouched_dir / OPENBOT_DB_FILENAME)
+            ch_after = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            events_after = conn.execute(
+                "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_type = 'channel' AND aggregate_id = 'ch-1'"
+            ).fetchone()[0]
+            conn.close()
+            self.assertEqual(ch_after["revision"], rev_before)
+            self.assertEqual(ch_after["assignmentLimit"], 8)
+            self.assertEqual(events_after, events_before)
+
+            db_before_invalid = (untouched_dir / OPENBOT_DB_FILENAME).read_bytes()
+            channels_path = untouched_cfg / "channels.json"
+            bad_channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            bad_channels[0]["assignmentLimit"] = 65
+            channels_path.write_text(json.dumps(bad_channels, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(PlanError) as invalid_ctx:
+                apply_openbot(
+                    config_dir=untouched_cfg,
+                    openbot_data_dir=untouched_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn(
+                "channels.json[0].assignmentLimit: expected integer between 1 and 64",
+                invalid_ctx.exception.errors,
+            )
+            self.assertEqual((untouched_dir / OPENBOT_DB_FILENAME).read_bytes(), db_before_invalid)

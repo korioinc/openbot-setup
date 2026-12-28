@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import (
+    DEFAULT_CHANNEL_ASSIGNMENT_LIMIT,
     DEFAULT_CHANNEL_PARALLEL_LIMIT,
     DEFAULT_CHANNEL_RETRY_RULE,
     RESERVED_AGENT_IDS,
@@ -29,7 +30,9 @@ from .domain import (
     is_managed_routine,
     is_one_time_schedule,
     is_reserved_agent_memory_app_server_id,
+    is_valid_channel_assignment_limit,
     is_valid_channel_parallel_limit,
+    normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
     resolve_agent_runtime_defaults,
@@ -288,6 +291,17 @@ def _apply_desired_channel_fields(
         record["parallelLimit"] = DEFAULT_CHANNEL_PARALLEL_LIMIT
     else:
         record.pop("parallelLimit", None)
+    assignment_limit = normalize_channel_assignment_limit(desired_channel.get("assignmentLimit"))
+    if assignment_limit is not None:
+        record["assignmentLimit"] = assignment_limit
+    elif (
+        existing_channel is not None
+        and is_valid_channel_assignment_limit(existing_channel.get("assignmentLimit"))
+        and existing_channel.get("assignmentLimit") == DEFAULT_CHANNEL_ASSIGNMENT_LIMIT
+    ):
+        record["assignmentLimit"] = DEFAULT_CHANNEL_ASSIGNMENT_LIMIT
+    else:
+        record.pop("assignmentLimit", None)
     record["archived"] = bool(desired_channel.get("archived", False))
     existing_created = existing_channel.get("createdAt") if existing_channel is not None else None
     record["createdAt"] = (

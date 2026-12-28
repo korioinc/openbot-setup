@@ -17,6 +17,7 @@ from .context import current_repository_root
 from .domain import (
     desired_agent_memory_source,
     is_managed_routine,
+    normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
 )
@@ -198,6 +199,9 @@ def canonical_channel(channel: dict[str, Any]) -> dict[str, Any]:
     parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
     if parallel_limit is not None:
         entry["parallelLimit"] = parallel_limit
+    assignment_limit = normalize_channel_assignment_limit(channel.get("assignmentLimit"))
+    if assignment_limit is not None:
+        entry["assignmentLimit"] = assignment_limit
     entry["image"] = None
     entry["archived"] = bool(channel.get("archived", False))
     if channel.get("pinned"):

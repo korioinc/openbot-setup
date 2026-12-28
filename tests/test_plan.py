@@ -2088,3 +2088,121 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(plan_res.returncode, 1)
             self.assertIn("server.json.skillLimit: unexpected key 'extra'", plan_res.stderr)
             self.assertIn("server.json.skillLimit.limit: expected one of 32, 64, 128, 256", plan_res.stderr)
+
+    def test_channel_assignment_limit_validation_defaults_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        example_channels = {str(c["key"]): c for c in example_desired.channels}
+        self.assertEqual(example_channels["code-review"].get("assignmentLimit"), 16)
+        self.assertNotIn("assignmentLimit", example_channels["engineering"])
+
+        password = "plan-channel-assignment-limit-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            channels_path = cfg_dir / "channels.json"
+            original_channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertNotIn("assignmentLimit", original_channels[0])
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            ch_db = json.loads(
+                conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+            )
+            ch_db["assignmentLimit"] = 8
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_db),),
+            )
+            conn.commit()
+            conn.close()
+
+            default_db_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(default_db_plan.operations, ())
+            self.assertEqual(default_db_plan.local_fingerprint, default_db_plan.remote_fingerprint)
+
+            explicit_default = json.loads(json.dumps(original_channels))
+            explicit_default[0]["assignmentLimit"] = 8
+            channels_path.write_text(json.dumps(explicit_default, indent=2) + "\n", encoding="utf-8")
+            explicit_default_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(explicit_default_plan.operations, ())
+            self.assertEqual(explicit_default_plan.local_fingerprint, default_db_plan.local_fingerprint)
+
+            updated = json.loads(json.dumps(original_channels))
+            updated[0]["assignmentLimit"] = 20
+            updated.append(
+                {
+                    "key": "ch-new",
+                    "name": "new-room",
+                    "title": "",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": None,
+                    "assignmentLimit": 64,
+                    "image": None,
+                    "archived": False,
+                    "routines": [],
+                }
+            )
+            channels_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            update_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            rendered = render_plan(update_plan)
+            self.assertIn("~ assignmentLimit: null -> 20", rendered)
+            self.assertIn('+ channel "ch-new"', rendered)
+            self.assertIn("+ assignmentLimit: 64", rendered)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            ch_db["assignmentLimit"] = 20
+            conn.execute(
+                "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                (json.dumps(ch_db),),
+            )
+            conn.commit()
+            conn.close()
+
+            channels_path.write_text(json.dumps(explicit_default, indent=2) + "\n", encoding="utf-8")
+            revert_explicit_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            channels_path.write_text(json.dumps(original_channels, indent=2) + "\n", encoding="utf-8")
+            revert_omitted_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(revert_explicit_plan.local_fingerprint, revert_omitted_plan.local_fingerprint)
+            self.assertEqual(render_plan(revert_explicit_plan), render_plan(revert_omitted_plan))
+            self.assertIn("~ assignmentLimit: 20 -> null", render_plan(revert_omitted_plan))
+
+            for bad_assignment in (None, True, False, 0, -1, 65, 8.0, "16", []):
+                bad = json.loads(json.dumps(original_channels))
+                bad[0]["assignmentLimit"] = bad_assignment
+                channels_path.write_text(json.dumps(bad, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError) as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertIn(
+                    "channels.json[0].assignmentLimit: expected integer between 1 and 64",
+                    ctx.exception.errors,
+                    msg=f"accepted bad assignmentLimit {bad_assignment!r}",
+                )
+
+            multi_bad = json.loads(json.dumps(original_channels))
+            multi_bad[0]["parallelLimit"] = 0
+            multi_bad[0]["assignmentLimit"] = 65
+            channels_path.write_text(json.dumps(multi_bad, indent=2) + "\n", encoding="utf-8")
+
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", fmt_res.stderr)
+            self.assertIn("channels.json[0].assignmentLimit: expected integer between 1 and 64", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", plan_res.stderr)
+            self.assertIn("channels.json[0].assignmentLimit: expected integer between 1 and 64", plan_res.stderr)

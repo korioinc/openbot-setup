@@ -1123,6 +1123,8 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                         ch_obj["retryRule"] = rng.choice(("wait", "backup", "lead"))
                     if rng.random() < 0.7:
                         ch_obj["parallelLimit"] = rng.randint(1, 8)
+                    if rng.random() < 0.7:
+                        ch_obj["assignmentLimit"] = rng.randint(1, 64)
                     if rng.random() < 0.5:
                         ch_obj["pinned"] = rng.choice((True, False))
                     channels_out.append(ch_obj)
@@ -1531,6 +1533,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "routines": [],
                             "archived": False,
                             "image": None,
+                            "assignmentLimit": 8,
                             "parallelLimit": 2,
                             "retryRule": "wait",
                             "isolated": True,
@@ -1545,6 +1548,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                             "routines": [],
                             "archived": False,
                             "image": None,
+                            "assignmentLimit": 16,
                             "parallelLimit": 5,
                             "retryRule": "backup",
                             "icon": {"name": "code", "hue": 55},
@@ -1582,6 +1586,7 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                     "icon",
                     "retryRule",
                     "parallelLimit",
+                    "assignmentLimit",
                     "image",
                     "archived",
                     "routines",
@@ -1589,8 +1594,10 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             )
             self.assertEqual(channels[0]["retryRule"], "backup")
             self.assertEqual(channels[0]["parallelLimit"], 5)
+            self.assertEqual(channels[0]["assignmentLimit"], 16)
             self.assertNotIn("retryRule", channels[1])
             self.assertNotIn("parallelLimit", channels[1])
+            self.assertNotIn("assignmentLimit", channels[1])
             self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
 
     def test_fmt_canonicalizes_agent_memory_source_key_order_and_defaults(self) -> None:
