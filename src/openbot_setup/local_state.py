@@ -21,6 +21,8 @@ from .constants import (
     AGENT_METADATA_FILENAME,
     AGENT_SKILL_LIMITS,
     API_KEY_NAME_PATTERN,
+    CHANNEL_ASSIGNMENT_LIMIT_MAX,
+    CHANNEL_ASSIGNMENT_LIMIT_MIN,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULES,
@@ -48,9 +50,11 @@ from .domain import (
     is_valid_agent_memory_api_key,
     is_valid_agent_memory_bank_id,
     is_valid_agent_skill_limit,
+    is_valid_channel_assignment_limit,
     is_valid_channel_parallel_limit,
     is_valid_channel_retry_rule,
     is_valid_memory_app_url,
+    normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
 )
@@ -285,6 +289,9 @@ def normalize_channel_for_plan(channel: dict[str, Any]) -> dict[str, Any]:
     parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
     if parallel_limit is not None:
         normalized["parallelLimit"] = parallel_limit
+    assignment_limit = normalize_channel_assignment_limit(channel.get("assignmentLimit"))
+    if assignment_limit is not None:
+        normalized["assignmentLimit"] = assignment_limit
     if channel.get("pinned"):
         normalized["pinned"] = True
     return normalized
@@ -979,6 +986,11 @@ def _load_channels(
             errors.append(
                 f"{label}.parallelLimit: expected integer between "
                 f"{CHANNEL_PARALLEL_LIMIT_MIN} and {CHANNEL_PARALLEL_LIMIT_MAX}"
+            )
+        if "assignmentLimit" in channel and not is_valid_channel_assignment_limit(channel["assignmentLimit"]):
+            errors.append(
+                f"{label}.assignmentLimit: expected integer between "
+                f"{CHANNEL_ASSIGNMENT_LIMIT_MIN} and {CHANNEL_ASSIGNMENT_LIMIT_MAX}"
             )
         channels.append(copy.deepcopy(channel))
     return channels, channel_key_set, True

@@ -21,6 +21,7 @@ from .domain import (
     extract_agent_memory_source_from_db,
     is_managed_routine,
     is_valid_agent_key,
+    normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
     resolve_agent_runtime_defaults,
@@ -441,6 +442,9 @@ def _build_channels(
         parallel_limit = normalize_channel_parallel_limit(channel.get("parallelLimit"))
         if parallel_limit is not None:
             channel_input["parallelLimit"] = parallel_limit
+        assignment_limit = normalize_channel_assignment_limit(channel.get("assignmentLimit"))
+        if assignment_limit is not None:
+            channel_input["assignmentLimit"] = assignment_limit
         if channel_id in files.pinned_channel_ids:
             channel_input["pinned"] = True
         channel_entries.append((channel_id, canonical_channel(channel_input)))

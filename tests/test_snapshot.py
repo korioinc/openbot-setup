@@ -1422,3 +1422,51 @@ class SnapshotAgentKeyTests(unittest.TestCase):
         self.assertEqual(snap.server["skillLimit"], {"limit": 256})
         files.server_preferences["skillLimit"]["limit"] = 32
         self.assertEqual(snap.server["skillLimit"], {"limit": 256})
+
+    def test_snapshot_channel_assignment_limit_defaults_and_invalid_db_values(self) -> None:
+        files = _empty_files_snapshot()
+        cases: list[tuple[dict[str, Any], int | None]] = [
+            ({}, None),
+            ({"assignmentLimit": 8}, None),
+            ({"assignmentLimit": 1}, 1),
+            ({"assignmentLimit": 16}, 16),
+            ({"assignmentLimit": 64}, 64),
+            ({"assignmentLimit": None}, None),
+            ({"assignmentLimit": 0}, None),
+            ({"assignmentLimit": -1}, None),
+            ({"assignmentLimit": 65}, None),
+            ({"assignmentLimit": True}, None),
+            ({"assignmentLimit": False}, None),
+            ({"assignmentLimit": "16"}, None),
+            ({"assignmentLimit": 16.0}, None),
+            ({"assignmentLimit": [16]}, None),
+        ]
+        for idx, (extra, expected) in enumerate(cases):
+            raw_channel: dict[str, Any] = {
+                "id": f"ch-assign-{idx}",
+                "name": f"room-assign-{idx}",
+                "members": [{"agentId": "agent-a"}],
+                "leadAgentId": "agent-a",
+                **extra,
+            }
+            db = OpenBotDatabaseSnapshot(
+                schema_version=77,
+                agents=({"id": "agent-a", "name": "Alpha"},),
+                agent_routines={},
+                channels=(raw_channel,),
+                channel_routines={},
+                mcp_servers=(),
+                routine_flow_links=(),
+                routine_flow_positions={},
+                workflows=(),
+            )
+            snap = build_export_snapshot(db, files)
+            exported = snap.channels[0]
+            if expected is None:
+                self.assertNotIn("assignmentLimit", exported, msg=f"unexpected assignmentLimit for {extra!r}")
+            else:
+                self.assertEqual(
+                    exported.get("assignmentLimit"),
+                    expected,
+                    msg=f"wrong assignmentLimit for {extra!r}",
+                )

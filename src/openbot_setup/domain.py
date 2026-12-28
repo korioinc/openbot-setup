@@ -15,9 +15,12 @@ from .constants import (
     AGENT_MEMORY_BANK_ID_LIMIT,
     AGENT_MEMORY_URL_MAX_LENGTH,
     AGENT_SKILL_LIMIT_SET,
+    CHANNEL_ASSIGNMENT_LIMIT_MAX,
+    CHANNEL_ASSIGNMENT_LIMIT_MIN,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULE_SET,
+    DEFAULT_CHANNEL_ASSIGNMENT_LIMIT,
     DEFAULT_CHANNEL_PARALLEL_LIMIT,
     DEFAULT_CHANNEL_RETRY_RULE,
     MAX_AGENT_KEY_LENGTH,
@@ -72,6 +75,20 @@ def is_valid_channel_parallel_limit(value: Any) -> bool:
 
 def normalize_channel_parallel_limit(value: Any) -> int | None:
     if is_valid_channel_parallel_limit(value) and value != DEFAULT_CHANNEL_PARALLEL_LIMIT:
+        return value
+    return None
+
+
+def is_valid_channel_assignment_limit(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and CHANNEL_ASSIGNMENT_LIMIT_MIN <= value <= CHANNEL_ASSIGNMENT_LIMIT_MAX
+    )
+
+
+def normalize_channel_assignment_limit(value: Any) -> int | None:
+    if is_valid_channel_assignment_limit(value) and value != DEFAULT_CHANNEL_ASSIGNMENT_LIMIT:
         return value
     return None
 

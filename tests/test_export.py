@@ -1203,3 +1203,78 @@ class ExportCliTests(unittest.TestCase):
             self.assertEqual(res_invalid.returncode, 0, res_invalid.stderr)
             server_fallback = json.loads((out_dir / "server.json").read_text(encoding="utf-8"))
             self.assertEqual(server_fallback["skillLimit"], {"limit": 128})
+
+    def test_export_channel_assignment_limit_defaults_and_non_defaults(self) -> None:
+        password = "assignment-limit-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            out_dir = root / "repo-export"
+
+            res_default = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            channels_default = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+            self.assertNotIn("assignmentLimit", channels_default[0])
+
+            def _set_channel_limits(parallel: object, assignment: object) -> None:
+                conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+                ch_db = json.loads(
+                    conn.execute("SELECT channel_json FROM projection_channels WHERE channel_id = 'ch-1'").fetchone()[0]
+                )
+                if parallel is None:
+                    ch_db.pop("parallelLimit", None)
+                else:
+                    ch_db["parallelLimit"] = parallel
+                if assignment is None:
+                    ch_db.pop("assignmentLimit", None)
+                else:
+                    ch_db["assignmentLimit"] = assignment
+                conn.execute(
+                    "UPDATE projection_channels SET channel_json = ? WHERE channel_id = 'ch-1'",
+                    (json.dumps(ch_db),),
+                )
+                conn.commit()
+                conn.close()
+
+            _set_channel_limits(4, 24)
+            res_custom = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_custom.returncode, 0, res_custom.stderr)
+            self.assertIn("(updated)", res_custom.stdout)
+            channels_custom = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+            self.assertEqual(channels_custom[0]["parallelLimit"], 4)
+            self.assertEqual(channels_custom[0]["assignmentLimit"], 24)
+            ch_keys = list(channels_custom[0].keys())
+            self.assertEqual(ch_keys.index("assignmentLimit"), ch_keys.index("parallelLimit") + 1)
+            self.assertEqual(ch_keys.index("image"), ch_keys.index("assignmentLimit") + 1)
+
+            res_repeat = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_repeat.returncode, 0, res_repeat.stderr)
+            self.assertIn("(already current)", res_repeat.stdout)
+
+            fmt_check = self._run_cli(["fmt", "--check", "--dir", str(out_dir)], cwd=root)
+            self.assertEqual(fmt_check.returncode, 0, fmt_check.stderr)
+            self.assertEqual(
+                plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            for omit_val in (8, 65, True):
+                _set_channel_limits(None, omit_val)
+                res_omit = self._run_cli(
+                    ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                    cwd=root,
+                )
+                self.assertEqual(res_omit.returncode, 0, res_omit.stderr)
+                channels_omit = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+                self.assertNotIn("assignmentLimit", channels_omit[0])

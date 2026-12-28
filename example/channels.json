@@ -12,6 +12,7 @@
     "isolated": true,
     "retryRule": "backup",
     "parallelLimit": 4,
+    "assignmentLimit": 16,
     "image": null,
     "archived": false,
     "pinned": true,
