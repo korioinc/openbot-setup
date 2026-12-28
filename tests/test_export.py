@@ -24,6 +24,7 @@ from openbot_setup.constants import (
     MCP_ACCESS_FILENAME,
     OPENBOT_DB_FILENAME,
     SECRET_STORAGE_KEY_FILENAME,
+    SERVER_PREFERENCE_FILES,
     SIDEBAR_LAYOUT_FILENAME,
     SIDEBAR_PINS_FILENAME,
     VAULT_FILENAME,
@@ -251,6 +252,7 @@ class ExportCliTests(unittest.TestCase):
         self.assertNotIn("serverIdentity", server)
         self.assertNotIn("channels", server)
         self.assertEqual(server["promptCacheTtl"], "5m")
+        self.assertEqual(server["skillLimit"], {"limit": 128})
 
         vault_data = json.loads((out_dir / "vault.json").read_text(encoding="utf-8"))
         self.assertEqual(
@@ -1142,3 +1144,62 @@ class ExportCliTests(unittest.TestCase):
             plan = plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
             self.assertEqual(plan.operations, ())
             self.assertEqual(plan.local_fingerprint, plan.remote_fingerprint)
+
+    def test_export_reads_agent_skill_limit_preference_and_defaults(self) -> None:
+        password = "skill-limit-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            out_dir = root / "repo-export"
+
+            res_default = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            server_default = json.loads((out_dir / "server.json").read_text(encoding="utf-8"))
+            self.assertEqual(server_default["skillLimit"], {"limit": 128})
+            keys = list(server_default.keys())
+            self.assertEqual(keys.index("skillLimit"), keys.index("memoryLimit") + 1)
+
+            skill_limit_file = data_dir / SERVER_PREFERENCE_FILES["skillLimit"]
+            skill_limit_file.write_text(
+                json.dumps({"version": 1, "limit": 256}),
+                encoding="utf-8",
+            )
+            res_custom = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_custom.returncode, 0, res_custom.stderr)
+            self.assertIn("(updated)", res_custom.stdout)
+            server_custom = json.loads((out_dir / "server.json").read_text(encoding="utf-8"))
+            self.assertEqual(server_custom["skillLimit"], {"limit": 256})
+
+            res_repeat = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_repeat.returncode, 0, res_repeat.stderr)
+            self.assertIn("(already current)", res_repeat.stdout)
+
+            fmt_check = self._run_cli(["fmt", "--check", "--dir", str(out_dir)], cwd=root)
+            self.assertEqual(fmt_check.returncode, 0, fmt_check.stderr)
+            self.assertEqual(
+                plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            skill_limit_file.write_text(
+                json.dumps({"version": 1, "limit": 999}),
+                encoding="utf-8",
+            )
+            res_invalid = self._run_cli(
+                ["export", "--output", str(out_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(res_invalid.returncode, 0, res_invalid.stderr)
+            server_fallback = json.loads((out_dir / "server.json").read_text(encoding="utf-8"))
+            self.assertEqual(server_fallback["skillLimit"], {"limit": 128})

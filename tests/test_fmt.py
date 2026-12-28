@@ -20,9 +20,11 @@ from openbot_setup.constants import (
     AGENTS_DIRNAME,
     AGENT_INSTRUCTIONS_FILENAME,
     AGENT_METADATA_FILENAME,
+    AGENT_SKILL_LIMITS,
     CONTEXT_COMPACTION_SIZE_MAX_TOKENS,
     CONTEXT_COMPACTION_SIZE_MIN_TOKENS,
     CONTEXT_COMPACTION_SIZE_PROVIDERS,
+    DEFAULT_AGENT_SKILL_LIMIT,
     DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     MANAGED_EXPORT_FILES,
@@ -1701,3 +1703,44 @@ class FormatCliAndPropertyTests(unittest.TestCase):
             )
             self.assertEqual(mem0_meta["preferences"]["memorySource"], {"app": "mem0"})
             self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+    def test_fmt_canonicalizes_server_skill_limit_key_order_default_and_rejects_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            _write_minimal_config(cfg_dir)
+            server_path = cfg_dir / "server.json"
+
+            legacy_server = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+            legacy_server.pop("skillLimit")
+            server_path.write_text(json.dumps(legacy_server, indent=2) + "\n", encoding="utf-8")
+            fp_before = load_desired_state(cfg_dir).fingerprint
+            res = format_openbot(config_dir=cfg_dir)
+            self.assertEqual(res.changed_files, ("server.json",))
+            self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before)
+
+            formatted = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(formatted.keys()), list(DEFAULT_SERVER_PREFERENCES.keys()))
+            self.assertEqual(formatted["skillLimit"], {"limit": DEFAULT_AGENT_SKILL_LIMIT})
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+            rng = random.Random(128)
+            for valid_limit in AGENT_SKILL_LIMITS:
+                custom = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+                custom["skillLimit"] = {"limit": valid_limit}
+                _write_varied_json(server_path, _shuffle_dict_keys(custom, rng), rng)
+                fp_valid = load_desired_state(cfg_dir).fingerprint
+                format_openbot(config_dir=cfg_dir)
+                self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_valid)
+                parsed = json.loads(server_path.read_text(encoding="utf-8"))
+                self.assertEqual(list(parsed.keys()), list(DEFAULT_SERVER_PREFERENCES.keys()))
+                self.assertEqual(parsed["skillLimit"], {"limit": valid_limit})
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+            for bad_value in (128, None, {}, {"limit": 512}, {"limit": True}, {"limit": 128, "extra": 1}):
+                bad_server = copy.deepcopy(DEFAULT_SERVER_PREFERENCES)
+                bad_server["skillLimit"] = bad_value
+                raw_text = json.dumps(bad_server, separators=(",", ":"))
+                server_path.write_text(raw_text, encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"accepted {bad_value!r}"):
+                    format_openbot(config_dir=cfg_dir)
+                self.assertEqual(server_path.read_text(encoding="utf-8"), raw_text)

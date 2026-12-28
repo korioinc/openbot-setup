@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 from openbot_setup.bindings import binding_path
 from openbot_setup.constants import (
+    AGENT_SKILL_LIMITS,
+    DEFAULT_AGENT_SKILL_LIMIT,
     DEFAULT_CONTEXT_COMPACTION_SIZE,
     MCP_ACCESS_FILENAME,
     OPENBOT_DB_FILENAME,
@@ -1989,3 +1991,100 @@ class PlanTests(unittest.TestCase):
             self.assertIn("preferences.memorySource.url:", plan_res.stderr)
             self.assertIn("preferences.memorySource.apiKey:", plan_res.stderr)
             self.assertIn("preferences.memorySource.bankId:", plan_res.stderr)
+
+    def test_server_skill_limit_validation_defaults_and_rendering(self) -> None:
+        example_desired = load_desired_state(PROJECT_ROOT / "example")
+        self.assertEqual(
+            example_desired.server["skillLimit"],
+            {"limit": DEFAULT_AGENT_SKILL_LIMIT},
+        )
+
+        password = "plan-skill-limit-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            server_path = cfg_dir / "server.json"
+            base_server = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(base_server["skillLimit"], {"limit": DEFAULT_AGENT_SKILL_LIMIT})
+
+            omitted_server = {k: v for k, v in base_server.items() if k != "skillLimit"}
+            server_path.write_text(json.dumps(omitted_server, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            skill_limit_file = data_dir / SERVER_PREFERENCE_FILES["skillLimit"]
+            skill_limit_file.write_text(json.dumps({"version": 1, "limit": 256}), encoding="utf-8")
+            revert_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(
+                [(op.resource_type, op.key, op.action) for op in revert_plan.operations],
+                [("server", "server", "update")],
+            )
+            self.assertIn('~ skillLimit: {"limit": 256} -> {"limit": 128}', render_plan(revert_plan))
+
+            skill_limit_file.unlink()
+            for target_limit in AGENT_SKILL_LIMITS:
+                updated = {**base_server, "skillLimit": {"limit": target_limit}}
+                server_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+                plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                if target_limit == DEFAULT_AGENT_SKILL_LIMIT:
+                    self.assertEqual(plan.operations, ())
+                else:
+                    self.assertEqual(len(plan.operations), 1)
+                    self.assertIn(
+                        f'~ skillLimit: {{"limit": 128}} -> {{"limit": {target_limit}}}',
+                        render_plan(plan),
+                    )
+
+            invalid_cases: list[tuple[object, str]] = [
+                (128, "server.json.skillLimit: expected JSON object"),
+                (None, "server.json.skillLimit: expected JSON object"),
+                ([], "server.json.skillLimit: expected JSON object"),
+                ({}, "server.json.skillLimit: missing required key 'limit'"),
+                ({"max": 128}, "server.json.skillLimit: unexpected key 'max'"),
+                ({"limit": 128, "extra": True}, "server.json.skillLimit: unexpected key 'extra'"),
+                ({"limit": 0}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": 16}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": 512}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": True}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": False}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": "128"}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": 128.0}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+                ({"limit": None}, "server.json.skillLimit.limit: expected one of 32, 64, 128, 256"),
+            ]
+            for bad_val, expected_substr in invalid_cases:
+                bad_server = {**base_server, "skillLimit": bad_val}
+                server_path.write_text(json.dumps(bad_server, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"accepted {bad_val!r}") as ctx:
+                    load_desired_state(cfg_dir)
+                self.assertTrue(
+                    any(expected_substr in err for err in ctx.exception.errors),
+                    msg=f"expected {expected_substr!r} in {ctx.exception.errors!r} for {bad_val!r}",
+                )
+
+            multi_bad = {**base_server, "skillLimit": {"limit": 999, "extra": 1}}
+            server_path.write_text(json.dumps(multi_bad, indent=2) + "\n", encoding="utf-8")
+            fmt_res = self._run_cli(["fmt", "--check", "--dir", str(cfg_dir)], cwd=root)
+            self.assertEqual(fmt_res.returncode, 1)
+            self.assertIn("server.json.skillLimit: unexpected key 'extra'", fmt_res.stderr)
+            self.assertIn("server.json.skillLimit.limit: expected one of 32, 64, 128, 256", fmt_res.stderr)
+
+            plan_res = self._run_cli(
+                ["plan", "--dir", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password, "--no-color"],
+                cwd=root,
+            )
+            self.assertEqual(plan_res.returncode, 1)
+            self.assertIn("server.json.skillLimit: unexpected key 'extra'", plan_res.stderr)
+            self.assertIn("server.json.skillLimit.limit: expected one of 32, 64, 128, 256", plan_res.stderr)

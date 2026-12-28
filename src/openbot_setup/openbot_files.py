@@ -42,6 +42,7 @@ from .constants import (
     VAULT_FILENAME,
     WRITTEN_KEYS_FILENAME,
 )
+from .domain import is_valid_agent_skill_limit
 from .errors import ExportError, VaultError
 from .filesystem import is_regular_directory, is_regular_file, read_json_file
 from .safe_storage import SafeStorageResolver
@@ -198,6 +199,18 @@ def read_server_preferences(data_dir: Path) -> dict[str, Any]:
     if mem_limit is not None and mem_limit.get("version") == 1:
         if _is_int(mem_limit.get("limit")):
             prefs["memoryLimit"] = {"limit": mem_limit["limit"]}
+
+    skill_limit = _read_optional_json_object(
+        data_dir / SERVER_PREFERENCE_FILES["skillLimit"],
+        "agent skill limit",
+    )
+    if (
+        skill_limit is not None
+        and _is_int(skill_limit.get("version"))
+        and skill_limit.get("version") == 1
+        and is_valid_agent_skill_limit(skill_limit.get("limit"))
+    ):
+        prefs["skillLimit"] = {"limit": skill_limit["limit"]}
 
     mem_review = _read_optional_json_object(
         data_dir / SERVER_PREFERENCE_FILES["memoryReview"],

@@ -1403,3 +1403,22 @@ class SnapshotAgentKeyTests(unittest.TestCase):
             [b.remote_id for b in snap.bindings if b.resource_type == "mcp"],
             ["mcp-regular"],
         )
+
+    def test_snapshot_preserves_server_skill_limit(self) -> None:
+        files = _empty_files_snapshot()
+        files.server_preferences["skillLimit"] = {"limit": 256}
+        db = OpenBotDatabaseSnapshot(
+            schema_version=77,
+            agents=(),
+            agent_routines={},
+            channels=(),
+            channel_routines={},
+            mcp_servers=(),
+            routine_flow_links=(),
+            routine_flow_positions={},
+            workflows=(),
+        )
+        snap = build_export_snapshot(db, files)
+        self.assertEqual(snap.server["skillLimit"], {"limit": 256})
+        files.server_preferences["skillLimit"]["limit"] = 32
+        self.assertEqual(snap.server["skillLimit"], {"limit": 256})

@@ -14,6 +14,7 @@ from .constants import (
     AGENT_MEMORY_APP_URLS,
     AGENT_MEMORY_BANK_ID_LIMIT,
     AGENT_MEMORY_URL_MAX_LENGTH,
+    AGENT_SKILL_LIMIT_SET,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULE_SET,
@@ -73,6 +74,14 @@ def normalize_channel_parallel_limit(value: Any) -> int | None:
     if is_valid_channel_parallel_limit(value) and value != DEFAULT_CHANNEL_PARALLEL_LIMIT:
         return value
     return None
+
+
+def is_valid_agent_skill_limit(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value in AGENT_SKILL_LIMIT_SET
+    )
 
 
 def has_control_char(value: str) -> bool:
