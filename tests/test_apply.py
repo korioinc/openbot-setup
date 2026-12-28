@@ -25,10 +25,12 @@ from openbot_setup.cli import _apply_complete_message, main as cli_main
 from openbot_setup.constants import (
     AGENT_API_KEYS_DIRNAME,
     AGENT_NOTIFICATION_LEVELS_FILENAME,
+    AGENT_SKILL_LIMITS,
     APPROVAL_AUTOMATION_FILES,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
     CHANNEL_RETRY_RULES,
+    DEFAULT_AGENT_SKILL_LIMIT,
     DEFAULT_SERVER_PREFERENCES,
     MAX_AGENT_INSTRUCTIONS_CHARS,
     MCP_ACCESS_FILENAME,
@@ -502,6 +504,7 @@ class ApplyTests(unittest.TestCase):
                 server = json.loads((cfg_dir / "server.json").read_text(encoding="utf-8"))
                 server["promptCacheTtl"] = "1h"
                 server["memoryLimit"] = {"limit": 1024}
+                server["skillLimit"] = {"limit": 256}
                 server["ownerNotificationLevel"] = "all"
                 (cfg_dir / "server.json").write_text(json.dumps(server, indent=2) + "\n", encoding="utf-8")
 
@@ -535,6 +538,10 @@ class ApplyTests(unittest.TestCase):
                     (data_dir / "workspaces" / "agent-a" / "AGENTS.md").read_text(encoding="utf-8"),
                     "# Updated Agent A Instructions\n",
                 )
+                skill_limit_disk = json.loads(
+                    (data_dir / SERVER_PREFERENCE_FILES["skillLimit"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(skill_limit_disk, {"version": 1, "limit": 256})
 
                 conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
                 events = conn.execute(
@@ -6288,3 +6295,104 @@ class ApplyTests(unittest.TestCase):
                         else:
                             self.assertEqual(headers, [])
                 self.assertEqual(mem_server_ids, expected_mem_ids, f"step={step}")
+
+    def test_server_skill_limit_apply_roundtrip_and_property_transitions(self) -> None:
+        password = "apply-skill-limit-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+
+            exp0 = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(exp0.changed)
+
+            server_path = cfg_dir / "server.json"
+            skill_limit_path = data_dir / SERVER_PREFERENCE_FILES["skillLimit"]
+            self.assertFalse(skill_limit_path.exists())
+
+            bad_server = json.loads(server_path.read_text(encoding="utf-8"))
+            bad_server["skillLimit"] = {"limit": 512}
+            server_path.write_text(json.dumps(bad_server, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(PlanError):
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertFalse(skill_limit_path.exists())
+
+            skill_limit_path.write_text(json.dumps({"version": 1, "limit": 999}), encoding="utf-8")
+            valid_server = json.loads(server_path.read_text(encoding="utf-8"))
+            valid_server["skillLimit"] = {"limit": 64}
+            server_path.write_text(json.dumps(valid_server, indent=2) + "\n", encoding="utf-8")
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents-ws",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            self.assertEqual(
+                json.loads(skill_limit_path.read_text(encoding="utf-8")),
+                {"version": 1, "limit": 64},
+            )
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(skill_limit_path.stat().st_mode), 0o600)
+
+            rng = random.Random(20261228)
+            choices: tuple[int | None, ...] = (*AGENT_SKILL_LIMITS, None)
+            base_server = json.loads(server_path.read_text(encoding="utf-8"))
+            for step in range(25):
+                picked = rng.choice(choices)
+                candidate = copy.deepcopy(base_server)
+                if picked is None:
+                    candidate.pop("skillLimit", None)
+                    expected_limit = DEFAULT_AGENT_SKILL_LIMIT
+                else:
+                    candidate["skillLimit"] = {"limit": picked}
+                    expected_limit = picked
+                shuffled_keys = list(candidate.keys())
+                rng.shuffle(shuffled_keys)
+                server_path.write_text(
+                    json.dumps({k: candidate[k] for k in shuffled_keys}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+                fp_before = load_desired_state(cfg_dir).fingerprint
+                format_openbot(config_dir=cfg_dir)
+                self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before, f"step={step}")
+                self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed, f"step={step}")
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents-ws",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                disk_payload = json.loads(skill_limit_path.read_text(encoding="utf-8"))
+                self.assertEqual(set(disk_payload.keys()), {"version", "limit"}, f"step={step}")
+                self.assertIs(type(disk_payload["version"]), int, f"step={step}")
+                self.assertEqual(disk_payload["version"], 1, f"step={step}")
+                self.assertIs(type(disk_payload["limit"]), int, f"step={step}")
+                self.assertEqual(disk_payload["limit"], expected_limit, f"step={step}")
+                self.assertIn(disk_payload["limit"], AGENT_SKILL_LIMITS, f"step={step}")
+
+                post_plan = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertEqual(post_plan.operations, (), f"step={step}: {post_plan.operations}")
+                self.assertEqual(post_plan.local_fingerprint, post_plan.remote_fingerprint, f"step={step}")
+
+                exp = export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+                self.assertFalse(exp.changed, f"step={step}: export changed after fmt+apply")

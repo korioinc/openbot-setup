@@ -8,8 +8,10 @@ from pathlib import Path
 from openbot_setup.constants import (
     AGENT_API_KEYS_DIRNAME,
     AGENT_NOTIFICATION_LEVELS_FILENAME,
+    AGENT_SKILL_LIMITS,
     CUSTOM_AGENTS_FILENAME,
     CUSTOM_PROVIDERS_FILENAME,
+    DEFAULT_AGENT_SKILL_LIMIT,
     DEFAULT_CONTEXT_COMPACTION_SIZE,
     DEFAULT_SERVER_PREFERENCES,
     MCP_ACCESS_FILENAME,
@@ -672,3 +674,51 @@ class OpenBotFilesTests(unittest.TestCase):
                     True,
                     msg=f"failed fallback for {bad_payload!r}",
                 )
+
+    def test_agent_skill_limit_read_validation_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            skill_limit_path = data_dir / SERVER_PREFERENCE_FILES["skillLimit"]
+
+            self.assertEqual(
+                DEFAULT_SERVER_PREFERENCES["skillLimit"],
+                {"limit": DEFAULT_AGENT_SKILL_LIMIT},
+            )
+            self.assertEqual(
+                read_server_preferences(data_dir)["skillLimit"],
+                {"limit": DEFAULT_AGENT_SKILL_LIMIT},
+            )
+
+            for valid_limit in AGENT_SKILL_LIMITS:
+                skill_limit_path.write_text(
+                    json.dumps({"version": 1, "limit": valid_limit}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    read_server_preferences(data_dir)["skillLimit"],
+                    {"limit": valid_limit},
+                )
+
+            for bad_payload in (
+                {"version": 2, "limit": 64},
+                {"version": True, "limit": 64},
+                {"version": 1},
+                {"version": 1, "limit": True},
+                {"version": 1, "limit": False},
+                {"version": 1, "limit": None},
+                {"version": 1, "limit": 0},
+                {"version": 1, "limit": 16},
+                {"version": 1, "limit": 512},
+                {"version": 1, "limit": "64"},
+                {"version": 1, "limit": 64.0},
+            ):
+                skill_limit_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+                self.assertEqual(
+                    read_server_preferences(data_dir)["skillLimit"],
+                    {"limit": DEFAULT_AGENT_SKILL_LIMIT},
+                    msg=f"failed fallback for {bad_payload!r}",
+                )
+
+            skill_limit_path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ExportError):
+                read_server_preferences(data_dir)

@@ -147,12 +147,17 @@ CONTEXT_COMPACTION_SIZE_PROVIDERS = (
 )
 CONTEXT_COMPACTION_SIZE_PROVIDER_SET = frozenset(CONTEXT_COMPACTION_SIZE_PROVIDERS)
 
+AGENT_SKILL_LIMITS = (32, 64, 128, 256)
+AGENT_SKILL_LIMIT_SET = frozenset(AGENT_SKILL_LIMITS)
+DEFAULT_AGENT_SKILL_LIMIT = 128
+
 SERVER_PREFERENCE_FILES = {
     "timezone": "openbot-server-timezone-v1.json",
     "personality": "openbot-server-personality-v1.json",
     "busyMessageMode": "openbot-busy-message-mode-v1.json",
     "agentDefaults": "openbot-agent-defaults-v1.json",
     "memoryLimit": "openbot-agent-memory-limit-v1.json",
+    "skillLimit": "openbot-agent-skill-limit-v1.json",
     "memoryReview": "openbot-memory-review-v1.json",
     "skillLearning": "openbot-skill-learning-v1.json",
     "promptCacheTtl": "openbot-prompt-cache-ttl-v1.json",
@@ -186,6 +191,7 @@ DEFAULT_SERVER_PREFERENCES = {
         "commitCoAuthor": True,
     },
     "memoryLimit": {"limit": 256},
+    "skillLimit": {"limit": DEFAULT_AGENT_SKILL_LIMIT},
     "memoryReview": {"interval": 20},
     "skillLearning": {"mode": "automatic"},
     "promptCacheTtl": "5m",

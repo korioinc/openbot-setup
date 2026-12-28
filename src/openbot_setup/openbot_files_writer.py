@@ -116,6 +116,11 @@ def _write_server_preferences(
         owner=owner,
     )
     _write_json_if_changed(
+        data_dir / SERVER_PREFERENCE_FILES["skillLimit"],
+        {"version": 1, "limit": server["skillLimit"]["limit"]},
+        owner=owner,
+    )
+    _write_json_if_changed(
         data_dir / SERVER_PREFERENCE_FILES["memoryReview"],
         {"version": 1, "interval": server["memoryReview"]["interval"]},
         owner=owner,

@@ -19,6 +19,7 @@ from .constants import (
     AGENT_MEMORY_SOURCE_ALLOWED_KEYS,
     AGENT_MEMORY_URL_MAX_LENGTH,
     AGENT_METADATA_FILENAME,
+    AGENT_SKILL_LIMITS,
     API_KEY_NAME_PATTERN,
     CHANNEL_PARALLEL_LIMIT_MAX,
     CHANNEL_PARALLEL_LIMIT_MIN,
@@ -46,6 +47,7 @@ from .domain import (
     is_valid_agent_key,
     is_valid_agent_memory_api_key,
     is_valid_agent_memory_bank_id,
+    is_valid_agent_skill_limit,
     is_valid_channel_parallel_limit,
     is_valid_channel_retry_rule,
     is_valid_memory_app_url,
@@ -557,6 +559,24 @@ def normalize_server_for_plan(server: dict[str, Any]) -> dict[str, Any]:
                     explicit_claude_in_sizes = True
                 if tokens_ok and tokens != DEFAULT_CONTEXT_COMPACTION_SIZE:
                     compaction_by_provider[provider] = tokens
+        elif key == "skillLimit":
+            entry = _check_dict(value, "server.json.skillLimit", errors)
+            if entry is None:
+                continue
+            unexpected_keys = sorted(set(entry.keys()) - {"limit"})
+            for bad_key in unexpected_keys:
+                errors.append(f"server.json.skillLimit: unexpected key {bad_key!r}")
+            if "limit" not in entry:
+                errors.append("server.json.skillLimit: missing required key 'limit'")
+                continue
+            limit_val = entry["limit"]
+            if not is_valid_agent_skill_limit(limit_val):
+                allowed = ", ".join(str(item) for item in AGENT_SKILL_LIMITS)
+                errors.append(
+                    f"server.json.skillLimit.limit: expected one of {allowed}"
+                )
+                continue
+            merged[key] = {"limit": limit_val}
         elif isinstance(DEFAULT_SERVER_PREFERENCES[key], dict):
             if not isinstance(value, dict):
                 errors.append(f"server.json.{key}: expected JSON object")

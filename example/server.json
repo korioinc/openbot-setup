@@ -17,6 +17,9 @@
   "memoryLimit": {
     "limit": 512
   },
+  "skillLimit": {
+    "limit": 128
+  },
   "memoryReview": {
     "interval": 40
   },
