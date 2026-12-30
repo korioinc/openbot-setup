@@ -7,10 +7,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TextIO
 
-from .bindings import binding_path, load_binding_state, render_bindings_bytes, write_bindings
+from .bindings import binding_path, load_binding_cache, render_bindings_bytes, write_bindings
 from .constants import OPENBOT_DB_FILENAME
 from .context import current_repository_root, default_agents_root, default_openbot_data_dir
-from .domain import DesiredState, Plan, ResourceBinding
+from .domain import DesiredState, Plan, ResourceBinding, WebhookRoutineBinding
 from .errors import ApplyCancelled, ApplyError
 from .filesystem import is_regular_file, resolve_target_ownership
 from .instructions import sync_agent_workspace_instructions
@@ -90,12 +90,14 @@ def _write_bindings_if_needed(
     bindings: tuple[ResourceBinding, ...],
     *,
     managed_skills: dict[str, Sequence[str]] | None = None,
+    webhook_routines: Sequence[WebhookRoutineBinding] = (),
 ) -> None:
     target = binding_path(config_dir)
     expected = render_bindings_bytes(
         openbot_data_dir,
         bindings,
         managed_skills=managed_skills,
+        webhook_routines=webhook_routines,
     )
     if is_regular_file(target):
         try:
@@ -108,6 +110,7 @@ def _write_bindings_if_needed(
         openbot_data_dir,
         bindings,
         managed_skills=managed_skills,
+        webhook_routines=webhook_routines,
     )
 
 
@@ -202,6 +205,7 @@ def apply_openbot(
             resolved_data_dir,
             plan.bindings,
             managed_skills=dict(plan.managed_skills),
+            webhook_routines=plan.webhook_routine_bindings,
         )
         return plan
 
@@ -220,7 +224,8 @@ def apply_openbot(
         )
     check_openbot_not_running(resolved_data_dir)
 
-    _, prev_managed_skills = load_binding_state(resolved_config, resolved_data_dir)
+    binding_cache = load_binding_cache(resolved_config, resolved_data_dir)
+    prev_managed_skills = binding_cache.managed_skills
     desired = load_desired_state(resolved_config)
     ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_config)
     shared_skills = index_shared_skills(resolved_config, ignore_matcher=ignore_matcher)
@@ -233,12 +238,14 @@ def apply_openbot(
         data_dir=resolved_data_dir,
         file_owner=target_owner,
     )
-    agent_ids, channel_ids, mcp_ids, workflow_ids = apply_database_changes(
+    agent_ids, channel_ids, mcp_ids, workflow_ids, applied_webhook_bindings = apply_database_changes(
         resolved_data_dir / OPENBOT_DB_FILENAME,
         desired,
         plan,
         agents_root=effective_agents_root,
         owner=target_owner,
+        storage=storage,
+        cached_webhook_bindings=binding_cache.webhook_routines,
     )
     apply_files_changes(
         resolved_data_dir,
@@ -294,6 +301,7 @@ def apply_openbot(
         vault_key=vault_key,
         bindings_override=applied_bindings,
         managed_skills_override=dict(plan.managed_skills),
+        webhook_routine_bindings_override=applied_webhook_bindings,
     )
     if postflight.operations:
         details = ", ".join(
@@ -309,5 +317,6 @@ def apply_openbot(
         resolved_data_dir,
         postflight.bindings,
         managed_skills=dict(postflight.managed_skills),
+        webhook_routines=postflight.webhook_routine_bindings,
     )
     return plan

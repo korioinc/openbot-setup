@@ -6,6 +6,7 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .constants import (
@@ -13,10 +14,18 @@ from .constants import (
     BINDING_FILENAME,
     BINDING_RESOURCE_TYPES,
     BINDING_SCHEMA_VERSION,
+    WEBHOOK_ROUTINE_OWNER_KINDS,
 )
-from .domain import ResourceBinding
+from .domain import ResourceBinding, WebhookRoutineBinding
 from .errors import ExportError
 from .filesystem import is_regular_directory, is_regular_file, read_json_file
+
+
+@dataclass(frozen=True)
+class BindingCache:
+    bindings: tuple[ResourceBinding, ...] = ()
+    managed_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    webhook_routines: tuple[WebhookRoutineBinding, ...] = ()
 
 
 def binding_path(config_dir: Path) -> Path:
@@ -27,26 +36,26 @@ def _canonical_openbot_dir(openbot_dir: Path) -> str:
     return openbot_dir.expanduser().resolve().as_posix()
 
 
-def load_binding_state(
+def load_binding_cache(
     config_dir: Path,
     openbot_dir: Path,
-) -> tuple[tuple[ResourceBinding, ...], dict[str, tuple[str, ...]]]:
+) -> BindingCache:
     cache_dir = config_dir / BINDING_CACHE_DIRNAME
     if cache_dir.exists() or cache_dir.is_symlink():
         if not is_regular_directory(cache_dir):
             raise ExportError(f"binding cache root is not a regular directory: {cache_dir}")
     else:
-        return (), {}
+        return BindingCache()
 
     path = cache_dir / BINDING_FILENAME
     if not path.exists() and not path.is_symlink():
-        return (), {}
+        return BindingCache()
 
     raw = read_json_file(path, BINDING_FILENAME)
     if not isinstance(raw, dict):
         raise ExportError(f"{BINDING_FILENAME}: expected JSON object")
     required_top = {"version", "openbot_dir", "resources"}
-    allowed_top = required_top | {"managed_skills"}
+    allowed_top = required_top | {"managed_skills", "webhook_routines"}
     raw_keys = set(raw.keys())
     if not required_top.issubset(raw_keys) or not raw_keys.issubset(allowed_top):
         raise ExportError(f"{BINDING_FILENAME}: unexpected top-level keys")
@@ -158,12 +167,114 @@ def load_binding_state(
             if normalized_slugs:
                 managed_skills[agent_key] = tuple(sorted(normalized_slugs))
 
-    return tuple(sorted(bindings, key=lambda b: (b.resource_type, b.key))), managed_skills
+    webhook_routines: list[WebhookRoutineBinding] = []
+    if "webhook_routines" in raw:
+        raw_webhooks = raw["webhook_routines"]
+        if not isinstance(raw_webhooks, dict):
+            raise ExportError(f"{BINDING_FILENAME}.webhook_routines: expected JSON object")
+        unexpected_owner_kinds = set(raw_webhooks.keys()) - set(WEBHOOK_ROUTINE_OWNER_KINDS)
+        if unexpected_owner_kinds:
+            raise ExportError(
+                f"{BINDING_FILENAME}.webhook_routines: unexpected owner kinds"
+            )
+        seen_routine_ids: dict[tuple[str, str], str] = {}
+        seen_route_ids: dict[str, tuple[str, str]] = {}
+        for owner_kind in WEBHOOK_ROUTINE_OWNER_KINDS:
+            if owner_kind not in raw_webhooks:
+                continue
+            entries = raw_webhooks[owner_kind]
+            if not isinstance(entries, dict):
+                raise ExportError(
+                    f"{BINDING_FILENAME}.webhook_routines.{owner_kind}: expected JSON object"
+                )
+            folded_keys: dict[str, str] = {}
+            for key, value in entries.items():
+                if not isinstance(key, str) or not key:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}: key must be non-empty string"
+                    )
+                if unicodedata.normalize("NFC", key) != key:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}: key must use NFC normalization: {key!r}"
+                    )
+                folded = key.casefold()
+                if folded in folded_keys:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}: case-fold colliding keys {key!r}"
+                    )
+                folded_keys[folded] = key
+                if not isinstance(value, dict) or set(value.keys()) != {
+                    "owner_id",
+                    "routine_id",
+                    "route_id",
+                    "last_known_name",
+                }:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}.{key}: unexpected entry schema"
+                    )
+                owner_id = value["owner_id"]
+                routine_id = value["routine_id"]
+                route_id = value["route_id"]
+                last_known_name = value["last_known_name"]
+                if not isinstance(owner_id, str) or not owner_id:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}.{key}: owner_id must be non-empty string"
+                    )
+                if not isinstance(routine_id, str) or not routine_id:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}.{key}: routine_id must be non-empty string"
+                    )
+                if not isinstance(route_id, str) or not route_id:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}.{key}: route_id must be non-empty string"
+                    )
+                if not isinstance(last_known_name, str):
+                    raise ExportError(
+                        f"{BINDING_FILENAME}.webhook_routines.{owner_kind}.{key}: last_known_name must be string"
+                    )
+                routine_key_pair = (owner_kind, routine_id)
+                prev_key = seen_routine_ids.get(routine_key_pair)
+                if prev_key is not None:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}: duplicate webhook routine_id {routine_id!r} bound to "
+                        f"{owner_kind}/{prev_key} and {owner_kind}/{key}"
+                    )
+                seen_routine_ids[routine_key_pair] = key
+                prev_route = seen_route_ids.get(route_id)
+                if prev_route is not None:
+                    raise ExportError(
+                        f"{BINDING_FILENAME}: duplicate webhook route_id {route_id!r} bound to "
+                        f"{prev_route[0]}/{prev_route[1]} and {owner_kind}/{key}"
+                    )
+                seen_route_ids[route_id] = (owner_kind, key)
+                webhook_routines.append(
+                    WebhookRoutineBinding(
+                        owner_kind=owner_kind,
+                        key=key,
+                        owner_id=owner_id,
+                        routine_id=routine_id,
+                        route_id=route_id,
+                        last_known_name=unicodedata.normalize("NFC", last_known_name),
+                    )
+                )
+
+    return BindingCache(
+        bindings=tuple(sorted(bindings, key=lambda b: (b.resource_type, b.key))),
+        managed_skills=managed_skills,
+        webhook_routines=tuple(sorted(webhook_routines, key=lambda b: (b.owner_kind, b.key))),
+    )
+
+
+def load_binding_state(
+    config_dir: Path,
+    openbot_dir: Path,
+) -> tuple[tuple[ResourceBinding, ...], dict[str, tuple[str, ...]]]:
+    cache = load_binding_cache(config_dir, openbot_dir)
+    return cache.bindings, cache.managed_skills
 
 
 def load_bindings(config_dir: Path, openbot_dir: Path) -> tuple[ResourceBinding, ...]:
-    bindings, _ = load_binding_state(config_dir, openbot_dir)
-    return bindings
+    return load_binding_cache(config_dir, openbot_dir).bindings
 
 
 def render_bindings_bytes(
@@ -171,6 +282,7 @@ def render_bindings_bytes(
     bindings: Sequence[ResourceBinding],
     *,
     managed_skills: dict[str, Sequence[str]] | None = None,
+    webhook_routines: Sequence[WebhookRoutineBinding] = (),
 ) -> bytes:
     resources: dict[str, dict[str, dict[str, str]]] = {
         resource_type: {} for resource_type in BINDING_RESOURCE_TYPES
@@ -208,6 +320,44 @@ def render_bindings_bytes(
         }
         if normalized_managed:
             payload["managed_skills"] = normalized_managed
+    if webhook_routines:
+        webhook_payload: dict[str, dict[str, dict[str, str]]] = {
+            owner_kind: {} for owner_kind in WEBHOOK_ROUTINE_OWNER_KINDS
+        }
+        folded_by_owner: dict[str, set[str]] = {
+            owner_kind: set() for owner_kind in WEBHOOK_ROUTINE_OWNER_KINDS
+        }
+        seen_wh_routine_ids: set[tuple[str, str]] = set()
+        seen_wh_route_ids: set[str] = set()
+        for wb in sorted(webhook_routines, key=lambda item: (item.owner_kind, item.key)):
+            if wb.owner_kind not in webhook_payload:
+                raise ExportError(f"unsupported webhook binding owner kind: {wb.owner_kind!r}")
+            if not wb.key or unicodedata.normalize("NFC", wb.key) != wb.key:
+                raise ExportError(f"invalid webhook binding key: {wb.key!r}")
+            if not wb.owner_id:
+                raise ExportError(f"webhook binding {wb.owner_kind}/{wb.key} missing owner_id")
+            if not wb.routine_id:
+                raise ExportError(f"webhook binding {wb.owner_kind}/{wb.key} missing routine_id")
+            if not wb.route_id:
+                raise ExportError(f"webhook binding {wb.owner_kind}/{wb.key} missing route_id")
+            folded = wb.key.casefold()
+            routine_pair = (wb.owner_kind, wb.routine_id)
+            if (
+                folded in folded_by_owner[wb.owner_kind]
+                or routine_pair in seen_wh_routine_ids
+                or wb.route_id in seen_wh_route_ids
+            ):
+                raise ExportError(f"duplicate webhook binding for {wb.owner_kind}/{wb.key}")
+            folded_by_owner[wb.owner_kind].add(folded)
+            seen_wh_routine_ids.add(routine_pair)
+            seen_wh_route_ids.add(wb.route_id)
+            webhook_payload[wb.owner_kind][wb.key] = {
+                "owner_id": wb.owner_id,
+                "routine_id": wb.routine_id,
+                "route_id": wb.route_id,
+                "last_known_name": unicodedata.normalize("NFC", wb.last_known_name),
+            }
+        payload["webhook_routines"] = webhook_payload
     return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
@@ -230,12 +380,14 @@ def stage_binding_write(
     bindings: Sequence[ResourceBinding],
     *,
     managed_skills: dict[str, Sequence[str]] | None = None,
+    webhook_routines: Sequence[WebhookRoutineBinding] = (),
 ) -> tuple[Path, Path]:
     target = _prepare_binding_destination(config_dir)
     payload = render_bindings_bytes(
         openbot_dir,
         bindings,
         managed_skills=managed_skills,
+        webhook_routines=webhook_routines,
     )
     tmp_path: Path | None = None
     try:
@@ -277,12 +429,14 @@ def write_bindings(
     bindings: Sequence[ResourceBinding],
     *,
     managed_skills: dict[str, Sequence[str]] | None = None,
+    webhook_routines: Sequence[WebhookRoutineBinding] = (),
 ) -> None:
     tmp_path, target = stage_binding_write(
         config_dir,
         openbot_dir,
         bindings,
         managed_skills=managed_skills,
+        webhook_routines=webhook_routines,
     )
     try:
         commit_staged_binding(tmp_path, target)

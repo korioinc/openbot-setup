@@ -9,8 +9,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .constants import RESERVED_AGENT_IDS
-from .domain import is_agent_memory_app_server_id, is_managed_routine
+from .constants import (
+    RESERVED_AGENT_IDS,
+    WEBHOOK_EVENT_TYPE_MAX_LENGTH,
+    WEBHOOK_MAX_FILTERS,
+)
+from .domain import (
+    canonical_webhook_config,
+    is_agent_memory_app_server_id,
+    is_managed_routine,
+    is_valid_webhook_filter_pointer,
+    is_valid_webhook_filter_value,
+)
 from .errors import ExportError
 from .filesystem import is_regular_file
 
@@ -29,6 +39,8 @@ class OpenBotDatabaseSnapshot:
     mcp_server_ids: tuple[str, ...] = ()
     workflow_ids: tuple[str, ...] = ()
     memory_app_mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    agent_webhook_routes: dict[str, str] = field(default_factory=dict)
+    channel_webhook_routes: dict[str, str] = field(default_factory=dict)
 
 
 @contextmanager
@@ -106,58 +118,157 @@ def read_agents(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, An
     return result
 
 
+def _decode_webhook_config(
+    raw_event_type: Any,
+    raw_filters_json: Any,
+    label: str,
+) -> dict[str, Any]:
+    if raw_event_type is not None:
+        if (
+            not isinstance(raw_event_type, str)
+            or not raw_event_type.strip()
+            or len(raw_event_type) > WEBHOOK_EVENT_TYPE_MAX_LENGTH
+        ):
+            raise ExportError(f"{label}.event_type: expected null or non-empty string")
+    filters = _decode_json_array(raw_filters_json, f"{label}.filters_json")
+    if len(filters) > WEBHOOK_MAX_FILTERS:
+        raise ExportError(f"{label}.filters_json: exceeds maximum of {WEBHOOK_MAX_FILTERS} filters")
+    for idx, item in enumerate(filters):
+        if not isinstance(item, dict) or set(item.keys()) != {"pointer", "value"}:
+            raise ExportError(f"{label}.filters_json[{idx}]: expected object with pointer and value")
+        if not is_valid_webhook_filter_pointer(item["pointer"]):
+            raise ExportError(f"{label}.filters_json[{idx}].pointer: invalid JSON Pointer")
+        if not is_valid_webhook_filter_value(item["value"]):
+            raise ExportError(f"{label}.filters_json[{idx}].value: expected JSON scalar")
+    return canonical_webhook_config({"eventType": raw_event_type, "filters": filters})
+
+
+def _read_agent_routines_with_webhooks(
+    conn: sqlite3.Connection,
+    tables: set[str],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    if "projection_agent_routines" not in tables:
+        return {}, {}
+    by_agent: dict[str, list[dict[str, Any]]] = {}
+    webhook_routes: dict[str, str] = {}
+    webhook_routine_ids: set[str] = set()
+
+    if "projection_routine_webhooks" in tables:
+        rows = conn.execute(
+            """
+            SELECT
+                r.routine_id,
+                r.agent_id,
+                r.name,
+                r.instruction,
+                r.active,
+                r.timezone,
+                r.limit_policy,
+                r.missed_policy,
+                r.run_in,
+                w.route_id,
+                w.event_type,
+                w.filters_json
+            FROM projection_agent_routines AS r
+            INNER JOIN projection_routine_webhooks AS w ON w.routine_id = r.routine_id
+            ORDER BY r.routine_id
+            """
+        ).fetchall()
+        for row in rows:
+            routine_id = str(row["routine_id"])
+            webhook_routine_ids.add(routine_id)
+            agent_id = str(row["agent_id"])
+            if agent_id in RESERVED_AGENT_IDS:
+                continue
+            webhook = _decode_webhook_config(
+                row["event_type"],
+                row["filters_json"],
+                f"projection_routine_webhooks[{routine_id}]",
+            )
+            is_active = bool(row["active"])
+            if not is_managed_routine(None, is_active, webhook):
+                continue
+            route_id = row["route_id"]
+            if not isinstance(route_id, str) or not route_id:
+                raise ExportError(
+                    f"projection_routine_webhooks[{routine_id}].route_id: expected non-empty string"
+                )
+            webhook_routes[routine_id] = route_id
+            entry: dict[str, Any] = {
+                "key": routine_id,
+                "name": str(row["name"]),
+                "instruction": str(row["instruction"]),
+                "active": is_active,
+                "timezone": str(row["timezone"]),
+                "webhook": webhook,
+            }
+            if row["limit_policy"] is not None:
+                entry["limitPolicy"] = str(row["limit_policy"])
+            if row["missed_policy"] is not None:
+                entry["missedPolicy"] = str(row["missed_policy"])
+            if row["run_in"] is not None:
+                entry["runIn"] = str(row["run_in"])
+            by_agent.setdefault(agent_id, []).append(entry)
+
+    if "projection_routine_triggers" in tables:
+        rows = conn.execute(
+            """
+            SELECT
+                r.routine_id,
+                r.agent_id,
+                r.name,
+                r.instruction,
+                r.active,
+                r.timezone,
+                r.limit_policy,
+                r.missed_policy,
+                r.run_in,
+                t.schedule_json
+            FROM projection_agent_routines AS r
+            INNER JOIN projection_routine_triggers AS t ON t.routine_id = r.routine_id
+            ORDER BY r.routine_id
+            """
+        ).fetchall()
+        for row in rows:
+            routine_id = str(row["routine_id"])
+            if routine_id in webhook_routine_ids:
+                continue
+            agent_id = str(row["agent_id"])
+            if agent_id in RESERVED_AGENT_IDS:
+                continue
+            schedule = _decode_json_object(
+                row["schedule_json"],
+                f"projection_routine_triggers[{routine_id}]",
+            )
+            is_active = bool(row["active"])
+            if not is_managed_routine(schedule, is_active):
+                continue
+            entry = {
+                "key": routine_id,
+                "name": str(row["name"]),
+                "instruction": str(row["instruction"]),
+                "active": is_active,
+                "timezone": str(row["timezone"]),
+                "schedule": schedule,
+            }
+            if row["limit_policy"] is not None:
+                entry["limitPolicy"] = str(row["limit_policy"])
+            if row["missed_policy"] is not None:
+                entry["missedPolicy"] = str(row["missed_policy"])
+            if row["run_in"] is not None:
+                entry["runIn"] = str(row["run_in"])
+            by_agent.setdefault(agent_id, []).append(entry)
+
+    for entries in by_agent.values():
+        entries.sort(key=lambda item: str(item["key"]))
+    return by_agent, webhook_routes
+
+
 def read_agent_routines(
     conn: sqlite3.Connection,
     tables: set[str],
 ) -> dict[str, list[dict[str, Any]]]:
-    if "projection_agent_routines" not in tables or "projection_routine_triggers" not in tables:
-        return {}
-    rows = conn.execute(
-        """
-        SELECT
-            r.routine_id,
-            r.agent_id,
-            r.name,
-            r.instruction,
-            r.active,
-            r.timezone,
-            r.limit_policy,
-            r.missed_policy,
-            r.run_in,
-            t.schedule_json
-        FROM projection_agent_routines AS r
-        INNER JOIN projection_routine_triggers AS t ON t.routine_id = r.routine_id
-        ORDER BY r.routine_id
-        """
-    ).fetchall()
-    by_agent: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        routine_id = str(row["routine_id"])
-        agent_id = str(row["agent_id"])
-        if agent_id in RESERVED_AGENT_IDS:
-            continue
-        schedule = _decode_json_object(
-            row["schedule_json"],
-            f"projection_routine_triggers[{routine_id}]",
-        )
-        is_active = bool(row["active"])
-        if not is_managed_routine(schedule, is_active):
-            continue
-        entry: dict[str, Any] = {
-            "key": routine_id,
-            "name": str(row["name"]),
-            "instruction": str(row["instruction"]),
-            "active": is_active,
-            "timezone": str(row["timezone"]),
-            "schedule": schedule,
-        }
-        if row["limit_policy"] is not None:
-            entry["limitPolicy"] = str(row["limit_policy"])
-        if row["missed_policy"] is not None:
-            entry["missedPolicy"] = str(row["missed_policy"])
-        if row["run_in"] is not None:
-            entry["runIn"] = str(row["run_in"])
-        by_agent.setdefault(agent_id, []).append(entry)
+    by_agent, _ = _read_agent_routines_with_webhooks(conn, tables)
     return by_agent
 
 
@@ -180,56 +291,122 @@ def read_channels(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, 
     return result
 
 
+def _read_channel_routines_with_webhooks(
+    conn: sqlite3.Connection,
+    tables: set[str],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    if "projection_channel_routines" not in tables:
+        return {}, {}
+    by_channel: dict[str, list[dict[str, Any]]] = {}
+    webhook_routes: dict[str, str] = {}
+    webhook_routine_ids: set[str] = set()
+
+    if "projection_channel_routine_webhooks" in tables:
+        rows = conn.execute(
+            """
+            SELECT
+                r.routine_id,
+                r.channel_id,
+                r.name,
+                r.instruction,
+                r.active,
+                r.timezone,
+                r.limit_policy,
+                r.missed_policy,
+                w.route_id,
+                w.event_type,
+                w.filters_json
+            FROM projection_channel_routines AS r
+            INNER JOIN projection_channel_routine_webhooks AS w ON w.routine_id = r.routine_id
+            ORDER BY r.routine_id
+            """
+        ).fetchall()
+        for row in rows:
+            routine_id = str(row["routine_id"])
+            webhook_routine_ids.add(routine_id)
+            channel_id = str(row["channel_id"])
+            webhook = _decode_webhook_config(
+                row["event_type"],
+                row["filters_json"],
+                f"projection_channel_routine_webhooks[{routine_id}]",
+            )
+            is_active = bool(row["active"])
+            if not is_managed_routine(None, is_active, webhook):
+                continue
+            route_id = row["route_id"]
+            if not isinstance(route_id, str) or not route_id:
+                raise ExportError(
+                    f"projection_channel_routine_webhooks[{routine_id}].route_id: expected non-empty string"
+                )
+            webhook_routes[routine_id] = route_id
+            entry: dict[str, Any] = {
+                "key": routine_id,
+                "name": str(row["name"]),
+                "instruction": str(row["instruction"]),
+                "active": is_active,
+                "timezone": str(row["timezone"]),
+                "webhook": webhook,
+            }
+            if row["limit_policy"] is not None:
+                entry["limitPolicy"] = str(row["limit_policy"])
+            if row["missed_policy"] is not None:
+                entry["missedPolicy"] = str(row["missed_policy"])
+            by_channel.setdefault(channel_id, []).append(entry)
+
+    if "projection_channel_routine_triggers" in tables:
+        rows = conn.execute(
+            """
+            SELECT
+                r.routine_id,
+                r.channel_id,
+                r.name,
+                r.instruction,
+                r.active,
+                r.timezone,
+                r.limit_policy,
+                r.missed_policy,
+                t.schedule_json
+            FROM projection_channel_routines AS r
+            INNER JOIN projection_channel_routine_triggers AS t ON t.routine_id = r.routine_id
+            ORDER BY r.routine_id
+            """
+        ).fetchall()
+        for row in rows:
+            routine_id = str(row["routine_id"])
+            if routine_id in webhook_routine_ids:
+                continue
+            channel_id = str(row["channel_id"])
+            schedule = _decode_json_object(
+                row["schedule_json"],
+                f"projection_channel_routine_triggers[{routine_id}]",
+            )
+            is_active = bool(row["active"])
+            if not is_managed_routine(schedule, is_active):
+                continue
+            entry = {
+                "key": routine_id,
+                "name": str(row["name"]),
+                "instruction": str(row["instruction"]),
+                "active": is_active,
+                "timezone": str(row["timezone"]),
+                "schedule": schedule,
+            }
+            if row["limit_policy"] is not None:
+                entry["limitPolicy"] = str(row["limit_policy"])
+            if row["missed_policy"] is not None:
+                entry["missedPolicy"] = str(row["missed_policy"])
+            by_channel.setdefault(channel_id, []).append(entry)
+
+    for entries in by_channel.values():
+        entries.sort(key=lambda item: str(item["key"]))
+    return by_channel, webhook_routes
+
+
 def read_channel_routines(
     conn: sqlite3.Connection,
     tables: set[str],
 ) -> dict[str, list[dict[str, Any]]]:
-    if (
-        "projection_channel_routines" not in tables
-        or "projection_channel_routine_triggers" not in tables
-    ):
-        return {}
-    rows = conn.execute(
-        """
-        SELECT
-            r.routine_id,
-            r.channel_id,
-            r.name,
-            r.instruction,
-            r.active,
-            r.timezone,
-            r.limit_policy,
-            r.missed_policy,
-            t.schedule_json
-        FROM projection_channel_routines AS r
-        INNER JOIN projection_channel_routine_triggers AS t ON t.routine_id = r.routine_id
-        ORDER BY r.routine_id
-        """
-    ).fetchall()
-    by_channel: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        routine_id = str(row["routine_id"])
-        channel_id = str(row["channel_id"])
-        schedule = _decode_json_object(
-            row["schedule_json"],
-            f"projection_channel_routine_triggers[{routine_id}]",
-        )
-        is_active = bool(row["active"])
-        if not is_managed_routine(schedule, is_active):
-            continue
-        entry: dict[str, Any] = {
-            "key": routine_id,
-            "name": str(row["name"]),
-            "instruction": str(row["instruction"]),
-            "active": is_active,
-            "timezone": str(row["timezone"]),
-            "schedule": schedule,
-        }
-        if row["limit_policy"] is not None:
-            entry["limitPolicy"] = str(row["limit_policy"])
-        if row["missed_policy"] is not None:
-            entry["missedPolicy"] = str(row["missed_policy"])
-        by_channel.setdefault(channel_id, []).append(entry)
+    by_channel, _ = _read_channel_routines_with_webhooks(conn, tables)
     return by_channel
 
 
@@ -455,9 +632,12 @@ def read_database_snapshot(db_path: Path) -> OpenBotDatabaseSnapshot:
         try:
             schema_version = read_schema_version(conn, tables)
             agents = read_agents(conn, tables)
-            agent_routines = read_agent_routines(conn, tables)
+            agent_routines, agent_webhook_routes = _read_agent_routines_with_webhooks(conn, tables)
             channels = read_channels(conn, tables)
-            channel_routines = read_channel_routines(conn, tables)
+            channel_routines, channel_webhook_routes = _read_channel_routines_with_webhooks(
+                conn,
+                tables,
+            )
             mcp_servers, mcp_server_ids, memory_app_mcp_servers = _read_mcp_servers_partitioned(
                 conn,
                 tables,
@@ -480,4 +660,6 @@ def read_database_snapshot(db_path: Path) -> OpenBotDatabaseSnapshot:
         mcp_server_ids=tuple(mcp_server_ids),
         workflow_ids=tuple(workflow_ids),
         memory_app_mcp_servers=memory_app_mcp_servers,
+        agent_webhook_routes=agent_webhook_routes,
+        channel_webhook_routes=channel_webhook_routes,
     )

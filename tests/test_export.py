@@ -14,7 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from openbot_setup import __version__
-from openbot_setup.bindings import binding_path, load_bindings, write_bindings
+from openbot_setup.bindings import binding_path, load_binding_cache, load_bindings, write_bindings
+from openbot_setup.domain import WebhookRoutineBinding
 from openbot_setup.constants import (
     AGENTS_DIRNAME,
     AGENT_INSTRUCTIONS_FILENAME,
@@ -1278,3 +1279,124 @@ class ExportCliTests(unittest.TestCase):
                 self.assertEqual(res_omit.returncode, 0, res_omit.stderr)
                 channels_omit = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
                 self.assertNotIn("assignmentLimit", channels_omit[0])
+
+    def test_export_agent_and_channel_webhook_routines_with_cache_bindings(self) -> None:
+        password = "webhook-export-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-uuid-1', 'agent-a', 'PR Opened', 'Review opened PR', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'thread')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-uuid-1', 'route-agent-1', 'pull_request', ?, 'c2VjcmV0', 'https://relay.example/wh/route-agent-1', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                (json.dumps([{"pointer": "/action", "value": "opened"}]),),
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-paused', 'agent-a', 'Paused Hook', 'Ignore', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-paused', 'route-agent-paused', NULL, '[]', 'c2VjcmV0', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_links VALUES ('link-wh-1', 'r-wh-uuid-1', 'agent-a', 'agent-b', 'webhook handoff', '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO routine_flow_positions VALUES ('agent-a', 'routine:r-wh-uuid-1', 150.0, 250.0, '2026-12-05T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-wh-uuid-1', 'ch-1', 'Deploy Hook', 'Notify deploy', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'skip', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_webhooks VALUES ('cr-wh-uuid-1', 'route-ch-1', NULL, '[]', 'c2VjcmV0', 'https://relay.example/wh/route-ch-1', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            out_dir = root / "repo-export"
+            result = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(result.changed)
+
+            meta_a = json.loads((out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+            routines_a = {r["key"]: r for r in meta_a["routines"]}
+            self.assertEqual(sorted(routines_a), ["r-daily", "r-wh-uuid-1"])
+            self.assertEqual(
+                routines_a["r-wh-uuid-1"]["webhook"],
+                {"eventType": "pull_request", "filters": [{"pointer": "/action", "value": "opened"}]},
+            )
+            self.assertNotIn("schedule", routines_a["r-wh-uuid-1"])
+            self.assertNotIn("route-agent-1", json.dumps(meta_a))
+            self.assertNotIn("relay.example", json.dumps(meta_a))
+            self.assertNotIn("c2VjcmV0", json.dumps(meta_a))
+
+            channels = json.loads((out_dir / "channels.json").read_text(encoding="utf-8"))
+            routines_ch = {r["key"]: r for r in channels[0]["routines"]}
+            self.assertEqual(sorted(routines_ch), ["cr-1", "cr-wh-uuid-1"])
+            self.assertEqual(
+                routines_ch["cr-wh-uuid-1"]["webhook"],
+                {"eventType": None, "filters": []},
+            )
+
+            cache = load_binding_cache(out_dir, data_dir)
+            self.assertEqual(
+                cache.webhook_routines,
+                (
+                    WebhookRoutineBinding("agent", "r-wh-uuid-1", "agent-a", "r-wh-uuid-1", "route-agent-1", "PR Opened"),
+                    WebhookRoutineBinding("channel", "cr-wh-uuid-1", "ch-1", "cr-wh-uuid-1", "route-ch-1", "Deploy Hook"),
+                ),
+            )
+
+            fmt_check = self._run_cli(["fmt", "--check", "--dir", str(out_dir)], cwd=root)
+            self.assertEqual(fmt_check.returncode, 0, fmt_check.stderr)
+            self.assertEqual(
+                plan_openbot(config_dir=out_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            write_bindings(
+                out_dir,
+                data_dir,
+                cache.bindings,
+                managed_skills=cache.managed_skills,
+                webhook_routines=(
+                    WebhookRoutineBinding("agent", "pr-opened", "agent-a", "r-wh-uuid-1", "route-agent-1", "PR Opened"),
+                    WebhookRoutineBinding("channel", "deploy-hook", "ch-1", "cr-wh-uuid-1", "route-ch-1", "Deploy Hook"),
+                ),
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_agent_routines SET name = 'PR Opened v2' WHERE routine_id = 'r-wh-uuid-1'")
+            conn.execute("UPDATE projection_routine_webhooks SET route_id = 'route-agent-replaced' WHERE routine_id = 'r-wh-uuid-1'")
+            conn.commit()
+            conn.close()
+
+            reexport = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertTrue(reexport.changed)
+            meta_a_after = json.loads((out_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME).read_text(encoding="utf-8"))
+            self.assertIn("pr-opened", [r["key"] for r in meta_a_after["routines"]])
+            settings_after = json.loads((out_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("pr-opened", [f["routineKey"] for f in settings_after["routineFlows"]])
+            self.assertIn("routine:pr-opened", [p["nodeKey"] for p in settings_after["routineFlowPositions"]])
+            cache_after = load_binding_cache(out_dir, data_dir)
+            self.assertEqual(
+                cache_after.webhook_routines,
+                (
+                    WebhookRoutineBinding("agent", "pr-opened", "agent-a", "r-wh-uuid-1", "route-agent-replaced", "PR Opened v2"),
+                    WebhookRoutineBinding("channel", "deploy-hook", "ch-1", "cr-wh-uuid-1", "route-ch-1", "Deploy Hook"),
+                ),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("UPDATE projection_routine_webhooks SET route_id = 'route-agent-3', url = 'https://relay.example/wh/route-agent-3' WHERE routine_id = 'r-wh-uuid-1'")
+            conn.commit()
+            conn.close()
+            route_only_export = export_openbot(output_dir=out_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertFalse(route_only_export.changed)
+            self.assertEqual(
+                load_binding_cache(out_dir, data_dir).webhook_routines[0].route_id,
+                "route-agent-3",
+            )

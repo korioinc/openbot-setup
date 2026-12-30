@@ -1751,3 +1751,241 @@ class FormatCliAndPropertyTests(unittest.TestCase):
                 with self.assertRaises(PlanError, msg=f"accepted {bad_value!r}"):
                     format_openbot(config_dir=cfg_dir)
                 self.assertEqual(server_path.read_text(encoding="utf-8"), raw_text)
+
+    def test_fmt_canonicalizes_webhook_routines_and_rejects_invalid_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            _write_minimal_config(cfg_dir)
+            agent_dir = cfg_dir / AGENTS_DIRNAME / "agent-a"
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            meta_path = agent_dir / AGENT_METADATA_FILENAME
+            channels_path = cfg_dir / "channels.json"
+
+            meta = {
+                "name": "Agent A",
+                "title": "",
+                "description": "",
+                "avatarSeed": "agent-a",
+                "avatarHue": None,
+                "avatar": None,
+                "provider": "pi",
+                "model": "local/m",
+                "reasoningEffort": "high",
+                "notifications": True,
+                "skills": [],
+                "mcpServers": [],
+                "files": None,
+                "routines": [
+                    {
+                        "runIn": "thread",
+                        "webhook": {
+                            "filters": [
+                                {"value": "opened", "pointer": "/action"},
+                                {"value": 42, "pointer": "/number"},
+                                {"value": True, "pointer": "/draft"},
+                                {"value": None, "pointer": "/milestone"},
+                            ],
+                            "eventType": "pull_request",
+                        },
+                        "timezone": "UTC",
+                        "instruction": "Review PR",
+                        "name": "PR Opened",
+                        "key": "pr-hook",
+                    },
+                    {
+                        "webhook": {},
+                        "timezone": "UTC",
+                        "instruction": "Any event",
+                        "name": "Catch All",
+                        "key": "any-hook",
+                    },
+                ],
+                "preferences": {"autoApprove": True},
+            }
+            meta_path.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+
+            channels = [
+                {
+                    "key": "ch-1",
+                    "name": "general",
+                    "title": "",
+                    "instructions": "",
+                    "members": ["agent-a"],
+                    "lead": "agent-a",
+                    "image": None,
+                    "archived": False,
+                    "routines": [
+                        {
+                            "webhook": {"eventType": "deploy"},
+                            "timezone": "UTC",
+                            "instruction": "Announce deploy",
+                            "name": "Deploy Hook",
+                            "key": "ch-deploy-hook",
+                        }
+                    ],
+                }
+            ]
+            channels_path.write_text(json.dumps(channels, separators=(",", ":")), encoding="utf-8")
+
+            fp_before = load_desired_state(cfg_dir).fingerprint
+            res = format_openbot(config_dir=cfg_dir)
+            self.assertTrue(res.changed)
+            self.assertEqual(load_desired_state(cfg_dir).fingerprint, fp_before)
+            self.assertFalse(format_openbot(config_dir=cfg_dir, check=True).changed)
+
+            formatted_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual([r["key"] for r in formatted_meta["routines"]], ["any-hook", "pr-hook"])
+            self.assertEqual(
+                list(formatted_meta["routines"][0].keys()),
+                ["key", "name", "instruction", "active", "timezone", "webhook", "limitPolicy", "missedPolicy", "runIn"],
+            )
+            self.assertEqual(
+                formatted_meta["routines"][0]["webhook"],
+                {"eventType": None, "filters": []},
+            )
+            self.assertEqual(
+                list(formatted_meta["routines"][1]["webhook"].keys()),
+                ["eventType", "filters"],
+            )
+            self.assertEqual(
+                list(formatted_meta["routines"][1]["webhook"]["filters"][0].keys()),
+                ["pointer", "value"],
+            )
+
+            formatted_channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                list(formatted_channels[0]["routines"][0].keys()),
+                ["key", "name", "instruction", "active", "timezone", "webhook", "limitPolicy", "missedPolicy"],
+            )
+            self.assertEqual(
+                formatted_channels[0]["routines"][0]["webhook"],
+                {"eventType": "deploy", "filters": []},
+            )
+
+            invalid_routines: list[tuple[dict[str, Any], str]] = [
+                (
+                    {
+                        "key": "bad-both",
+                        "name": "Both",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "schedule": {"kind": "daily", "time": "09:00"},
+                        "webhook": {"eventType": "deploy", "filters": []},
+                    },
+                    "cannot set both 'schedule' and 'webhook'",
+                ),
+                (
+                    {
+                        "key": "bad-neither",
+                        "name": "Neither",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                    },
+                    "expected either 'schedule' or 'webhook'",
+                ),
+                (
+                    {
+                        "key": "bad-extra-key",
+                        "name": "Extra",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": "deploy", "url": "https://example.com"},
+                    },
+                    "unexpected key 'url'",
+                ),
+                (
+                    {
+                        "key": "bad-secret-key",
+                        "name": "Secret",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"secret": "whsec_leak"},
+                    },
+                    "unexpected key 'secret'",
+                ),
+                (
+                    {
+                        "key": "bad-event-type",
+                        "name": "Empty Event",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": "   ", "filters": []},
+                    },
+                    "eventType",
+                ),
+                (
+                    {
+                        "key": "bad-pointer",
+                        "name": "Bad Pointer",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": None, "filters": [{"pointer": "no-slash", "value": "x"}]},
+                    },
+                    "JSON Pointer",
+                ),
+                (
+                    {
+                        "key": "bad-tilde",
+                        "name": "Bad Tilde",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": None, "filters": [{"pointer": "/a~2b", "value": "x"}]},
+                    },
+                    "JSON Pointer",
+                ),
+                (
+                    {
+                        "key": "bad-value",
+                        "name": "Bad Value",
+                        "instruction": "x",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": None, "filters": [{"pointer": "/a", "value": ["not-scalar"]}]},
+                    },
+                    "JSON scalar",
+                ),
+                (
+                    {
+                        "key": "bad-inactive",
+                        "name": "Inactive Webhook",
+                        "instruction": "x",
+                        "active": False,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": None, "filters": []},
+                    },
+                    "inactive routines",
+                ),
+            ]
+            for bad_routine, expected_msg in invalid_routines:
+                bad_meta = copy.deepcopy(formatted_meta)
+                bad_meta["routines"] = [bad_routine]
+                raw = json.dumps(bad_meta, indent=2) + "\n"
+                meta_path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(PlanError, msg=f"accepted {bad_routine!r}") as ctx:
+                    format_openbot(config_dir=cfg_dir)
+                self.assertIn(expected_msg, "\n".join(ctx.exception.errors))
+                self.assertEqual(meta_path.read_text(encoding="utf-8"), raw)
+
+            too_many_meta = copy.deepcopy(formatted_meta)
+            too_many_meta["routines"] = [
+                {
+                    "key": f"wh-{idx}",
+                    "name": f"Hook {idx}",
+                    "instruction": "x",
+                    "active": True,
+                    "timezone": "UTC",
+                    "webhook": {"eventType": None, "filters": []},
+                }
+                for idx in range(64)
+            ]
+            meta_path.write_text(json.dumps(too_many_meta, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(PlanError) as limit_ctx:
+                format_openbot(config_dir=cfg_dir)
+            self.assertIn("exceeds maximum of 64 webhook routes", "\n".join(limit_ctx.exception.errors))

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .bindings import load_binding_state
+from .bindings import load_binding_cache
 from .constants import (
     AGENT_MEMORY_APPS,
     MAX_CHANNELS,
@@ -22,10 +22,12 @@ from .domain import (
     Plan,
     ResourceBinding,
     ResourceMatch,
+    WebhookRoutineBinding,
     agent_memory_app_server_id,
     agent_memory_source_record_for_db,
     build_agent_memory_app_mcp_record,
     desired_agent_memory_source,
+    is_webhook_routine,
 )
 from .errors import PlanError, raise_if_errors
 from .local_state import (
@@ -355,6 +357,204 @@ def _current_snapshot_bindings(
     )
 
 
+def _resolve_webhook_routine_matches(
+    owner_kind: str,
+    desired_owners: Sequence[dict[str, Any]],
+    owner_match_by_key: dict[str, str],
+    db_routines_by_owner: dict[str, list[dict[str, Any]]],
+    db_webhook_routes: dict[str, str],
+    existing_webhook_bindings: Sequence[WebhookRoutineBinding],
+    errors: list[str],
+) -> tuple[dict[str, str], tuple[WebhookRoutineBinding, ...], tuple[WebhookRoutineBinding, ...]]:
+    binding_by_key = {
+        b.key: b
+        for b in existing_webhook_bindings
+        if b.owner_kind == owner_kind
+    }
+    matched_routine_ids: dict[str, str] = {}
+    projection_bindings: list[WebhookRoutineBinding] = []
+    plan_bindings: list[WebhookRoutineBinding] = []
+    claimed_remote_ids: dict[str, str] = {}
+
+    for owner in sorted(desired_owners, key=lambda item: str(item["key"])):
+        owner_key = str(owner["key"])
+        owner_id = owner_match_by_key.get(owner_key)
+        if owner_id is None:
+            continue
+        desired_webhooks = sorted(
+            (
+                (str(r["key"]), unicodedata.normalize("NFC", str(r.get("name", ""))))
+                for r in owner.get("routines", [])
+                if is_webhook_routine(r)
+            ),
+            key=lambda item: item[0],
+        )
+        if not desired_webhooks:
+            continue
+        current_owner_routines = db_routines_by_owner.get(owner_id, [])
+        current_webhooks = {
+            str(r["key"]): unicodedata.normalize("NFC", str(r.get("name", "")))
+            for r in current_owner_routines
+            if is_webhook_routine(r)
+        }
+        current_schedules = {
+            str(r["key"])
+            for r in current_owner_routines
+            if not is_webhook_routine(r)
+        }
+
+        remaining: list[tuple[str, str]] = []
+        for local_key, desired_name in desired_webhooks:
+            binding = binding_by_key.get(local_key)
+            if binding is not None and binding.routine_id in current_webhooks:
+                prev_key = claimed_remote_ids.get(binding.routine_id)
+                if prev_key is not None:
+                    errors.append(
+                        f"{owner_kind} webhook routine: existing id {binding.routine_id!r} "
+                        f"matched both {prev_key!r} and {local_key!r}"
+                    )
+                    continue
+                claimed_remote_ids[binding.routine_id] = local_key
+                matched_routine_ids[local_key] = binding.routine_id
+                route_id = db_webhook_routes.get(binding.routine_id, binding.route_id)
+                projection_bindings.append(
+                    WebhookRoutineBinding(
+                        owner_kind=owner_kind,
+                        key=local_key,
+                        owner_id=owner_id,
+                        routine_id=binding.routine_id,
+                        route_id=route_id,
+                        last_known_name=current_webhooks[binding.routine_id],
+                    )
+                )
+                if route_id:
+                    plan_bindings.append(
+                        WebhookRoutineBinding(
+                            owner_kind=owner_kind,
+                            key=local_key,
+                            owner_id=owner_id,
+                            routine_id=binding.routine_id,
+                            route_id=route_id,
+                            last_known_name=desired_name,
+                        )
+                    )
+            else:
+                remaining.append((local_key, desired_name))
+
+        remaining_for_name: list[tuple[str, str]] = []
+        for local_key, desired_name in remaining:
+            if local_key in current_webhooks and local_key not in claimed_remote_ids:
+                claimed_remote_ids[local_key] = local_key
+                matched_routine_ids[local_key] = local_key
+                route_id = db_webhook_routes.get(local_key, "")
+                projection_bindings.append(
+                    WebhookRoutineBinding(
+                        owner_kind=owner_kind,
+                        key=local_key,
+                        owner_id=owner_id,
+                        routine_id=local_key,
+                        route_id=route_id,
+                        last_known_name=current_webhooks[local_key],
+                    )
+                )
+                if route_id:
+                    plan_bindings.append(
+                        WebhookRoutineBinding(
+                            owner_kind=owner_kind,
+                            key=local_key,
+                            owner_id=owner_id,
+                            routine_id=local_key,
+                            route_id=route_id,
+                            last_known_name=desired_name,
+                        )
+                    )
+            elif local_key in current_schedules and local_key not in claimed_remote_ids:
+                claimed_remote_ids[local_key] = local_key
+                matched_routine_ids[local_key] = local_key
+            else:
+                remaining_for_name.append((local_key, desired_name))
+
+        unclaimed_by_name: dict[str, list[str]] = {}
+        unclaimed_by_folded: dict[str, list[tuple[str, str]]] = {}
+        for rid, cur_name in sorted(current_webhooks.items()):
+            if rid in claimed_remote_ids or not cur_name:
+                continue
+            unclaimed_by_name.setdefault(cur_name, []).append(rid)
+            unclaimed_by_folded.setdefault(cur_name.casefold(), []).append((rid, cur_name))
+
+        desired_folded_counts: dict[str, int] = {}
+        for _, desired_name in remaining_for_name:
+            if desired_name:
+                folded = desired_name.casefold()
+                desired_folded_counts[folded] = desired_folded_counts.get(folded, 0) + 1
+
+        for local_key, desired_name in remaining_for_name:
+            if not desired_name:
+                continue
+            folded_name = desired_name.casefold()
+            if desired_folded_counts.get(folded_name, 0) > 1:
+                if unclaimed_by_folded.get(folded_name):
+                    errors.append(
+                        f"{owner_kind} webhook routine {local_key!r}: desired name "
+                        f"{desired_name!r} is shared by multiple unbound webhook routines"
+                    )
+                continue
+            exact = [
+                rid
+                for rid in unclaimed_by_name.get(desired_name, [])
+                if rid not in claimed_remote_ids
+            ]
+            if len(exact) > 1:
+                errors.append(
+                    f"{owner_kind} webhook routine {local_key!r}: desired name "
+                    f"{desired_name!r} matches multiple existing OpenBot webhook routines"
+                )
+                continue
+            if exact:
+                rid = exact[0]
+                claimed_remote_ids[rid] = local_key
+                matched_routine_ids[local_key] = rid
+                route_id = db_webhook_routes.get(rid, "")
+                projection_bindings.append(
+                    WebhookRoutineBinding(
+                        owner_kind=owner_kind,
+                        key=local_key,
+                        owner_id=owner_id,
+                        routine_id=rid,
+                        route_id=route_id,
+                        last_known_name=current_webhooks[rid],
+                    )
+                )
+                if route_id:
+                    plan_bindings.append(
+                        WebhookRoutineBinding(
+                            owner_kind=owner_kind,
+                            key=local_key,
+                            owner_id=owner_id,
+                            routine_id=rid,
+                            route_id=route_id,
+                            last_known_name=desired_name,
+                        )
+                    )
+                continue
+            folded_matches = [
+                (rid, nm)
+                for rid, nm in unclaimed_by_folded.get(folded_name, [])
+                if rid not in claimed_remote_ids
+            ]
+            if folded_matches:
+                errors.append(
+                    f"{owner_kind} webhook routine {local_key!r}: desired name "
+                    f"{desired_name!r} collides case-insensitively with existing {folded_matches[0][1]!r}"
+                )
+
+    return (
+        matched_routine_ids,
+        tuple(sorted(projection_bindings, key=lambda item: (item.owner_kind, item.key))),
+        tuple(sorted(plan_bindings, key=lambda item: (item.owner_kind, item.key))),
+    )
+
+
 def plan_openbot(
     *,
     config_dir: Path,
@@ -362,6 +562,7 @@ def plan_openbot(
     vault_key: str | None = None,
     bindings_override: Sequence[ResourceBinding] | None = None,
     managed_skills_override: dict[str, Sequence[str]] | None = None,
+    webhook_routine_bindings_override: Sequence[WebhookRoutineBinding] | None = None,
 ) -> Plan:
     resolved_config = config_dir.resolve()
     resolved_data_dir = openbot_data_dir.expanduser().resolve()
@@ -376,11 +577,15 @@ def plan_openbot(
             if managed_skills_override is not None
             else {}
         )
+        webhook_routine_bindings = tuple(webhook_routine_bindings_override or ())
     else:
-        bindings, prev_managed_skills = load_binding_state(
+        cache = load_binding_cache(
             resolved_config,
             resolved_data_dir,
         )
+        bindings = cache.bindings
+        prev_managed_skills = cache.managed_skills
+        webhook_routine_bindings = cache.webhook_routines
     storage = SafeStorageResolver(vault_key, data_dir=resolved_data_dir)
     db = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     files = read_files_snapshot(resolved_data_dir, storage)
@@ -393,6 +598,7 @@ def plan_openbot(
         bindings=bindings,
         openbot_dir=resolved_data_dir,
         prev_managed_skills=prev_managed_skills,
+        webhook_routine_bindings=webhook_routine_bindings,
         ignore_matcher=ignore_matcher,
     )
 
@@ -405,6 +611,7 @@ def build_plan(
     bindings: Sequence[ResourceBinding],
     openbot_dir: Path,
     prev_managed_skills: dict[str, tuple[str, ...]] | None = None,
+    webhook_routine_bindings: Sequence[WebhookRoutineBinding] = (),
     ignore_matcher: SkillIgnoreMatcher | None = None,
 ) -> Plan:
     desired_channel_keys = {str(c["key"]) for c in desired.channels}
@@ -461,6 +668,48 @@ def build_plan(
         *workflow_matches,
     )
 
+    agent_match_by_key = {m.key: m.remote_id for m in agent_matches}
+    channel_match_by_key = {m.key: m.remote_id for m in channel_matches}
+    mcp_match_by_key = {m.key: m.remote_id for m in mcp_matches}
+    workflow_match_by_key = {m.key: m.remote_id for m in workflow_matches}
+
+    webhook_match_errors: list[str] = []
+    agent_webhook_routine_ids, agent_proj_webhooks, agent_plan_webhooks = (
+        _resolve_webhook_routine_matches(
+            "agent",
+            desired.agents,
+            agent_match_by_key,
+            db.agent_routines,
+            db.agent_webhook_routes,
+            webhook_routine_bindings,
+            webhook_match_errors,
+        )
+    )
+    channel_webhook_routine_ids, channel_proj_webhooks, channel_plan_webhooks = (
+        _resolve_webhook_routine_matches(
+            "channel",
+            desired.channels,
+            channel_match_by_key,
+            db.channel_routines,
+            db.channel_webhook_routes,
+            webhook_routine_bindings,
+            webhook_match_errors,
+        )
+    )
+    raise_if_errors(webhook_match_errors, error_cls=PlanError)
+    projection_webhook_bindings = tuple(
+        sorted(
+            (*agent_proj_webhooks, *channel_proj_webhooks),
+            key=lambda item: (item.owner_kind, item.key),
+        )
+    )
+    plan_webhook_bindings = tuple(
+        sorted(
+            (*agent_plan_webhooks, *channel_plan_webhooks),
+            key=lambda item: (item.owner_kind, item.key),
+        )
+    )
+
     projection_bindings = _current_snapshot_bindings(
         all_matches,
         agent_items,
@@ -470,15 +719,11 @@ def build_plan(
         db,
         files,
         projection_bindings,
+        existing_webhook_bindings=projection_webhook_bindings,
         include_empty_channel_ids=preserved_empty_channel_ids,
         include_workspace_skills=False,
         error_cls=PlanError,
     )
-
-    agent_match_by_key = {m.key: m.remote_id for m in agent_matches}
-    channel_match_by_key = {m.key: m.remote_id for m in channel_matches}
-    mcp_match_by_key = {m.key: m.remote_id for m in mcp_matches}
-    workflow_match_by_key = {m.key: m.remote_id for m in workflow_matches}
 
     current_agents_by_id: dict[str, dict[str, Any]] = {}
     for (aid, _), projected in zip(agent_items, current_snap.agents, strict=True):
@@ -1039,4 +1284,7 @@ def build_plan(
         mcp_ids=tuple(sorted(mcp_match_by_key.items())),
         workflow_ids=tuple(sorted(workflow_match_by_key.items())),
         managed_skills=tuple(sorted(desired_managed_by_agent.items())),
+        webhook_routine_bindings=plan_webhook_bindings,
+        agent_webhook_routine_ids=tuple(sorted(agent_webhook_routine_ids.items())),
+        channel_webhook_routine_ids=tuple(sorted(channel_webhook_routine_ids.items())),
     )

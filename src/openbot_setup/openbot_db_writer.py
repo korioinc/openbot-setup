@@ -7,6 +7,7 @@ import sys
 import time
 import unicodedata
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,20 +19,25 @@ from .constants import (
     RESERVED_AGENT_IDS,
     RUN_MARKER_FILENAME,
     RUN_MARKER_STALE_SECONDS,
+    WEBHOOK_MAX_ROUTES,
 )
 from .context import default_agents_root
 from .domain import (
     DesiredState,
     Plan,
+    WebhookRoutineBinding,
     active_agent_runtime_override,
     agent_memory_source_record_for_db,
     build_agent_memory_app_mcp_record,
+    canonical_webhook_config,
     desired_agent_memory_source,
+    generate_webhook_secret,
     is_managed_routine,
     is_one_time_schedule,
     is_reserved_agent_memory_app_server_id,
     is_valid_channel_assignment_limit,
     is_valid_channel_parallel_limit,
+    is_webhook_routine,
     normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -39,6 +45,7 @@ from .domain import (
 )
 from .errors import ApplyError
 from .filesystem import apply_ownership, ensure_directory, is_regular_file, read_json_file
+from .safe_storage import SafeStorageResolver
 
 
 def _utc_now_iso() -> str:
@@ -375,12 +382,76 @@ def _record_agent_roster_event(
     return sequence
 
 
+def _revoke_routine_webhooks(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    owner_kind: str,
+    routine_ids: Sequence[str],
+    now_iso: str,
+    *,
+    forget: bool,
+) -> None:
+    webhook_table = (
+        "projection_routine_webhooks"
+        if owner_kind == "agent"
+        else "projection_channel_routine_webhooks"
+    )
+    if webhook_table not in tables or not routine_ids:
+        return
+    for routine_id in routine_ids:
+        if "projection_webhook_route_revocations" in tables:
+            conn.execute(
+                f"""
+                INSERT OR IGNORE INTO projection_webhook_route_revocations (route_id, created_at)
+                SELECT route_id, ? FROM {webhook_table} WHERE routine_id = ?
+                """,
+                (now_iso, routine_id),
+            )
+        conn.execute(f"DELETE FROM {webhook_table} WHERE routine_id = ?", (routine_id,))
+        if forget and "projection_webhook_receipts" in tables:
+            conn.execute(
+                "DELETE FROM projection_webhook_receipts WHERE owner_kind = ? AND routine_id = ?",
+                (owner_kind, routine_id),
+            )
+
+
+def _count_total_webhook_routes(conn: sqlite3.Connection, tables: set[str]) -> int:
+    total = 0
+    for table in (
+        "projection_routine_webhooks",
+        "projection_channel_routine_webhooks",
+        "workflow_trigger_webhooks",
+    ):
+        if table in tables:
+            row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            if row is not None:
+                total += int(row[0])
+    return total
+
+
 def _delete_removed_agents(
     conn: sqlite3.Connection,
     tables: set[str],
     removed_ids: list[str],
+    now_iso: str,
 ) -> None:
     for agent_id in removed_ids:
+        if "projection_agent_routines" in tables:
+            owned_routine_ids = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT routine_id FROM projection_agent_routines WHERE agent_id = ?",
+                    (agent_id,),
+                ).fetchall()
+            ]
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "agent",
+                owned_routine_ids,
+                now_iso,
+                forget=True,
+            )
         for table, column in (
             ("projection_agents", "agent_id"),
             ("projection_agent_memories", "agent_id"),
@@ -403,6 +474,87 @@ def _delete_removed_agents(
             conn.execute("DELETE FROM routine_flow_steps WHERE agent_id = ?", (agent_id,))
 
 
+def _allocate_new_routine_id(used_ids: set[str]) -> str:
+    candidate = str(uuid.uuid4())
+    while candidate in used_ids:
+        candidate = str(uuid.uuid4())
+    return candidate
+
+
+def _upsert_webhook_row(
+    conn: sqlite3.Connection,
+    webhook_table: str,
+    webhook_cols: set[str],
+    owner_kind: str,
+    routine_key: str,
+    routine_id: str,
+    webhook_cfg: dict[str, Any],
+    existing_webhook: tuple[str, str, str | None] | None,
+    sequence: int,
+    created_at: str,
+    now_iso: str,
+    storage: SafeStorageResolver | None,
+) -> tuple[str, bool]:
+    event_type = webhook_cfg.get("eventType")
+    filters_json = json.dumps(webhook_cfg.get("filters", []), ensure_ascii=False)
+    if existing_webhook is not None:
+        route_id = existing_webhook[0]
+        set_parts = ["event_type = ?", "filters_json = ?", "updated_at = ?"]
+        vals: list[Any] = [event_type, filters_json, now_iso]
+        if "last_event_sequence" in webhook_cols:
+            set_parts.append("last_event_sequence = ?")
+            vals.append(sequence)
+        vals.append(routine_id)
+        conn.execute(
+            f"UPDATE {webhook_table} SET {', '.join(set_parts)} WHERE routine_id = ?",
+            vals,
+        )
+        return route_id, False
+
+    if storage is None:
+        raise ApplyError(
+            f"{owner_kind} webhook routine {routine_key!r}: "
+            "vault storage resolver is required to create webhook routines"
+        )
+    route_id = str(uuid.uuid4())
+    secret = generate_webhook_secret()
+    secret_ciphertext = storage.encrypt_base64(
+        secret,
+        f"{owner_kind} webhook routine {routine_key}",
+    )
+    cols = [
+        "routine_id",
+        "route_id",
+        "event_type",
+        "filters_json",
+        "secret_ciphertext",
+        "url",
+        "created_at",
+        "updated_at",
+    ]
+    vals = [
+        routine_id,
+        route_id,
+        event_type,
+        filters_json,
+        secret_ciphertext,
+        None,
+        created_at,
+        now_iso,
+    ]
+    if "last_event_sequence" in webhook_cols:
+        cols.append("last_event_sequence")
+        vals.append(sequence)
+    conn.execute(
+        f"""
+        INSERT INTO {webhook_table} ({", ".join(cols)})
+        VALUES ({_placeholders(len(cols))})
+        """,
+        vals,
+    )
+    return route_id, True
+
+
 def _sync_agent_routines(
     conn: sqlite3.Connection,
     tables: set[str],
@@ -410,41 +562,81 @@ def _sync_agent_routines(
     agent_ids: dict[str, str],
     sequence: int,
     now_iso: str,
-) -> set[str]:
+    *,
+    planned_webhook_routine_ids: dict[str, str] | None = None,
+    cached_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
+    storage: SafeStorageResolver | None = None,
+) -> tuple[set[str], dict[str, str], list[WebhookRoutineBinding], int]:
     if "projection_agent_routines" not in tables:
-        return set()
+        return set(), {}, [], 0
     existing_routines = {
         str(row[0]): (str(row[1]), bool(row[2]))
         for row in conn.execute(
             "SELECT routine_id, agent_id, active FROM projection_agent_routines"
         ).fetchall()
     }
-    if "projection_routine_triggers" not in tables:
-        return set(existing_routines)
+    has_trigger_table = "projection_routine_triggers" in tables
+    has_webhook_table = "projection_routine_webhooks" in tables
+    any_desired_webhook = any(
+        is_webhook_routine(r)
+        for desired_agent in desired_agents
+        for r in desired_agent.get("routines", [])
+    )
+    any_desired_schedule = any(
+        not is_webhook_routine(r)
+        for desired_agent in desired_agents
+        for r in desired_agent.get("routines", [])
+    )
+    if any_desired_webhook and not has_webhook_table:
+        raise ApplyError("OpenBot database is missing projection_routine_webhooks table")
+    if not has_trigger_table and not has_webhook_table:
+        return set(existing_routines), {}, [], 0
+    if any_desired_schedule and not has_trigger_table:
+        raise ApplyError("OpenBot database is missing projection_routine_triggers table")
+
     routine_cols = _table_columns(conn, "projection_agent_routines")
-    trigger_cols = _table_columns(conn, "projection_routine_triggers")
+    trigger_cols = _table_columns(conn, "projection_routine_triggers") if has_trigger_table else set()
+    webhook_cols = _table_columns(conn, "projection_routine_webhooks") if has_webhook_table else set()
 
     existing_triggers: dict[str, tuple[str, str, dict[str, Any]]] = {}
-    for row in conn.execute(
-        "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_routine_triggers"
-    ).fetchall():
-        rid = str(row[0])
-        schedule = _decode_trigger_schedule(
-            row[3],
-            f"projection_routine_triggers[{rid}].schedule_json",
-        )
-        existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+    if has_trigger_table:
+        for row in conn.execute(
+            "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_routine_triggers"
+        ).fetchall():
+            rid = str(row[0])
+            schedule = _decode_trigger_schedule(
+                row[3],
+                f"projection_routine_triggers[{rid}].schedule_json",
+            )
+            existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+
+    existing_webhooks: dict[str, tuple[str, str, str | None]] = {}
+    if has_webhook_table:
+        for row in conn.execute(
+            "SELECT routine_id, route_id, secret_ciphertext, url FROM projection_routine_webhooks"
+        ).fetchall():
+            existing_webhooks[str(row[0])] = (
+                str(row[1]),
+                str(row[2]),
+                str(row[3]) if row[3] is not None else None,
+            )
 
     managed_existing_ids: set[str] = set()
     paused_recurring_owners: dict[str, str] = {}
+    paused_webhook_owners: dict[str, str] = {}
     hard_unmanaged_ids: set[str] = set()
     for rid, (owner_agent_id, is_active) in existing_routines.items():
+        if owner_agent_id in RESERVED_AGENT_IDS:
+            hard_unmanaged_ids.add(rid)
+            continue
+        if rid in existing_webhooks:
+            if is_active:
+                managed_existing_ids.add(rid)
+            else:
+                paused_webhook_owners[rid] = owner_agent_id
+            continue
         trigger = existing_triggers.get(rid)
-        if (
-            owner_agent_id in RESERVED_AGENT_IDS
-            or trigger is None
-            or is_one_time_schedule(trigger[2])
-        ):
+        if trigger is None or is_one_time_schedule(trigger[2]):
             hard_unmanaged_ids.add(rid)
         elif is_managed_routine(trigger[2], is_active):
             managed_existing_ids.add(rid)
@@ -456,20 +648,86 @@ def _sync_agent_routines(
         for row in conn.execute("SELECT routine_id, created_at FROM projection_agent_routines").fetchall():
             existing_created[str(row[0])] = str(row[1])
 
-    desired_pairs: list[tuple[str, dict[str, Any]]] = []
+    planned_webhooks = planned_webhook_routine_ids or {}
+    cached_by_key = {
+        b.key: b for b in cached_webhook_bindings if b.owner_kind == "agent"
+    }
+    all_used_ids = set(existing_routines)
+
+    desired_entries: list[tuple[str, str, str, dict[str, Any]]] = []
     desired_ids: set[str] = set()
+    resolved_routine_ids: dict[str, str] = {}
     reclaimed_paused_ids: set[str] = set()
     for desired_agent in desired_agents:
         agent_id = agent_ids[str(desired_agent["key"])]
         for r in sorted(desired_agent.get("routines", []), key=lambda item: str(item["key"])):
-            routine_id = str(r["key"])
+            routine_key = str(r["key"])
+            if not bool(r.get("active", True)):
+                raise ApplyError(
+                    f"agent routine {routine_key!r}: inactive routines are not managed by openbot-setup"
+                )
+            if is_webhook_routine(r):
+                if routine_key in planned_webhooks:
+                    routine_id = planned_webhooks[routine_key]
+                else:
+                    cached_binding = cached_by_key.get(routine_key)
+                    if (
+                        cached_binding is not None
+                        and cached_binding.routine_id in paused_webhook_owners
+                        and paused_webhook_owners[cached_binding.routine_id] == agent_id
+                        and cached_binding.routine_id not in desired_ids
+                    ):
+                        routine_id = cached_binding.routine_id
+                    elif routine_key in paused_webhook_owners:
+                        if paused_webhook_owners[routine_key] != agent_id:
+                            raise ApplyError(
+                                f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                            )
+                        routine_id = routine_key
+                    elif routine_key in hard_unmanaged_ids:
+                        raise ApplyError(
+                            f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                        )
+                    elif routine_key in paused_recurring_owners:
+                        if paused_recurring_owners[routine_key] != agent_id:
+                            raise ApplyError(
+                                f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                            )
+                        routine_id = routine_key
+                    else:
+                        routine_id = _allocate_new_routine_id(all_used_ids | desired_ids)
+                if routine_id in hard_unmanaged_ids:
+                    raise ApplyError(
+                        f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                    )
+                paused_wh_owner = paused_webhook_owners.get(routine_id)
+                if paused_wh_owner is not None:
+                    if paused_wh_owner != agent_id:
+                        raise ApplyError(
+                            f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                        )
+                    reclaimed_paused_ids.add(routine_id)
+                paused_rec_owner = paused_recurring_owners.get(routine_id)
+                if paused_rec_owner is not None:
+                    if paused_rec_owner != agent_id:
+                        raise ApplyError(
+                            f"agent routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                        )
+                    reclaimed_paused_ids.add(routine_id)
+                if routine_id in desired_ids:
+                    raise ApplyError(
+                        f"agent routine {routine_key!r}: duplicate target routine id {routine_id!r}"
+                    )
+                desired_ids.add(routine_id)
+                all_used_ids.add(routine_id)
+                resolved_routine_ids[routine_key] = routine_id
+                desired_entries.append((agent_id, routine_key, routine_id, r))
+                continue
+
+            routine_id = routine_key
             if is_one_time_schedule(r.get("schedule")):
                 raise ApplyError(
                     f"agent routine {routine_id!r}: one-time routines are not managed by openbot-setup"
-                )
-            if not bool(r.get("active", True)):
-                raise ApplyError(
-                    f"agent routine {routine_id!r}: inactive routines are not managed by openbot-setup"
                 )
             if routine_id in hard_unmanaged_ids:
                 raise ApplyError(
@@ -482,14 +740,36 @@ def _sync_agent_routines(
                         f"agent routine {routine_id!r} collides with an unmanaged OpenBot routine"
                     )
                 reclaimed_paused_ids.add(routine_id)
+            paused_wh_owner = paused_webhook_owners.get(routine_id)
+            if paused_wh_owner is not None:
+                if paused_wh_owner != agent_id:
+                    raise ApplyError(
+                        f"agent routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                    )
+                reclaimed_paused_ids.add(routine_id)
+            if routine_id in desired_ids:
+                raise ApplyError(
+                    f"agent routine {routine_key!r}: duplicate target routine id {routine_id!r}"
+                )
             desired_ids.add(routine_id)
-            desired_pairs.append((agent_id, r))
+            resolved_routine_ids[routine_key] = routine_id
+            desired_entries.append((agent_id, routine_key, routine_id, r))
 
     for stale_id in sorted(managed_existing_ids - desired_ids):
+        if stale_id in existing_webhooks:
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "agent",
+                [stale_id],
+                now_iso,
+                forget=True,
+            )
         conn.execute("DELETE FROM projection_agent_routines WHERE routine_id = ?", (stale_id,))
 
-    for agent_id, r in desired_pairs:
-        routine_id = str(r["key"])
+    applied_webhook_bindings: list[WebhookRoutineBinding] = []
+    created_webhooks = 0
+    for agent_id, routine_key, routine_id, r in desired_entries:
         created_at = existing_created.get(routine_id, now_iso)
         cols = [
             "routine_id",
@@ -531,6 +811,49 @@ def _sync_agent_routines(
             vals,
         )
 
+        if is_webhook_routine(r):
+            if has_trigger_table and routine_id in existing_triggers:
+                conn.execute(
+                    "DELETE FROM projection_routine_triggers WHERE routine_id = ?",
+                    (routine_id,),
+                )
+            route_id, created = _upsert_webhook_row(
+                conn,
+                "projection_routine_webhooks",
+                webhook_cols,
+                "agent",
+                routine_key,
+                routine_id,
+                canonical_webhook_config(r["webhook"]),
+                existing_webhooks.get(routine_id),
+                sequence,
+                created_at,
+                now_iso,
+                storage,
+            )
+            if created:
+                created_webhooks += 1
+            applied_webhook_bindings.append(
+                WebhookRoutineBinding(
+                    owner_kind="agent",
+                    key=routine_key,
+                    owner_id=agent_id,
+                    routine_id=routine_id,
+                    route_id=route_id,
+                    last_known_name=unicodedata.normalize("NFC", str(r.get("name", ""))),
+                )
+            )
+            continue
+
+        if routine_id in existing_webhooks:
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "agent",
+                [routine_id],
+                now_iso,
+                forget=False,
+            )
         existing_trigger = existing_triggers.get(routine_id)
         if existing_trigger is not None:
             trigger_id, next_run_at = existing_trigger[0], existing_trigger[1]
@@ -563,17 +886,37 @@ def _sync_agent_routines(
             t_vals,
         )
 
-    return hard_unmanaged_ids | (set(paused_recurring_owners) - reclaimed_paused_ids)
+    preserved_unmanaged = hard_unmanaged_ids | (
+        (set(paused_recurring_owners) | set(paused_webhook_owners)) - reclaimed_paused_ids
+    )
+    return preserved_unmanaged, resolved_routine_ids, applied_webhook_bindings, created_webhooks
 
 
 def _delete_removed_channels(
     conn: sqlite3.Connection,
     tables: set[str],
     removed_ids: list[str],
+    now_iso: str,
 ) -> None:
     if "projection_channels" not in tables:
         return
     for channel_id in removed_ids:
+        if "projection_channel_routines" in tables:
+            owned_routine_ids = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT routine_id FROM projection_channel_routines WHERE channel_id = ?",
+                    (channel_id,),
+                ).fetchall()
+            ]
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "channel",
+                owned_routine_ids,
+                now_iso,
+                forget=True,
+            )
         for table in (
             "projection_channel_assignments",
             "projection_channel_tasks",
@@ -597,16 +940,20 @@ def _sync_channels_and_routines(
     channel_ids: dict[str, str],
     sequence: int,
     now_iso: str,
-) -> None:
+    *,
+    planned_webhook_routine_ids: dict[str, str] | None = None,
+    cached_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
+    storage: SafeStorageResolver | None = None,
+) -> tuple[list[WebhookRoutineBinding], int]:
     if "projection_channels" not in tables:
-        return
+        return [], 0
     existing_channels = {
         str(row[0]): json.loads(str(row[1]))
         for row in conn.execute("SELECT channel_id, channel_json FROM projection_channels").fetchall()
     }
     kept_channel_ids = set(channel_ids.values())
     removed_channel_ids = [cid for cid in existing_channels if cid not in kept_channel_ids]
-    _delete_removed_channels(conn, tables, removed_channel_ids)
+    _delete_removed_channels(conn, tables, removed_channel_ids, now_iso)
 
     for desired_channel in sorted(desired_channels, key=lambda c: str(c["key"])):
         channel_id = channel_ids[str(desired_channel["key"])]
@@ -647,14 +994,43 @@ def _sync_channels_and_routines(
                 ),
             )
 
-    if (
-        "projection_channel_routines" not in tables
-        or "projection_channel_routine_triggers" not in tables
-    ):
-        return
+    if "projection_channel_routines" not in tables:
+        return [], 0
+
+    has_trigger_table = "projection_channel_routine_triggers" in tables
+    has_webhook_table = "projection_channel_routine_webhooks" in tables
+    any_desired_webhook = any(
+        is_webhook_routine(r)
+        for desired_channel in desired_channels
+        for r in desired_channel.get("routines", [])
+    )
+    any_desired_schedule = any(
+        not is_webhook_routine(r)
+        for desired_channel in desired_channels
+        for r in desired_channel.get("routines", [])
+    )
+    if any_desired_webhook and not has_webhook_table:
+        raise ApplyError(
+            "OpenBot database is missing projection_channel_routine_webhooks table"
+        )
+    if not has_trigger_table and not has_webhook_table:
+        return [], 0
+    if any_desired_schedule and not has_trigger_table:
+        raise ApplyError(
+            "OpenBot database is missing projection_channel_routine_triggers table"
+        )
 
     routine_cols = _table_columns(conn, "projection_channel_routines")
-    trigger_cols = _table_columns(conn, "projection_channel_routine_triggers")
+    trigger_cols = (
+        _table_columns(conn, "projection_channel_routine_triggers")
+        if has_trigger_table
+        else set()
+    )
+    webhook_cols = (
+        _table_columns(conn, "projection_channel_routine_webhooks")
+        if has_webhook_table
+        else set()
+    )
     existing_routines = {
         str(row[0]): (str(row[1]), bool(row[2]))
         for row in conn.execute(
@@ -662,20 +1038,39 @@ def _sync_channels_and_routines(
         ).fetchall()
     }
     existing_triggers: dict[str, tuple[str, str, dict[str, Any]]] = {}
-    for row in conn.execute(
-        "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_channel_routine_triggers"
-    ).fetchall():
-        rid = str(row[0])
-        schedule = _decode_trigger_schedule(
-            row[3],
-            f"projection_channel_routine_triggers[{rid}].schedule_json",
-        )
-        existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+    if has_trigger_table:
+        for row in conn.execute(
+            "SELECT routine_id, trigger_id, next_run_at, schedule_json FROM projection_channel_routine_triggers"
+        ).fetchall():
+            rid = str(row[0])
+            schedule = _decode_trigger_schedule(
+                row[3],
+                f"projection_channel_routine_triggers[{rid}].schedule_json",
+            )
+            existing_triggers[rid] = (str(row[1]), str(row[2]), schedule)
+
+    existing_webhooks: dict[str, tuple[str, str, str | None]] = {}
+    if has_webhook_table:
+        for row in conn.execute(
+            "SELECT routine_id, route_id, secret_ciphertext, url FROM projection_channel_routine_webhooks"
+        ).fetchall():
+            existing_webhooks[str(row[0])] = (
+                str(row[1]),
+                str(row[2]),
+                str(row[3]) if row[3] is not None else None,
+            )
 
     managed_existing_ids: set[str] = set()
     paused_recurring_owners: dict[str, str] = {}
+    paused_webhook_owners: dict[str, str] = {}
     hard_unmanaged_ids: set[str] = set()
     for rid, (owner_channel_id, is_active) in existing_routines.items():
+        if rid in existing_webhooks:
+            if is_active:
+                managed_existing_ids.add(rid)
+            else:
+                paused_webhook_owners[rid] = owner_channel_id
+            continue
         trigger = existing_triggers.get(rid)
         if trigger is None or is_one_time_schedule(trigger[2]):
             hard_unmanaged_ids.add(rid)
@@ -689,19 +1084,79 @@ def _sync_channels_and_routines(
         for row in conn.execute("SELECT routine_id, created_at FROM projection_channel_routines").fetchall():
             existing_created[str(row[0])] = str(row[1])
 
-    desired_pairs: list[tuple[str, dict[str, Any]]] = []
+    planned_webhooks = planned_webhook_routine_ids or {}
+    cached_by_key = {
+        b.key: b for b in cached_webhook_bindings if b.owner_kind == "channel"
+    }
+    all_used_ids = set(existing_routines)
+
+    desired_entries: list[tuple[str, str, str, dict[str, Any]]] = []
     desired_ids: set[str] = set()
     for desired_channel in sorted(desired_channels, key=lambda c: str(c["key"])):
         channel_id = channel_ids[str(desired_channel["key"])]
         for r in sorted(desired_channel.get("routines", []), key=lambda item: str(item["key"])):
-            routine_id = str(r["key"])
+            routine_key = str(r["key"])
+            if not bool(r.get("active", True)):
+                raise ApplyError(
+                    f"channel routine {routine_key!r}: inactive routines are not managed by openbot-setup"
+                )
+            if is_webhook_routine(r):
+                if routine_key in planned_webhooks:
+                    routine_id = planned_webhooks[routine_key]
+                else:
+                    cached_binding = cached_by_key.get(routine_key)
+                    if (
+                        cached_binding is not None
+                        and cached_binding.routine_id in paused_webhook_owners
+                        and paused_webhook_owners[cached_binding.routine_id] == channel_id
+                        and cached_binding.routine_id not in desired_ids
+                    ):
+                        routine_id = cached_binding.routine_id
+                    elif routine_key in paused_webhook_owners:
+                        if paused_webhook_owners[routine_key] != channel_id:
+                            raise ApplyError(
+                                f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                            )
+                        routine_id = routine_key
+                    elif routine_key in hard_unmanaged_ids:
+                        raise ApplyError(
+                            f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                        )
+                    elif routine_key in paused_recurring_owners:
+                        if paused_recurring_owners[routine_key] != channel_id:
+                            raise ApplyError(
+                                f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                            )
+                        routine_id = routine_key
+                    else:
+                        routine_id = _allocate_new_routine_id(all_used_ids | desired_ids)
+                if routine_id in hard_unmanaged_ids:
+                    raise ApplyError(
+                        f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                    )
+                paused_wh_owner = paused_webhook_owners.get(routine_id)
+                if paused_wh_owner is not None and paused_wh_owner != channel_id:
+                    raise ApplyError(
+                        f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                    )
+                paused_rec_owner = paused_recurring_owners.get(routine_id)
+                if paused_rec_owner is not None and paused_rec_owner != channel_id:
+                    raise ApplyError(
+                        f"channel routine {routine_key!r} collides with an unmanaged OpenBot routine"
+                    )
+                if routine_id in desired_ids:
+                    raise ApplyError(
+                        f"channel routine {routine_key!r}: duplicate target routine id {routine_id!r}"
+                    )
+                desired_ids.add(routine_id)
+                all_used_ids.add(routine_id)
+                desired_entries.append((channel_id, routine_key, routine_id, r))
+                continue
+
+            routine_id = routine_key
             if is_one_time_schedule(r.get("schedule")):
                 raise ApplyError(
                     f"channel routine {routine_id!r}: one-time routines are not managed by openbot-setup"
-                )
-            if not bool(r.get("active", True)):
-                raise ApplyError(
-                    f"channel routine {routine_id!r}: inactive routines are not managed by openbot-setup"
                 )
             if routine_id in hard_unmanaged_ids:
                 raise ApplyError(
@@ -712,17 +1167,36 @@ def _sync_channels_and_routines(
                 raise ApplyError(
                     f"channel routine {routine_id!r} collides with an unmanaged OpenBot routine"
                 )
+            paused_wh_owner = paused_webhook_owners.get(routine_id)
+            if paused_wh_owner is not None and paused_wh_owner != channel_id:
+                raise ApplyError(
+                    f"channel routine {routine_id!r} collides with an unmanaged OpenBot routine"
+                )
+            if routine_id in desired_ids:
+                raise ApplyError(
+                    f"channel routine {routine_key!r}: duplicate target routine id {routine_id!r}"
+                )
             desired_ids.add(routine_id)
-            desired_pairs.append((channel_id, r))
+            desired_entries.append((channel_id, routine_key, routine_id, r))
 
     for stale_id in sorted(managed_existing_ids - desired_ids):
+        if stale_id in existing_webhooks:
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "channel",
+                [stale_id],
+                now_iso,
+                forget=True,
+            )
         conn.execute(
             "DELETE FROM projection_channel_routines WHERE routine_id = ?",
             (stale_id,),
         )
 
-    for channel_id, r in desired_pairs:
-        routine_id = str(r["key"])
+    applied_webhook_bindings: list[WebhookRoutineBinding] = []
+    created_webhooks = 0
+    for channel_id, routine_key, routine_id, r in desired_entries:
         created_at = existing_created.get(routine_id, now_iso)
         cols = [
             "routine_id",
@@ -762,6 +1236,49 @@ def _sync_channels_and_routines(
             vals,
         )
 
+        if is_webhook_routine(r):
+            if has_trigger_table and routine_id in existing_triggers:
+                conn.execute(
+                    "DELETE FROM projection_channel_routine_triggers WHERE routine_id = ?",
+                    (routine_id,),
+                )
+            route_id, created = _upsert_webhook_row(
+                conn,
+                "projection_channel_routine_webhooks",
+                webhook_cols,
+                "channel",
+                routine_key,
+                routine_id,
+                canonical_webhook_config(r["webhook"]),
+                existing_webhooks.get(routine_id),
+                sequence,
+                created_at,
+                now_iso,
+                storage,
+            )
+            if created:
+                created_webhooks += 1
+            applied_webhook_bindings.append(
+                WebhookRoutineBinding(
+                    owner_kind="channel",
+                    key=routine_key,
+                    owner_id=channel_id,
+                    routine_id=routine_id,
+                    route_id=route_id,
+                    last_known_name=unicodedata.normalize("NFC", str(r.get("name", ""))),
+                )
+            )
+            continue
+
+        if routine_id in existing_webhooks:
+            _revoke_routine_webhooks(
+                conn,
+                tables,
+                "channel",
+                [routine_id],
+                now_iso,
+                forget=False,
+            )
         existing_trigger = existing_triggers.get(routine_id)
         if existing_trigger is not None:
             trigger_id, next_run_at = existing_trigger[0], existing_trigger[1]
@@ -793,6 +1310,8 @@ def _sync_channels_and_routines(
             """,
             t_vals,
         )
+
+    return applied_webhook_bindings, created_webhooks
 
 
 def _sync_mcp_servers(
@@ -901,6 +1420,7 @@ def _sync_routine_flows(
     tables: set[str],
     settings: dict[str, Any],
     agent_ids: dict[str, str],
+    agent_routine_ids: dict[str, str],
     preserved_unmanaged_routine_ids: set[str],
     now_iso: str,
 ) -> None:
@@ -917,6 +1437,7 @@ def _sync_routine_flows(
             settings.get("routineFlows", []),
             key=lambda f: (str(f["routineKey"]), str(f["fromAgentKey"]), str(f["toAgentKey"])),
         ):
+            routine_key = str(flow["routineKey"])
             conn.execute(
                 """
                 INSERT INTO routine_flow_links (
@@ -925,7 +1446,7 @@ def _sync_routine_flows(
                 """,
                 (
                     str(uuid.uuid4()),
-                    str(flow["routineKey"]),
+                    agent_routine_ids.get(routine_key, routine_key),
                     agent_ids[str(flow["fromAgentKey"])],
                     agent_ids[str(flow["toAgentKey"])],
                     str(flow.get("instruction", "")),
@@ -958,6 +1479,11 @@ def _sync_routine_flows(
             if node_key.startswith("agent:"):
                 target_key = node_key[6:]
                 node_key = f"agent:{agent_ids.get(target_key, target_key)}"
+            elif node_key.startswith("routine:"):
+                target_routine_key = node_key[8:]
+                node_key = (
+                    f"routine:{agent_routine_ids.get(target_routine_key, target_routine_key)}"
+                )
             cols = ["canvas_agent_id", "node_key", "x", "y"]
             vals: list[Any] = [
                 agent_ids[str(pos["agentKey"])],
@@ -1149,7 +1675,15 @@ def apply_database_changes(
     *,
     agents_root: Path | None = None,
     owner: tuple[int, int] | None = None,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    storage: SafeStorageResolver | None = None,
+    cached_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
+) -> tuple[
+    dict[str, str],
+    dict[str, str],
+    dict[str, str],
+    dict[str, str],
+    tuple[WebhookRoutineBinding, ...],
+]:
     if not is_regular_file(db_path):
         raise ApplyError(f"OpenBot database not found or not a regular file: {db_path}")
 
@@ -1235,7 +1769,7 @@ def apply_database_changes(
             [*final_agents, *preserved_records],
             now_iso,
         )
-        _delete_removed_agents(conn, tables, removed_agent_ids)
+        _delete_removed_agents(conn, tables, removed_agent_ids, now_iso)
 
         agent_cols = _table_columns(conn, "projection_agents")
         for index, record in enumerate(final_agents):
@@ -1274,15 +1808,23 @@ def apply_database_changes(
                     (sort_order, reserved_id),
                 )
 
-        unmanaged_agent_routine_ids = _sync_agent_routines(
+        (
+            unmanaged_agent_routine_ids,
+            resolved_agent_routine_ids,
+            agent_webhook_bindings,
+            created_agent_webhooks,
+        ) = _sync_agent_routines(
             conn,
             tables,
             desired.agents,
             agent_ids,
             sequence,
             now_iso,
+            planned_webhook_routine_ids=dict(plan.agent_webhook_routine_ids),
+            cached_webhook_bindings=cached_webhook_bindings,
+            storage=storage,
         )
-        _sync_channels_and_routines(
+        channel_webhook_bindings, created_channel_webhooks = _sync_channels_and_routines(
             conn,
             tables,
             desired.channels,
@@ -1290,6 +1832,22 @@ def apply_database_changes(
             channel_ids,
             sequence,
             now_iso,
+            planned_webhook_routine_ids=dict(plan.channel_webhook_routine_ids),
+            cached_webhook_bindings=cached_webhook_bindings,
+            storage=storage,
+        )
+        if created_agent_webhooks + created_channel_webhooks > 0:
+            total_webhook_routes = _count_total_webhook_routes(conn, tables)
+            if total_webhook_routes > WEBHOOK_MAX_ROUTES:
+                raise ApplyError(
+                    f"webhook routes exceed OpenBot maximum of {WEBHOOK_MAX_ROUTES} "
+                    f"({total_webhook_routes} total)"
+                )
+        applied_webhook_bindings = tuple(
+            sorted(
+                (*agent_webhook_bindings, *channel_webhook_bindings),
+                key=lambda item: (item.owner_kind, item.key),
+            )
         )
         _sync_mcp_servers(
             conn,
@@ -1305,6 +1863,7 @@ def apply_database_changes(
             tables,
             desired.settings,
             agent_ids,
+            resolved_agent_routine_ids,
             unmanaged_agent_routine_ids,
             now_iso,
         )
@@ -1337,4 +1896,4 @@ def apply_database_changes(
     for ws_dir in created_workspaces:
         ensure_directory(ws_dir, owner=owner)
 
-    return agent_ids, channel_ids, mcp_ids, workflow_ids
+    return agent_ids, channel_ids, mcp_ids, workflow_ids, applied_webhook_bindings

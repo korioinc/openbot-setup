@@ -18,9 +18,11 @@ from .constants import (
 )
 from .domain import (
     ResourceBinding,
+    WebhookRoutineBinding,
     extract_agent_memory_source_from_db,
     is_managed_routine,
     is_valid_agent_key,
+    is_webhook_routine,
     normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -60,6 +62,7 @@ class ExportSnapshot:
     agent_instructions: tuple[tuple[str, str], ...] = ()
     channel_ids: tuple[str, ...] = ()
     workflow_ids: tuple[str, ...] = ()
+    webhook_routine_bindings: tuple[WebhookRoutineBinding, ...] = ()
 
 
 _CAMEL_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -275,19 +278,125 @@ def _agent_mcp_servers(
     return sorted(names)
 
 
+def _project_owner_routines(
+    owner_kind: str,
+    owner_ids: Sequence[str],
+    routines_by_owner: dict[str, list[dict[str, Any]]],
+    webhook_routes: dict[str, str],
+    existing_webhook_bindings: Sequence[WebhookRoutineBinding],
+    *,
+    error_cls: type[OpenBotSetupError] = ExportError,
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, str],
+    list[WebhookRoutineBinding],
+]:
+    bound_by_routine_id = {
+        binding.routine_id: binding.key
+        for binding in existing_webhook_bindings
+        if binding.owner_kind == owner_kind
+    }
+    managed_by_owner: dict[str, list[dict[str, Any]]] = {}
+    used_all_keys: set[str] = set()
+    used_webhook_folded: set[str] = set()
+    routine_key_by_id: dict[str, str] = {}
+
+    for owner_id in owner_ids:
+        managed = [
+            routine
+            for routine in routines_by_owner.get(owner_id, [])
+            if is_managed_routine(
+                routine.get("schedule"),
+                routine.get("active", True),
+                routine.get("webhook"),
+            )
+        ]
+        managed_by_owner[owner_id] = managed
+        for routine in managed:
+            if not is_webhook_routine(routine):
+                rid = str(routine["key"])
+                used_all_keys.add(rid)
+                routine_key_by_id[rid] = rid
+
+    for owner_id in owner_ids:
+        for routine in managed_by_owner[owner_id]:
+            if not is_webhook_routine(routine):
+                continue
+            rid = str(routine["key"])
+            bound_key = bound_by_routine_id.get(rid)
+            if not bound_key or unicodedata.normalize("NFC", bound_key) != bound_key:
+                continue
+            folded = bound_key.casefold()
+            if folded in used_webhook_folded or bound_key in used_all_keys:
+                raise error_cls(
+                    f"{owner_kind} webhook routine: bound key collision for {bound_key!r}"
+                )
+            routine_key_by_id[rid] = bound_key
+            used_all_keys.add(bound_key)
+            used_webhook_folded.add(folded)
+
+    projected_by_owner: dict[str, list[dict[str, Any]]] = {}
+    webhook_bindings: list[WebhookRoutineBinding] = []
+    unbound_index = 0
+    for owner_id in owner_ids:
+        projected: list[dict[str, Any]] = []
+        for routine in managed_by_owner[owner_id]:
+            rid = str(routine["key"])
+            if is_webhook_routine(routine):
+                local_key = routine_key_by_id.get(rid)
+                if local_key is None:
+                    unbound_index += 1
+                    base = unicodedata.normalize("NFC", rid) or f"webhook-{unbound_index}"
+                    candidate = base
+                    suffix_index = 2
+                    while (
+                        candidate in used_all_keys
+                        or candidate.casefold() in used_webhook_folded
+                    ):
+                        candidate = f"{base}-{suffix_index}"
+                        suffix_index += 1
+                    local_key = candidate
+                    routine_key_by_id[rid] = local_key
+                    used_all_keys.add(local_key)
+                    used_webhook_folded.add(local_key.casefold())
+                projected.append({**routine, "key": local_key})
+                route_id = webhook_routes.get(rid)
+                if route_id:
+                    webhook_bindings.append(
+                        WebhookRoutineBinding(
+                            owner_kind=owner_kind,
+                            key=local_key,
+                            owner_id=owner_id,
+                            routine_id=rid,
+                            route_id=route_id,
+                            last_known_name=unicodedata.normalize(
+                                "NFC",
+                                str(routine.get("name", "")),
+                            ),
+                        )
+                    )
+            else:
+                projected.append(routine)
+        projected_by_owner[owner_id] = projected
+
+    return projected_by_owner, routine_key_by_id, webhook_bindings
+
+
 def _build_agents(
     db: OpenBotDatabaseSnapshot,
     files: OpenBotFilesSnapshot,
     existing_bindings: Sequence[ResourceBinding] = (),
     shared_skills: dict[str, Path] | None = None,
     *,
+    existing_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
     include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
     ignore_matcher: SkillIgnoreMatcher | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, str],
-    set[str],
+    dict[str, str],
+    list[WebhookRoutineBinding],
     list[tuple[str, str, Path]],
     tuple[tuple[str, Path], ...],
     tuple[str, ...],
@@ -298,8 +407,17 @@ def _build_agents(
     )
     agent_keys = _build_agent_keys(managed_agents, existing_bindings, error_cls=error_cls)
     shared = shared_skills or {}
+    projected_routines_by_agent, routine_key_by_id, agent_webhook_bindings = (
+        _project_owner_routines(
+            "agent",
+            [str(agent["id"]) for agent in managed_agents],
+            db.agent_routines,
+            db.agent_webhook_routes,
+            existing_webhook_bindings,
+            error_cls=error_cls,
+        )
+    )
 
-    routine_keys: set[str] = set()
     exported_agents: list[dict[str, Any]] = []
     cached_skills: list[tuple[str, str, Path]] = []
     managed_occurrences: dict[str, list[tuple[str, Path]]] = {}
@@ -324,13 +442,7 @@ def _build_agents(
             for slug, source_dir in cached_dirs.items():
                 cached_skills.append((key, slug, source_dir))
             skills = sorted(managed_refs)
-        managed_routines = [
-            routine
-            for routine in db.agent_routines.get(agent_id, [])
-            if is_managed_routine(routine.get("schedule"), routine.get("active", True))
-        ]
-        for routine in managed_routines:
-            routine_keys.add(str(routine["key"]))
+        managed_routines = projected_routines_by_agent.get(agent_id, [])
         mcp_servers = _agent_mcp_servers(agent_id, db, files)
         effective_agent = resolve_agent_runtime_defaults(agent)
         prefs = _agent_preferences(
@@ -363,7 +475,8 @@ def _build_agents(
     return (
         exported_agents,
         agent_keys,
-        routine_keys,
+        routine_key_by_id,
+        agent_webhook_bindings,
         cached_skills,
         managed_skill_updates,
         skill_warnings,
@@ -377,9 +490,15 @@ def _build_channels(
     agent_keys: dict[str, str],
     existing_bindings: Sequence[ResourceBinding] = (),
     *,
+    existing_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
     include_empty_channel_ids: frozenset[str] = frozenset(),
     error_cls: type[OpenBotSetupError] = ExportError,
-) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, str],
+    list[str],
+    list[WebhookRoutineBinding],
+]:
     bound_by_id = {
         binding.remote_id: binding.key
         for binding in existing_bindings
@@ -407,6 +526,15 @@ def _build_channels(
                 raise error_cls(f"channel: bound key collision for {bound_key!r}")
             used_channel_keys.add(folded)
 
+    projected_routines_by_channel, _, channel_webhook_bindings = _project_owner_routines(
+        "channel",
+        [channel_id for _, channel_id, _ in active_channels],
+        db.channel_routines,
+        db.channel_webhook_routes,
+        existing_webhook_bindings,
+        error_cls=error_cls,
+    )
+
     channel_entries: list[tuple[str, dict[str, Any]]] = []
     channel_keys: dict[str, str] = {}
     for index, (channel, channel_id, members) in enumerate(active_channels):
@@ -430,7 +558,7 @@ def _build_channels(
             "members": members,
             "lead": lead,
             "archived": bool(channel.get("archived", False)),
-            "routines": db.channel_routines.get(channel_id, []),
+            "routines": projected_routines_by_channel.get(channel_id, []),
         }
         if "isolated" in channel and channel["isolated"] is not None:
             channel_input["isolated"] = channel["isolated"]
@@ -451,7 +579,7 @@ def _build_channels(
     channel_entries.sort(key=lambda pair: str(pair[1]["key"]))
     channels = [pair[1] for pair in channel_entries]
     ordered_channel_ids = [pair[0] for pair in channel_entries]
-    return channels, channel_keys, ordered_channel_ids
+    return channels, channel_keys, ordered_channel_ids, channel_webhook_bindings
 
 
 def _remap_workflow_graph(
@@ -479,7 +607,7 @@ def _remap_workflow_graph(
 def _remap_position_node_key(
     node_key: str,
     agent_keys: dict[str, str],
-    routine_keys: set[str],
+    routine_key_by_id: dict[str, str],
 ) -> str | None:
     if node_key.startswith("agent:"):
         agent_id = node_key[len("agent:") :]
@@ -487,7 +615,8 @@ def _remap_position_node_key(
         return f"agent:{mapped}" if mapped else None
     if node_key.startswith("routine:"):
         routine_id = node_key[len("routine:") :]
-        return node_key if routine_id in routine_keys else None
+        mapped_routine = routine_key_by_id.get(routine_id)
+        return f"routine:{mapped_routine}" if mapped_routine else None
     return node_key
 
 
@@ -529,7 +658,7 @@ def _build_settings(
     files: OpenBotFilesSnapshot,
     agent_keys: dict[str, str],
     channel_keys: dict[str, str],
-    routine_keys: set[str],
+    routine_key_by_id: dict[str, str],
 ) -> dict[str, Any]:
     section_name_by_id: dict[str, str] = {}
     for section in files.sidebar_sections:
@@ -567,7 +696,7 @@ def _build_settings(
 
     routine_flows = [
         {
-            "routineKey": link["routineId"],
+            "routineKey": routine_key_by_id[link["routineId"]],
             "fromAgentKey": agent_keys[link["fromAgentId"]],
             "toAgentKey": agent_keys[link["toAgentId"]],
             "instruction": link["instruction"],
@@ -575,7 +704,7 @@ def _build_settings(
         for link in db.routine_flow_links
         if link["fromAgentId"] in agent_keys
         and link["toAgentId"] in agent_keys
-        and link["routineId"] in routine_keys
+        and link["routineId"] in routine_key_by_id
     ]
 
     positions: list[dict[str, Any]] = []
@@ -587,7 +716,7 @@ def _build_settings(
             mapped_key = _remap_position_node_key(
                 pos["nodeKey"],
                 agent_keys,
-                routine_keys,
+                routine_key_by_id,
             )
             if mapped_key:
                 positions.append(
@@ -686,6 +815,7 @@ def build_export_snapshot(
     existing_bindings: Sequence[ResourceBinding] = (),
     shared_skills: dict[str, Path] | None = None,
     *,
+    existing_webhook_bindings: Sequence[WebhookRoutineBinding] = (),
     include_empty_channel_ids: frozenset[str] = frozenset(),
     include_workspace_skills: bool = True,
     error_cls: type[OpenBotSetupError] = ExportError,
@@ -694,7 +824,8 @@ def build_export_snapshot(
     (
         agents,
         agent_keys,
-        routine_keys,
+        routine_key_by_id,
+        agent_webhook_bindings,
         cached_skills,
         managed_skill_updates,
         skill_warnings,
@@ -704,21 +835,23 @@ def build_export_snapshot(
         files,
         existing_bindings,
         shared_skills,
+        existing_webhook_bindings=existing_webhook_bindings,
         include_workspace_skills=include_workspace_skills,
         error_cls=error_cls,
         ignore_matcher=ignore_matcher,
     )
-    channels, channel_keys, ordered_channel_ids = _build_channels(
+    channels, channel_keys, ordered_channel_ids, channel_webhook_bindings = _build_channels(
         db,
         files,
         agent_keys,
         existing_bindings,
+        existing_webhook_bindings=existing_webhook_bindings,
         include_empty_channel_ids=include_empty_channel_ids,
         error_cls=error_cls,
     )
     mcp = _build_mcp(db, files)
     workflows, ordered_workflow_ids = _build_workflows(db, agent_keys, channel_keys)
-    settings = _build_settings(db, files, agent_keys, channel_keys, routine_keys)
+    settings = _build_settings(db, files, agent_keys, channel_keys, routine_key_by_id)
     server = copy.deepcopy(files.server_preferences)
     vault = _build_vault_snapshot(files, agent_keys)
     bindings = _snapshot_bindings(
@@ -730,6 +863,12 @@ def build_export_snapshot(
         mcp,
         workflows[:MAX_WORKFLOWS],
         ordered_workflow_ids[:MAX_WORKFLOWS],
+    )
+    webhook_routine_bindings = tuple(
+        sorted(
+            (*agent_webhook_bindings, *channel_webhook_bindings),
+            key=lambda item: (item.owner_kind, item.key),
+        )
     )
     return ExportSnapshot(
         agents=agents,
@@ -747,4 +886,5 @@ def build_export_snapshot(
         agent_instructions=tuple(agent_instructions),
         channel_ids=tuple(ordered_channel_ids),
         workflow_ids=tuple(ordered_workflow_ids),
+        webhook_routine_bindings=webhook_routine_bindings,
     )

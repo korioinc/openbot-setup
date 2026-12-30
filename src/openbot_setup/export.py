@@ -11,7 +11,7 @@ from typing import Any
 from .bindings import (
     commit_staged_binding,
     discard_staged_binding,
-    load_bindings,
+    load_binding_cache,
     render_bindings_bytes,
     stage_binding_write,
 )
@@ -213,14 +213,15 @@ def export_openbot(
     ignore_matcher = SkillIgnoreMatcher.from_config_dir(resolved_output)
     storage = SafeStorageResolver(vault_key, data_dir=resolved_data_dir)
     shared_skills = index_shared_skills(resolved_output, ignore_matcher=ignore_matcher)
-    existing_bindings = load_bindings(resolved_output, resolved_data_dir)
+    binding_cache = load_binding_cache(resolved_output, resolved_data_dir)
     db_snapshot = read_database_snapshot(resolved_data_dir / OPENBOT_DB_FILENAME)
     files_snapshot = read_files_snapshot(resolved_data_dir, storage)
     snapshot = build_export_snapshot(
         db_snapshot,
         files_snapshot,
-        existing_bindings,
+        binding_cache.bindings,
         shared_skills,
+        existing_webhook_bindings=binding_cache.webhook_routines,
         ignore_matcher=ignore_matcher,
     )
     payloads = _rendered_payloads(snapshot)
@@ -234,6 +235,7 @@ def export_openbot(
         resolved_data_dir,
         snapshot.bindings,
         managed_skills=managed_skills,
+        webhook_routines=snapshot.webhook_routine_bindings,
     )
     warnings: list[str] = list(snapshot.skill_warnings)
     try:
@@ -265,6 +267,7 @@ def export_openbot(
             resolved_data_dir,
             snapshot.bindings,
             managed_skills=managed_skills,
+            webhook_routines=snapshot.webhook_routine_bindings,
         )
         bindings_current = (
             is_regular_file(binding_target)

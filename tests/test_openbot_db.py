@@ -83,6 +83,33 @@ CREATE TABLE projection_routine_triggers (
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
     UNIQUE(routine_id)
 );
+CREATE TABLE projection_routine_webhooks (
+    routine_id TEXT PRIMARY KEY REFERENCES projection_agent_routines(routine_id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL UNIQUE,
+    event_type TEXT,
+    filters_json TEXT NOT NULL CHECK(json_valid(filters_json)),
+    secret_ciphertext TEXT NOT NULL,
+    url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE projection_webhook_route_revocations (
+    route_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE projection_webhook_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('agent', 'channel')),
+    routine_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('started', 'ignored')),
+    reason TEXT CHECK(reason IS NULL OR reason IN ('event-type', 'filter', 'inactive')),
+    run_id TEXT,
+    received_at TEXT NOT NULL,
+    UNIQUE(owner_kind, routine_id, delivery_id)
+);
 CREATE TABLE projection_routine_runs (
     run_id TEXT PRIMARY KEY,
     routine_id TEXT NOT NULL REFERENCES projection_agent_routines(routine_id) ON DELETE CASCADE,
@@ -177,6 +204,17 @@ CREATE TABLE projection_channel_routine_triggers (
     updated_at TEXT NOT NULL DEFAULT '',
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
     UNIQUE(routine_id)
+);
+CREATE TABLE projection_channel_routine_webhooks (
+    routine_id TEXT PRIMARY KEY REFERENCES projection_channel_routines(routine_id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL UNIQUE,
+    event_type TEXT,
+    filters_json TEXT NOT NULL CHECK(json_valid(filters_json)),
+    secret_ciphertext TEXT NOT NULL,
+    url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE projection_mcp_servers (
     mcp_server_id TEXT PRIMARY KEY,
@@ -745,3 +783,64 @@ class OpenBotDatabaseTests(unittest.TestCase):
                 [(r["key"], r["active"]) for r in snap.channel_routines["ch-1"]],
                 [("cr-1", True)],
             )
+
+    def test_read_database_snapshot_reads_active_webhook_routines_and_excludes_inactive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "openbot.db"
+            create_fixture_db(db_path)
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-active', 'agent-a', 'PR Opened', 'Review PR', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'thread')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-active', 'route-agent-1', 'pull_request', ?, 'ZW5jcnlwdGVk', 'https://relay.example/wh/route-agent-1', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                (json.dumps([{"pointer": "/action", "value": "opened"}]),),
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-paused', 'agent-a', 'Paused Webhook', 'Skip me', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-paused', 'route-agent-paused', NULL, '[]', 'ZW5jcnlwdGVk', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-wh-active', 'ch-1', 'Deploy Alert', 'Notify channel', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'skip', 'run-once')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_webhooks VALUES ('cr-wh-active', 'route-ch-1', NULL, ?, 'ZW5jcnlwdGVk', 'https://relay.example/wh/route-ch-1', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                (json.dumps([{"pointer": "/env", "value": "prod"}, {"pointer": "/ok", "value": False}]),),
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-wh-paused', 'ch-1', 'Paused Channel Webhook', 'Skip', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_webhooks VALUES ('cr-wh-paused', 'route-ch-paused', 'deploy', '[]', 'ZW5jcnlwdGVk', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            snap = read_database_snapshot(db_path)
+            agent_by_key = {r["key"]: r for r in snap.agent_routines["agent-a"]}
+            self.assertEqual(sorted(agent_by_key), ["r-daily", "r-wh-active"])
+            self.assertNotIn("schedule", agent_by_key["r-wh-active"])
+            self.assertEqual(
+                agent_by_key["r-wh-active"]["webhook"],
+                {"eventType": "pull_request", "filters": [{"pointer": "/action", "value": "opened"}]},
+            )
+            self.assertEqual(snap.agent_webhook_routes, {"r-wh-active": "route-agent-1"})
+
+            channel_by_key = {r["key"]: r for r in snap.channel_routines["ch-1"]}
+            self.assertEqual(sorted(channel_by_key), ["cr-1", "cr-wh-active"])
+            self.assertNotIn("schedule", channel_by_key["cr-wh-active"])
+            self.assertEqual(
+                channel_by_key["cr-wh-active"]["webhook"],
+                {
+                    "eventType": None,
+                    "filters": [
+                        {"pointer": "/env", "value": "prod"},
+                        {"pointer": "/ok", "value": False},
+                    ],
+                },
+            )
+            self.assertEqual(snap.channel_webhook_routes, {"cr-wh-active": "route-ch-1"})

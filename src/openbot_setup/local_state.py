@@ -42,9 +42,16 @@ from .constants import (
     SIDEBAR_PIN_LIMIT,
     SIDEBAR_SECTIONS_LIMIT,
     SIDEBAR_SECTION_NAME_LIMIT,
+    WEBHOOK_ALLOWED_KEYS,
+    WEBHOOK_EVENT_TYPE_MAX_LENGTH,
+    WEBHOOK_FILTER_ALLOWED_KEYS,
+    WEBHOOK_FILTER_POINTER_MAX_LENGTH,
+    WEBHOOK_MAX_FILTERS,
+    WEBHOOK_MAX_ROUTES,
 )
 from .domain import (
     DesiredState,
+    canonical_webhook_config,
     desired_agent_memory_source,
     is_valid_agent_key,
     is_valid_agent_memory_api_key,
@@ -54,6 +61,10 @@ from .domain import (
     is_valid_channel_parallel_limit,
     is_valid_channel_retry_rule,
     is_valid_memory_app_url,
+    is_valid_webhook_event_type,
+    is_valid_webhook_filter_pointer,
+    is_valid_webhook_filter_value,
+    is_webhook_routine,
     normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -160,10 +171,13 @@ def normalize_routine(routine: dict[str, Any], *, is_agent: bool) -> dict[str, A
         "instruction": str(routine.get("instruction", "")),
         "active": bool(routine.get("active", True)),
         "timezone": str(routine.get("timezone", "UTC")),
-        "schedule": copy.deepcopy(routine.get("schedule", {})),
-        "limitPolicy": str(routine.get("limitPolicy", "wait")),
-        "missedPolicy": str(routine.get("missedPolicy", "skip")),
     }
+    if is_webhook_routine(routine):
+        normalized["webhook"] = canonical_webhook_config(routine["webhook"])
+    else:
+        normalized["schedule"] = copy.deepcopy(routine.get("schedule", {}))
+    normalized["limitPolicy"] = str(routine.get("limitPolicy", "wait"))
+    normalized["missedPolicy"] = str(routine.get("missedPolicy", "skip"))
     if is_agent:
         normalized["runIn"] = str(routine.get("runIn", "chat"))
     return normalized
@@ -626,6 +640,51 @@ def normalize_vault_for_plan(vault: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validate_webhook_config(
+    raw_webhook: Any,
+    label: str,
+    errors: list[str],
+) -> None:
+    webhook = _check_dict(raw_webhook, label, errors)
+    if webhook is None:
+        return
+    for bad_key in sorted(set(webhook.keys()) - WEBHOOK_ALLOWED_KEYS):
+        errors.append(f"{label}: unexpected key {bad_key!r}")
+    if "eventType" in webhook and webhook["eventType"] is not None:
+        event_type = _check_str(webhook["eventType"], f"{label}.eventType", errors)
+        if event_type is not None and not is_valid_webhook_event_type(event_type):
+            errors.append(
+                f"{label}.eventType: expected null or non-empty NFC string "
+                f"up to {WEBHOOK_EVENT_TYPE_MAX_LENGTH} characters"
+            )
+    if "filters" in webhook:
+        raw_filters = _check_list(webhook["filters"], f"{label}.filters", errors)
+        if raw_filters is not None:
+            if len(raw_filters) > WEBHOOK_MAX_FILTERS:
+                errors.append(
+                    f"{label}.filters: exceeds maximum of {WEBHOOK_MAX_FILTERS} filters"
+                )
+            for f_idx, raw_filter in enumerate(raw_filters):
+                f_label = f"{label}.filters[{f_idx}]"
+                filt = _check_dict(raw_filter, f_label, errors)
+                if filt is None:
+                    continue
+                if set(filt.keys()) != WEBHOOK_FILTER_ALLOWED_KEYS:
+                    errors.append(
+                        f"{f_label}: expected exact keys 'pointer' and 'value'"
+                    )
+                    continue
+                if not is_valid_webhook_filter_pointer(filt["pointer"]):
+                    errors.append(
+                        f"{f_label}.pointer: expected valid RFC 6901 JSON Pointer "
+                        f"up to {WEBHOOK_FILTER_POINTER_MAX_LENGTH} characters"
+                    )
+                if not is_valid_webhook_filter_value(filt["value"]):
+                    errors.append(
+                        f"{f_label}.value: expected JSON scalar (null, boolean, string, or finite number)"
+                    )
+
+
 def _validate_routines(
     routines: Any,
     label: str,
@@ -633,6 +692,7 @@ def _validate_routines(
     errors: list[str],
     *,
     is_agent: bool,
+    seen_webhook_folded: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     items = _check_list(routines, label, errors)
     if items is None:
@@ -643,12 +703,22 @@ def _validate_routines(
         entry = _check_dict(raw, entry_label, errors)
         if entry is None:
             continue
+        has_schedule = "schedule" in entry
+        has_webhook = "webhook" in entry
         r_key = _check_nonempty_nfc_str(entry.get("key"), f"{entry_label}.key", errors)
         if r_key is not None:
             if r_key in seen_keys:
                 errors.append(f"{label}: duplicate routine key {r_key!r}")
             else:
                 seen_keys.add(r_key)
+                if has_webhook and seen_webhook_folded is not None:
+                    folded = r_key.casefold()
+                    if folded in seen_webhook_folded:
+                        errors.append(
+                            f"{label}: case-fold colliding webhook routine key {r_key!r}"
+                        )
+                    else:
+                        seen_webhook_folded.add(folded)
         _check_str(entry.get("name", ""), f"{entry_label}.name", errors)
         _check_str(entry.get("instruction", ""), f"{entry_label}.instruction", errors)
         if "active" in entry:
@@ -656,21 +726,28 @@ def _validate_routines(
             if active_val is False:
                 errors.append(
                     f"{entry_label}.active: inactive routines (active=false) are not supported; "
-                    "only active recurring routines are managed by openbot-setup"
+                    "only active recurring and webhook routines are managed by openbot-setup"
                 )
         _check_nonempty_nfc_str(entry.get("timezone"), f"{entry_label}.timezone", errors)
-        schedule = _check_dict(entry.get("schedule"), f"{entry_label}.schedule", errors)
-        if schedule is not None:
-            schedule_kind = _check_nonempty_nfc_str(
-                schedule.get("kind"),
-                f"{entry_label}.schedule.kind",
-                errors,
-            )
-            if schedule_kind == ONE_TIME_ROUTINE_SCHEDULE_KIND:
-                errors.append(
-                    f"{entry_label}.schedule.kind: one-time routines ('{ONE_TIME_ROUTINE_SCHEDULE_KIND}') "
-                    "are not supported; only active recurring routines are managed by openbot-setup"
+        if has_schedule and has_webhook:
+            errors.append(f"{entry_label}: cannot set both 'schedule' and 'webhook'")
+        elif has_webhook:
+            _validate_webhook_config(entry["webhook"], f"{entry_label}.webhook", errors)
+        elif has_schedule:
+            schedule = _check_dict(entry.get("schedule"), f"{entry_label}.schedule", errors)
+            if schedule is not None:
+                schedule_kind = _check_nonempty_nfc_str(
+                    schedule.get("kind"),
+                    f"{entry_label}.schedule.kind",
+                    errors,
                 )
+                if schedule_kind == ONE_TIME_ROUTINE_SCHEDULE_KIND:
+                    errors.append(
+                        f"{entry_label}.schedule.kind: one-time routines ('{ONE_TIME_ROUTINE_SCHEDULE_KIND}') "
+                        "are not supported; only active recurring and webhook routines are managed by openbot-setup"
+                    )
+        else:
+            errors.append(f"{entry_label}: expected either 'schedule' or 'webhook'")
         if "limitPolicy" in entry and entry["limitPolicy"] not in {"wait", "skip"}:
             errors.append(f"{entry_label}.limitPolicy: unsupported value")
         if "missedPolicy" in entry and entry["missedPolicy"] not in {"skip", "run-once"}:
@@ -763,6 +840,7 @@ def _load_agents(
     agent_keys_folded: set[str] = set()
     agent_key_set: set[str] = set()
     agent_routine_keys: set[str] = set()
+    agent_webhook_folded: set[str] = set()
     referenced_managed_slugs: set[str] = set()
     allowed_agent_files = {AGENT_METADATA_FILENAME, AGENT_INSTRUCTIONS_FILENAME}
 
@@ -881,6 +959,7 @@ def _load_agents(
             agent_routine_keys,
             errors,
             is_agent=True,
+            seen_webhook_folded=agent_webhook_folded,
         )
         if "oneTimeRoutines" in agent:
             errors.append(
@@ -938,6 +1017,7 @@ def _load_channels(
     channel_keys_folded: set[str] = set()
     channel_key_set: set[str] = set()
     channel_routine_keys: set[str] = set()
+    channel_webhook_folded: set[str] = set()
     for index, raw_channel in enumerate(raw_channels):
         label = f"channels.json[{index}]"
         channel = _check_dict(raw_channel, label, errors)
@@ -971,6 +1051,7 @@ def _load_channels(
             channel_routine_keys,
             errors,
             is_agent=False,
+            seen_webhook_folded=channel_webhook_folded,
         )
         if "oneTimeRoutines" in channel:
             errors.append(
@@ -1524,6 +1605,22 @@ def load_desired_state(config_dir: Path) -> DesiredState:
     if pinned_total > SIDEBAR_PIN_LIMIT:
         errors.append(
             f"sidebar pins: exceeds maximum of {SIDEBAR_PIN_LIMIT} pinned agents and channels"
+        )
+
+    webhook_routine_total = sum(
+        1
+        for agent in agents
+        for routine in (agent.get("routines", []) if isinstance(agent.get("routines"), list) else [])
+        if is_webhook_routine(routine)
+    ) + sum(
+        1
+        for channel in channels
+        for routine in (channel.get("routines", []) if isinstance(channel.get("routines"), list) else [])
+        if is_webhook_routine(routine)
+    )
+    if webhook_routine_total > WEBHOOK_MAX_ROUTES:
+        errors.append(
+            f"webhook routines: exceeds maximum of {WEBHOOK_MAX_ROUTES} webhook routes"
         )
 
     mcp = (

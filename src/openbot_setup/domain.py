@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import copy
+import math
+import os
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -27,11 +31,16 @@ from .constants import (
     MCP_ACCOUNT_FRAGMENT_PATTERN,
     ONE_TIME_ROUTINE_SCHEDULE_KIND,
     RESERVED_AGENT_IDS,
+    WEBHOOK_EVENT_TYPE_MAX_LENGTH,
+    WEBHOOK_FILTER_POINTER_MAX_LENGTH,
+    WEBHOOK_SECRET_BYTES,
+    WEBHOOK_SECRET_PREFIX,
 )
 
 _BEARER_TOKEN_PATTERN = re.compile(r"^bearer\s+(.+)$", re.IGNORECASE)
 _HTTP_SCHEME_PREFIX_PATTERN = re.compile(r"^https?://", re.IGNORECASE)
 _AGENT_MEMORY_ACCOUNT_UNSAFE = re.compile(r"[^A-Za-z0-9-]")
+_INVALID_JSON_POINTER_TILDE = re.compile(r"~(?![01])")
 
 
 def is_valid_agent_key(key: str) -> bool:
@@ -51,8 +60,72 @@ def is_one_time_schedule(schedule: Any) -> bool:
     return isinstance(schedule, dict) and schedule.get("kind") == ONE_TIME_ROUTINE_SCHEDULE_KIND
 
 
-def is_managed_routine(schedule: Any, active: Any) -> bool:
-    return bool(active) and not is_one_time_schedule(schedule)
+def is_webhook_routine(routine: Any) -> bool:
+    return isinstance(routine, dict) and isinstance(routine.get("webhook"), dict)
+
+
+def is_managed_routine(schedule: Any, active: Any, webhook: Any = None) -> bool:
+    if not bool(active):
+        return False
+    if webhook is not None:
+        return isinstance(webhook, dict) and schedule is None
+    return not is_one_time_schedule(schedule)
+
+
+def is_valid_webhook_event_type(value: Any) -> bool:
+    if value is None:
+        return True
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= WEBHOOK_EVENT_TYPE_MAX_LENGTH
+        and unicodedata.normalize("NFC", value) == value
+    )
+
+
+def is_valid_webhook_filter_pointer(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > WEBHOOK_FILTER_POINTER_MAX_LENGTH:
+        return False
+    if value == "":
+        return True
+    return value.startswith("/") and _INVALID_JSON_POINTER_TILDE.search(value) is None
+
+
+def is_valid_webhook_filter_value(value: Any) -> bool:
+    if value is None or isinstance(value, (bool, str, int)):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def canonical_webhook_config(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"eventType": None, "filters": []}
+    raw_event_type = raw.get("eventType")
+    event_type = (
+        unicodedata.normalize("NFC", raw_event_type)
+        if isinstance(raw_event_type, str)
+        else None
+    )
+    raw_filters = raw.get("filters")
+    filters: list[dict[str, Any]] = []
+    if isinstance(raw_filters, list):
+        for item in raw_filters:
+            if not isinstance(item, dict):
+                continue
+            filters.append(
+                {
+                    "pointer": str(item.get("pointer", "")),
+                    "value": copy.deepcopy(item.get("value")),
+                }
+            )
+    return {
+        "eventType": event_type,
+        "filters": filters,
+    }
+
+
+def generate_webhook_secret() -> str:
+    return f"{WEBHOOK_SECRET_PREFIX}{base64.b64encode(os.urandom(WEBHOOK_SECRET_BYTES)).decode('ascii')}"
 
 
 def is_valid_channel_retry_rule(value: Any) -> bool:
@@ -399,6 +472,16 @@ class ResourceBinding:
 
 
 @dataclass(frozen=True)
+class WebhookRoutineBinding:
+    owner_kind: str
+    key: str
+    owner_id: str
+    routine_id: str
+    route_id: str
+    last_known_name: str
+
+
+@dataclass(frozen=True)
 class ResourceMatch:
     resource_type: str
     key: str
@@ -454,3 +537,6 @@ class Plan:
     mcp_ids: tuple[tuple[str, str], ...]
     workflow_ids: tuple[tuple[str, str], ...]
     managed_skills: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    webhook_routine_bindings: tuple[WebhookRoutineBinding, ...] = ()
+    agent_webhook_routine_ids: tuple[tuple[str, str], ...] = ()
+    channel_webhook_routine_ids: tuple[tuple[str, str], ...] = ()

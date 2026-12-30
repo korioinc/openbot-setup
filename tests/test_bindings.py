@@ -7,8 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openbot_setup.bindings import binding_path, load_bindings, write_bindings
-from openbot_setup.domain import ResourceBinding
+from openbot_setup.bindings import (
+    binding_path,
+    load_binding_cache,
+    load_bindings,
+    write_bindings,
+)
+from openbot_setup.domain import ResourceBinding, WebhookRoutineBinding
 from openbot_setup.errors import ExportError
 
 
@@ -118,3 +123,67 @@ class BindingsTests(unittest.TestCase):
             with self.assertRaises(ExportError):
                 load_bindings(config_dir, openbot_dir)
             payload_file.unlink(missing_ok=True)
+
+    def test_webhook_routine_bindings_round_trip_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / "config"
+            config_dir.mkdir()
+            openbot_dir = root / "openbot"
+            openbot_dir.mkdir()
+
+            base_bindings = (
+                ResourceBinding("agent", "agent-a", "agent-1", "Agent A"),
+                ResourceBinding("channel", "ch-1", "ch-1", "general"),
+            )
+            write_bindings(config_dir, openbot_dir, base_bindings)
+            raw_without = json.loads(binding_path(config_dir).read_text(encoding="utf-8"))
+            self.assertNotIn("webhook_routines", raw_without)
+            self.assertEqual(load_binding_cache(config_dir, openbot_dir).webhook_routines, ())
+
+            wh_bindings = (
+                WebhookRoutineBinding("agent", "pr-hook", "agent-1", "r-wh-1", "route-1", "PR Hook"),
+                WebhookRoutineBinding("channel", "deploy-hook", "ch-1", "cr-wh-1", "route-2", "Deploy Hook"),
+            )
+            write_bindings(
+                config_dir,
+                openbot_dir,
+                base_bindings,
+                webhook_routines=wh_bindings,
+            )
+            cache = load_binding_cache(config_dir, openbot_dir)
+            self.assertEqual(cache.bindings, base_bindings)
+            self.assertEqual(cache.webhook_routines, wh_bindings)
+
+            with self.assertRaises(ExportError):
+                write_bindings(
+                    config_dir,
+                    openbot_dir,
+                    base_bindings,
+                    webhook_routines=(
+                        WebhookRoutineBinding("agent", "hook-a", "agent-1", "r-1", "route-dup", "A"),
+                        WebhookRoutineBinding("channel", "hook-b", "ch-1", "cr-1", "route-dup", "B"),
+                    ),
+                )
+
+            with self.assertRaises(ExportError):
+                write_bindings(
+                    config_dir,
+                    openbot_dir,
+                    base_bindings,
+                    webhook_routines=(
+                        WebhookRoutineBinding("agent", "Hook", "agent-1", "r-1", "route-1", "A"),
+                        WebhookRoutineBinding("agent", "hook", "agent-1", "r-2", "route-2", "B"),
+                    ),
+                )
+
+            with self.assertRaises(ExportError):
+                write_bindings(
+                    config_dir,
+                    openbot_dir,
+                    base_bindings,
+                    webhook_routines=(
+                        WebhookRoutineBinding("agent", "hook-a", "agent-1", "r-same", "route-1", "A"),
+                        WebhookRoutineBinding("agent", "hook-b", "agent-1", "r-same", "route-2", "B"),
+                    ),
+                )

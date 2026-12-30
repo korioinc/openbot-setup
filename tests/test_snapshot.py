@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from openbot_setup.constants import DEFAULT_SERVER_PREFERENCES, WORKFLOW_BUILDER_AGENT_ID
-from openbot_setup.domain import ResourceBinding, is_valid_agent_key
+from openbot_setup.domain import ResourceBinding, WebhookRoutineBinding, is_valid_agent_key
 from openbot_setup.openbot_db import OpenBotDatabaseSnapshot
 from openbot_setup.openbot_files import OpenBotFilesSnapshot
 from openbot_setup.snapshot import (
@@ -185,6 +185,7 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                     "agent_instructions",
                     "channel_ids",
                     "workflow_ids",
+                    "webhook_routine_bindings",
                 ),
             )
             self.assertEqual(snap.agent_instructions, (("beta-runner", "Follow steps\n"),))
@@ -1470,3 +1471,113 @@ class SnapshotAgentKeyTests(unittest.TestCase):
                     expected,
                     msg=f"wrong assignmentLimit for {extra!r}",
                 )
+
+    def test_snapshot_projects_webhook_routine_keys_and_remaps_routine_flows(self) -> None:
+        files = _empty_files_snapshot()
+        db = OpenBotDatabaseSnapshot(
+            schema_version=92,
+            agents=(
+                {"id": "agent-1", "name": "Alpha"},
+                {"id": "agent-2", "name": "Beta"},
+            ),
+            agent_routines={
+                "agent-1": [
+                    {
+                        "key": "r-wh-uuid-1",
+                        "name": "PR Review",
+                        "instruction": "Review PR",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {
+                            "eventType": "pull_request",
+                            "filters": [{"pointer": "/action", "value": "opened"}],
+                        },
+                        "limitPolicy": "wait",
+                        "missedPolicy": "skip",
+                        "runIn": "thread",
+                    }
+                ]
+            },
+            channels=(
+                {
+                    "id": "ch-1",
+                    "name": "ops",
+                    "members": [{"agentId": "agent-1"}],
+                    "leadAgentId": "agent-1",
+                },
+            ),
+            channel_routines={
+                "ch-1": [
+                    {
+                        "key": "cr-wh-uuid-1",
+                        "name": "Deploy Hook",
+                        "instruction": "Post summary",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {"eventType": None, "filters": []},
+                        "limitPolicy": "wait",
+                        "missedPolicy": "skip",
+                    }
+                ]
+            },
+            mcp_servers=(),
+            routine_flow_links=(
+                {
+                    "id": "link-wh-1",
+                    "routineId": "r-wh-uuid-1",
+                    "fromAgentId": "agent-1",
+                    "toAgentId": "agent-2",
+                    "instruction": "handoff after webhook",
+                },
+            ),
+            routine_flow_positions={
+                "agent-1": [
+                    {"nodeKey": "routine:r-wh-uuid-1", "x": 12.0, "y": 34.0},
+                    {"nodeKey": "agent:agent-2", "x": 56.0, "y": 78.0},
+                ]
+            },
+            workflows=(),
+            agent_webhook_routes={"r-wh-uuid-1": "route-agent-1"},
+            channel_webhook_routes={"cr-wh-uuid-1": "route-ch-1"},
+        )
+        existing_wh_bindings = (
+            WebhookRoutineBinding("agent", "pr-review", "agent-1", "r-wh-uuid-1", "route-old", "Old Name"),
+            WebhookRoutineBinding("channel", "deploy-hook", "ch-1", "cr-wh-uuid-1", "route-ch-old", "Old Ch"),
+        )
+        snap = build_export_snapshot(
+            db,
+            files,
+            existing_webhook_bindings=existing_wh_bindings,
+        )
+        self.assertEqual(snap.agents[0]["routines"][0]["key"], "pr-review")
+        self.assertEqual(
+            snap.agents[0]["routines"][0]["webhook"],
+            {"eventType": "pull_request", "filters": [{"pointer": "/action", "value": "opened"}]},
+        )
+        self.assertNotIn("schedule", snap.agents[0]["routines"][0])
+        self.assertEqual(snap.channels[0]["routines"][0]["key"], "deploy-hook")
+        self.assertEqual(
+            snap.settings["routineFlows"],
+            [
+                {
+                    "routineKey": "pr-review",
+                    "fromAgentKey": "alpha",
+                    "toAgentKey": "beta",
+                    "instruction": "handoff after webhook",
+                }
+            ],
+        )
+        self.assertEqual(
+            snap.settings["routineFlowPositions"],
+            [
+                {"agentKey": "alpha", "nodeKey": "agent:beta", "x": 56.0, "y": 78.0},
+                {"agentKey": "alpha", "nodeKey": "routine:pr-review", "x": 12.0, "y": 34.0},
+            ],
+        )
+        self.assertEqual(
+            snap.webhook_routine_bindings,
+            (
+                WebhookRoutineBinding("agent", "pr-review", "agent-1", "r-wh-uuid-1", "route-agent-1", "PR Review"),
+                WebhookRoutineBinding("channel", "deploy-hook", "ch-1", "cr-wh-uuid-1", "route-ch-1", "Deploy Hook"),
+            ),
+        )

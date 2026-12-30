@@ -20,12 +20,14 @@ from typing import Any
 from unittest.mock import patch
 
 from openbot_setup.apply import apply_openbot
-from openbot_setup.bindings import binding_path, load_bindings
+from openbot_setup.bindings import binding_path, load_binding_cache, load_bindings
 from openbot_setup.cli import _apply_complete_message, main as cli_main
 from openbot_setup.constants import (
     AGENT_API_KEYS_DIRNAME,
+    AGENT_METADATA_FILENAME,
     AGENT_NOTIFICATION_LEVELS_FILENAME,
     AGENT_SKILL_LIMITS,
+    AGENTS_DIRNAME,
     APPROVAL_AUTOMATION_FILES,
     CHANNEL_ASSIGNMENT_LIMIT_MAX,
     CHANNEL_ASSIGNMENT_LIMIT_MIN,
@@ -51,6 +53,7 @@ from openbot_setup.constants import (
     SIDEBAR_SECTION_NAME_LIMIT,
     SIDEBAR_UNASSIGNED_SECTION_ID,
     VAULT_FILENAME,
+    WEBHOOK_SECRET_PREFIX,
     WORKFLOW_BUILDER_AGENT_ID,
 )
 from openbot_setup.domain import (
@@ -6606,3 +6609,585 @@ class ApplyTests(unittest.TestCase):
                 invalid_ctx.exception.errors,
             )
             self.assertEqual((untouched_dir / OPENBOT_DB_FILENAME).read_bytes(), db_before_invalid)
+
+    def test_apply_webhook_routines_create_update_preserve_revoke_reclaim_and_convert(self) -> None:
+        password = "apply-webhook-lifecycle-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            meta_a_path = cfg_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["routines"].append(
+                {
+                    "key": "github-pr-hook",
+                    "name": "PR Review Hook",
+                    "instruction": "Review opened PRs",
+                    "active": True,
+                    "timezone": "UTC",
+                    "webhook": {
+                        "eventType": "pull_request",
+                        "filters": [{"pointer": "/action", "value": "opened"}],
+                    },
+                    "limitPolicy": "wait",
+                    "missedPolicy": "skip",
+                    "runIn": "thread",
+                }
+            )
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            channels_path = cfg_dir / "channels.json"
+            channels = json.loads(channels_path.read_text(encoding="utf-8"))
+            channels[0]["routines"].append(
+                {
+                    "key": "deploy-channel-hook",
+                    "name": "Deploy Channel Hook",
+                    "instruction": "Post deploy updates",
+                    "active": True,
+                    "timezone": "UTC",
+                    "webhook": {
+                        "eventType": "deploy",
+                        "filters": [{"pointer": "/env", "value": "prod"}],
+                    },
+                    "limitPolicy": "skip",
+                    "missedPolicy": "run-once",
+                }
+            )
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+            settings_path = cfg_dir / "settings.json"
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            settings["routineFlows"].append(
+                {
+                    "routineKey": "github-pr-hook",
+                    "fromAgentKey": "agent-a",
+                    "toAgentKey": "agent-b",
+                    "instruction": "handoff from pr hook",
+                }
+            )
+            settings["routineFlowPositions"].append(
+                {"agentKey": "agent-a", "nodeKey": "routine:github-pr-hook", "x": 111.0, "y": 222.0}
+            )
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            format_openbot(config_dir=cfg_dir)
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            cache = load_binding_cache(cfg_dir, data_dir)
+            wh_by_key = {(b.owner_kind, b.key): b for b in cache.webhook_routines}
+            self.assertIn(("agent", "github-pr-hook"), wh_by_key)
+            self.assertIn(("channel", "deploy-channel-hook"), wh_by_key)
+            agent_wh_binding = wh_by_key[("agent", "github-pr-hook")]
+            channel_wh_binding = wh_by_key[("channel", "deploy-channel-hook")]
+            self.assertTrue(is_uuid_v4(agent_wh_binding.routine_id))
+            self.assertTrue(is_uuid_v4(agent_wh_binding.route_id))
+            self.assertTrue(is_uuid_v4(channel_wh_binding.routine_id))
+            self.assertTrue(is_uuid_v4(channel_wh_binding.route_id))
+
+            resolver = SafeStorageResolver(password, data_dir=data_dir)
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            try:
+                agent_wh_row = conn.execute(
+                    "SELECT route_id, event_type, filters_json, secret_ciphertext, url, created_at FROM projection_routine_webhooks WHERE routine_id = ?",
+                    (agent_wh_binding.routine_id,),
+                ).fetchone()
+                channel_wh_row = conn.execute(
+                    "SELECT route_id, event_type, filters_json, secret_ciphertext, url, created_at FROM projection_channel_routine_webhooks WHERE routine_id = ?",
+                    (channel_wh_binding.routine_id,),
+                ).fetchone()
+                flow_row = conn.execute(
+                    "SELECT from_agent_id, to_agent_id, instruction FROM routine_flow_links WHERE routine_id = ?",
+                    (agent_wh_binding.routine_id,),
+                ).fetchone()
+                pos_row = conn.execute(
+                    "SELECT x, y FROM routine_flow_positions WHERE canvas_agent_id = 'agent-a' AND node_key = ?",
+                    (f"routine:{agent_wh_binding.routine_id}",),
+                ).fetchone()
+            finally:
+                conn.close()
+
+            self.assertIsNotNone(agent_wh_row)
+            self.assertIsNotNone(channel_wh_row)
+            self.assertEqual(agent_wh_row[0], agent_wh_binding.route_id)
+            self.assertEqual(agent_wh_row[1], "pull_request")
+            self.assertEqual(json.loads(agent_wh_row[2]), [{"pointer": "/action", "value": "opened"}])
+            self.assertIsNone(agent_wh_row[4])
+            agent_secret = resolver.decrypt_base64(agent_wh_row[3], "agent-wh")
+            self.assertTrue(agent_secret.startswith(WEBHOOK_SECRET_PREFIX))
+            self.assertEqual(len(base64.b64decode(agent_secret[len(WEBHOOK_SECRET_PREFIX):])), 32)
+            self.assertEqual(flow_row, ("agent-a", "agent-b", "handoff from pr hook"))
+            self.assertEqual(pos_row, (111.0, 222.0))
+
+            self.assertEqual(channel_wh_row[0], channel_wh_binding.route_id)
+            self.assertEqual(channel_wh_row[1], "deploy")
+            self.assertIsNone(channel_wh_row[4])
+            channel_secret = resolver.decrypt_base64(channel_wh_row[3], "channel-wh")
+            self.assertTrue(channel_secret.startswith(WEBHOOK_SECRET_PREFIX))
+            self.assertEqual(len(base64.b64decode(channel_secret[len(WEBHOOK_SECRET_PREFIX):])), 32)
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+            self.assertFalse(
+                export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).changed
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "UPDATE projection_routine_webhooks SET url = 'https://relay.example/wh/agent-live' WHERE routine_id = ?",
+                (agent_wh_binding.routine_id,),
+            )
+            conn.execute(
+                "UPDATE projection_channel_routine_webhooks SET url = 'https://relay.example/wh/channel-live' WHERE routine_id = ?",
+                (channel_wh_binding.routine_id,),
+            )
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-paused-unmanaged', 'agent-a', 'Unmanaged Paused', 'Keep untouched', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-paused-unmanaged', 'route-unmanaged-paused', 'custom', '[]', 'dW5tYW5hZ2Vk', 'https://relay.example/wh/unmanaged', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO projection_webhook_receipts VALUES ('rcpt-1', 'agent', ?, 'deliv-1', 'pull_request', 'started', NULL, NULL, '2026-12-05T02:00:00Z')",
+                (agent_wh_binding.routine_id,),
+            )
+            conn.commit()
+            conn.close()
+
+            for r in meta_a["routines"]:
+                if r["key"] == "github-pr-hook":
+                    r["name"] = "PR Review Hook Renamed"
+                    r["instruction"] = "Review PRs thoroughly"
+                    r["webhook"] = {
+                        "eventType": "pull_request",
+                        "filters": [
+                            {"pointer": "/action", "value": "opened"},
+                            {"pointer": "/draft", "value": False},
+                        ],
+                    }
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            updated_agent_wh = conn.execute(
+                "SELECT route_id, event_type, filters_json, secret_ciphertext, url, created_at FROM projection_routine_webhooks WHERE routine_id = ?",
+                (agent_wh_binding.routine_id,),
+            ).fetchone()
+            unmanaged_paused = conn.execute(
+                "SELECT route_id, url, secret_ciphertext FROM projection_routine_webhooks WHERE routine_id = 'r-wh-paused-unmanaged'"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(updated_agent_wh[0], agent_wh_row[0])
+            self.assertEqual(updated_agent_wh[3], agent_wh_row[3])
+            self.assertEqual(updated_agent_wh[4], "https://relay.example/wh/agent-live")
+            self.assertEqual(updated_agent_wh[5], agent_wh_row[5])
+            self.assertEqual(
+                json.loads(updated_agent_wh[2]),
+                [{"pointer": "/action", "value": "opened"}, {"pointer": "/draft", "value": False}],
+            )
+            self.assertEqual(unmanaged_paused, ("route-unmanaged-paused", "https://relay.example/wh/unmanaged", "dW5tYW5hZ2Vk"))
+
+            binding_path(cfg_dir).unlink()
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            rebuilt_cache = load_binding_cache(cfg_dir, data_dir)
+            rebuilt_by_key = {(b.owner_kind, b.key): b for b in rebuilt_cache.webhook_routines}
+            self.assertEqual(rebuilt_by_key[("agent", "github-pr-hook")].routine_id, agent_wh_binding.routine_id)
+            self.assertEqual(rebuilt_by_key[("agent", "github-pr-hook")].route_id, agent_wh_row[0])
+            self.assertEqual(rebuilt_by_key[("channel", "deploy-channel-hook")].routine_id, channel_wh_binding.routine_id)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "UPDATE projection_agent_routines SET active = 0 WHERE routine_id = ?",
+                (agent_wh_binding.routine_id,),
+            )
+            conn.execute(
+                "UPDATE projection_channel_routines SET active = 0 WHERE routine_id = ?",
+                (channel_wh_binding.routine_id,),
+            )
+            conn.commit()
+            conn.close()
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            reclaimed_agent = conn.execute(
+                "SELECT r.active, w.route_id, w.secret_ciphertext, w.url FROM projection_agent_routines r JOIN projection_routine_webhooks w ON w.routine_id = r.routine_id WHERE r.routine_id = ?",
+                (agent_wh_binding.routine_id,),
+            ).fetchone()
+            reclaimed_channel = conn.execute(
+                "SELECT r.active, w.route_id, w.secret_ciphertext, w.url FROM projection_channel_routines r JOIN projection_channel_routine_webhooks w ON w.routine_id = r.routine_id WHERE r.routine_id = ?",
+                (channel_wh_binding.routine_id,),
+            ).fetchone()
+            conn.close()
+            self.assertEqual(reclaimed_agent, (1, agent_wh_row[0], agent_wh_row[3], "https://relay.example/wh/agent-live"))
+            self.assertEqual(reclaimed_channel, (1, channel_wh_row[0], channel_wh_row[3], "https://relay.example/wh/channel-live"))
+
+            for r in meta_a["routines"]:
+                if r["key"] == "r-daily":
+                    r.pop("schedule")
+                    r["webhook"] = {"eventType": "daily_event", "filters": []}
+            meta_a["routines"] = [r for r in meta_a["routines"] if r["key"] != "github-pr-hook"]
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            settings["routineFlows"] = [f for f in settings["routineFlows"] if f["routineKey"] != "github-pr-hook"]
+            settings["routineFlowPositions"] = [
+                p for p in settings["routineFlowPositions"] if p["nodeKey"] != "routine:github-pr-hook"
+            ]
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+            for r in channels[0]["routines"]:
+                if r["key"] == "deploy-channel-hook":
+                    r.pop("webhook")
+                    r["schedule"] = {"kind": "daily", "time": "11:00"}
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            revoked = {
+                row[0]
+                for row in conn.execute("SELECT route_id FROM projection_webhook_route_revocations").fetchall()
+            }
+            receipts_left = conn.execute(
+                "SELECT COUNT(*) FROM projection_webhook_receipts WHERE routine_id = ?",
+                (agent_wh_binding.routine_id,),
+            ).fetchone()[0]
+            converted_daily_wh = conn.execute(
+                "SELECT event_type FROM projection_routine_webhooks WHERE routine_id = 'r-daily'"
+            ).fetchone()
+            converted_daily_trig = conn.execute(
+                "SELECT COUNT(*) FROM projection_routine_triggers WHERE routine_id = 'r-daily'"
+            ).fetchone()[0]
+            converted_ch_trig = conn.execute(
+                "SELECT schedule_json FROM projection_channel_routine_triggers WHERE routine_id = 'deploy-channel-hook'"
+            ).fetchone()
+            conn.close()
+
+            self.assertIn(agent_wh_row[0], revoked)
+            self.assertIn(channel_wh_row[0], revoked)
+            self.assertEqual(receipts_left, 0)
+            self.assertEqual(converted_daily_wh, ("daily_event",))
+            self.assertEqual(converted_daily_trig, 0)
+            self.assertEqual(json.loads(converted_ch_trig[0]), {"kind": "daily", "time": "11:00"})
+
+            self.assertEqual(
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                (),
+            )
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            r_daily_route = conn.execute(
+                "SELECT route_id FROM projection_routine_webhooks WHERE routine_id = 'r-daily'"
+            ).fetchone()[0]
+            conn.close()
+
+            shutil.rmtree(cfg_dir / AGENTS_DIRNAME / "agent-a")
+            channels[0]["members"] = ["agent-b"]
+            channels[0]["lead"] = "agent-b"
+            channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+            settings["routineFlows"] = []
+            settings["routineFlowPositions"] = []
+            settings["sidebarSections"] = [
+                {
+                    **sec,
+                    "agentKeys": [k for k in sec.get("agentKeys", []) if k != "agent-a"],
+                }
+                for sec in settings.get("sidebarSections", [])
+            ]
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            vault_path = cfg_dir / "vault.json"
+            vault = json.loads(vault_path.read_text(encoding="utf-8"))
+            for field_name in ("logins", "cards", "contact_info"):
+                for item in vault[field_name]:
+                    if isinstance(item.get("agents"), list):
+                        item["agents"] = [a for a in item["agents"] if a != "agent-a"]
+            vault_path.write_text(json.dumps(vault, indent=2) + "\n", encoding="utf-8")
+            wf_path = cfg_dir / "workflows.json"
+            wfs = json.loads(wf_path.read_text(encoding="utf-8"))
+            for wf in wfs:
+                for node in wf["graph"]["nodes"]:
+                    if node.get("fields", {}).get("agentId") == "agent-a":
+                        node["fields"]["agentId"] = "agent-b"
+            wf_path.write_text(json.dumps(wfs, indent=2) + "\n", encoding="utf-8")
+
+            apply_openbot(
+                config_dir=cfg_dir,
+                openbot_data_dir=data_dir,
+                vault_key=password,
+                auto_approve=True,
+                agents_root=root / "agents",
+                output_stream=io.StringIO(),
+                error_stream=io.StringIO(),
+            )
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            revoked_after_agent_delete = {
+                row[0]
+                for row in conn.execute("SELECT route_id FROM projection_webhook_route_revocations").fetchall()
+            }
+            conn.close()
+            self.assertIn(r_daily_route, revoked_after_agent_delete)
+            self.assertIn("route-unmanaged-paused", revoked_after_agent_delete)
+
+    def test_apply_webhook_enforces_route_limit_and_missing_table_guard(self) -> None:
+        password = "apply-webhook-guard-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            for idx in range(64):
+                rid = f"r-paused-fill-{idx}"
+                conn.execute(
+                    "INSERT INTO projection_agent_routines VALUES (?, 'agent-a', ?, 'paused', 0, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')",
+                    (rid, f"Paused {idx}"),
+                )
+                conn.execute(
+                    "INSERT INTO projection_routine_webhooks VALUES (?, ?, NULL, '[]', 'ZW5j', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                    (rid, f"route-fill-{idx}"),
+                )
+            conn.commit()
+            conn.close()
+
+            meta_a_path = cfg_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            meta_a["routines"].append(
+                {
+                    "key": "over-limit-hook",
+                    "name": "Over Limit",
+                    "instruction": "Should fail",
+                    "active": True,
+                    "timezone": "UTC",
+                    "webhook": {"eventType": None, "filters": []},
+                    "limitPolicy": "wait",
+                    "missedPolicy": "skip",
+                    "runIn": "chat",
+                }
+            )
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaises(ApplyError) as limit_ctx:
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn("exceed OpenBot maximum of 64", str(limit_ctx.exception))
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("DROP TABLE projection_routine_webhooks")
+            conn.commit()
+            conn.close()
+
+            with self.assertRaises(ApplyError) as missing_ctx:
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+            self.assertIn("missing projection_routine_webhooks table", str(missing_ctx.exception))
+
+    def test_property_webhook_routines_preserve_identity_across_random_mutations(self) -> None:
+        rng = random.Random(20261231)
+        password = "prop-webhook-preserve-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+            cfg_dir = root / "repo-cfg"
+            export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+
+            meta_a_path = cfg_dir / AGENTS_DIRNAME / "agent-a" / AGENT_METADATA_FILENAME
+            channels_path = cfg_dir / "channels.json"
+            resolver = SafeStorageResolver(password, data_dir=data_dir)
+
+            known_agent_identity: dict[str, tuple[str, str, str, str | None]] = {}
+            known_channel_identity: dict[str, tuple[str, str, str, str | None]] = {}
+            revoked_expected: set[str] = set()
+
+            for step in range(10):
+                meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+                channels = json.loads(channels_path.read_text(encoding="utf-8"))
+
+                agent_wh_keys = [f"a-wh-{i}" for i in range(4) if rng.random() < 0.65]
+                channel_wh_keys = [f"c-wh-{i}" for i in range(3) if rng.random() < 0.65]
+
+                prev_agent_keys = set(known_agent_identity)
+                for removed_key in prev_agent_keys - set(agent_wh_keys):
+                    revoked_expected.add(known_agent_identity.pop(removed_key)[1])
+
+                prev_channel_keys = set(known_channel_identity)
+                for removed_key in prev_channel_keys - set(channel_wh_keys):
+                    revoked_expected.add(known_channel_identity.pop(removed_key)[1])
+
+                meta_a["routines"] = [
+                    r for r in meta_a["routines"] if "webhook" not in r
+                ] + [
+                    {
+                        "key": key,
+                        "name": f"Agent Hook {key} s{step}",
+                        "instruction": f"Handle {key} step {step}",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {
+                            "eventType": rng.choice([None, "pull_request", "issue.created"]),
+                            "filters": [
+                                {"pointer": "/step", "value": step},
+                                {"pointer": "/flag", "value": rng.choice([True, False, None, "ok"])},
+                            ] if rng.random() < 0.7 else [],
+                        },
+                        "limitPolicy": rng.choice(["wait", "skip"]),
+                        "missedPolicy": rng.choice(["skip", "run-once"]),
+                        "runIn": rng.choice(["chat", "thread"]),
+                    }
+                    for key in agent_wh_keys
+                ]
+                channels[0]["routines"] = [
+                    r for r in channels[0]["routines"] if "webhook" not in r
+                ] + [
+                    {
+                        "key": key,
+                        "name": f"Channel Hook {key} s{step}",
+                        "instruction": f"Notify {key} step {step}",
+                        "active": True,
+                        "timezone": "UTC",
+                        "webhook": {
+                            "eventType": rng.choice([None, "deploy", "alert"]),
+                            "filters": [{"pointer": "/env", "value": "prod"}] if rng.random() < 0.5 else [],
+                        },
+                        "limitPolicy": rng.choice(["wait", "skip"]),
+                        "missedPolicy": rng.choice(["skip", "run-once"]),
+                    }
+                    for key in channel_wh_keys
+                ]
+
+                meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+                channels_path.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8")
+                format_openbot(config_dir=cfg_dir)
+
+                apply_openbot(
+                    config_dir=cfg_dir,
+                    openbot_data_dir=data_dir,
+                    vault_key=password,
+                    auto_approve=True,
+                    agents_root=root / "agents",
+                    output_stream=io.StringIO(),
+                    error_stream=io.StringIO(),
+                )
+
+                cache = load_binding_cache(cfg_dir, data_dir)
+                by_key = {(b.owner_kind, b.key): b for b in cache.webhook_routines}
+                conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+                try:
+                    for key in agent_wh_keys:
+                        b = by_key[("agent", key)]
+                        row = conn.execute(
+                            "SELECT route_id, secret_ciphertext, url FROM projection_routine_webhooks WHERE routine_id = ?",
+                            (b.routine_id,),
+                        ).fetchone()
+                        self.assertIsNotNone(row)
+                        current_ident = (b.routine_id, row[0], row[1], row[2])
+                        if key in known_agent_identity:
+                            self.assertEqual(current_ident, known_agent_identity[key])
+                        else:
+                            self.assertIsNone(row[2])
+                            dec = resolver.decrypt_base64(row[1], f"prop-{key}")
+                            self.assertTrue(dec.startswith(WEBHOOK_SECRET_PREFIX))
+                            live_url = f"https://relay.example/wh/{row[0]}"
+                            conn.execute(
+                                "UPDATE projection_routine_webhooks SET url = ? WHERE routine_id = ?",
+                                (live_url, b.routine_id),
+                            )
+                            known_agent_identity[key] = (b.routine_id, row[0], row[1], live_url)
+                    for key in channel_wh_keys:
+                        b = by_key[("channel", key)]
+                        row = conn.execute(
+                            "SELECT route_id, secret_ciphertext, url FROM projection_channel_routine_webhooks WHERE routine_id = ?",
+                            (b.routine_id,),
+                        ).fetchone()
+                        self.assertIsNotNone(row)
+                        current_ident = (b.routine_id, row[0], row[1], row[2])
+                        if key in known_channel_identity:
+                            self.assertEqual(current_ident, known_channel_identity[key])
+                        else:
+                            self.assertIsNone(row[2])
+                            dec = resolver.decrypt_base64(row[1], f"prop-{key}")
+                            self.assertTrue(dec.startswith(WEBHOOK_SECRET_PREFIX))
+                            live_url = f"https://relay.example/wh/{row[0]}"
+                            conn.execute(
+                                "UPDATE projection_channel_routine_webhooks SET url = ? WHERE routine_id = ?",
+                                (live_url, b.routine_id),
+                            )
+                            known_channel_identity[key] = (b.routine_id, row[0], row[1], live_url)
+                    revoked_now = {
+                        r[0]
+                        for r in conn.execute("SELECT route_id FROM projection_webhook_route_revocations").fetchall()
+                    }
+                    self.assertTrue(revoked_expected.issubset(revoked_now))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                self.assertEqual(
+                    plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).operations,
+                    (),
+                )
+                self.assertFalse(
+                    export_openbot(output_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password).changed
+                )

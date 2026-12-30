@@ -15,8 +15,10 @@ from .constants import (
 )
 from .context import current_repository_root
 from .domain import (
+    canonical_webhook_config,
     desired_agent_memory_source,
     is_managed_routine,
+    is_webhook_routine,
     normalize_channel_assignment_limit,
     normalize_channel_parallel_limit,
     normalize_channel_retry_rule,
@@ -55,18 +57,21 @@ def canonical_routine(routine: dict[str, Any], *, is_agent: bool) -> dict[str, A
         "instruction": "" if raw_instruction is None else str(raw_instruction),
         "active": bool(routine.get("active", True)),
         "timezone": "UTC" if raw_timezone is None else str(raw_timezone),
-        "schedule": copy.deepcopy(routine.get("schedule", {})),
-        "limitPolicy": (
-            str(routine["limitPolicy"])
-            if routine.get("limitPolicy") is not None
-            else "wait"
-        ),
-        "missedPolicy": (
-            str(routine["missedPolicy"])
-            if routine.get("missedPolicy") is not None
-            else "skip"
-        ),
     }
+    if is_webhook_routine(routine):
+        entry["webhook"] = canonical_webhook_config(routine["webhook"])
+    else:
+        entry["schedule"] = copy.deepcopy(routine.get("schedule", {}))
+    entry["limitPolicy"] = (
+        str(routine["limitPolicy"])
+        if routine.get("limitPolicy") is not None
+        else "wait"
+    )
+    entry["missedPolicy"] = (
+        str(routine["missedPolicy"])
+        if routine.get("missedPolicy") is not None
+        else "skip"
+    )
     if is_agent:
         entry["runIn"] = (
             str(routine["runIn"])
@@ -86,7 +91,7 @@ def canonical_routines(
             canonical_routine(r, is_agent=is_agent)
             for r in routines
             if isinstance(r, dict)
-            and is_managed_routine(r.get("schedule"), r.get("active", True))
+            and is_managed_routine(r.get("schedule"), r.get("active", True), r.get("webhook"))
         ),
         key=lambda r: str(r["key"]),
     )

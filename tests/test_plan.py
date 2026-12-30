@@ -2206,3 +2206,84 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(plan_res.returncode, 1)
             self.assertIn("channels.json[0].parallelLimit: expected integer between 1 and 8", plan_res.stderr)
             self.assertIn("channels.json[0].assignmentLimit: expected integer between 1 and 64", plan_res.stderr)
+
+    def test_plan_webhook_routines_matching_drift_and_ambiguity(self) -> None:
+        password = "plan-webhook-pw"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "openbot-data"
+            data_dir.mkdir()
+            _seed_full_openbot_dir(data_dir, lambda s: _encrypt_host_secret(s, password))
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-1', 'agent-a', 'PR Review', 'Review opened PR', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'thread')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-1', 'route-a-1', 'pull_request', ?, 'ZW5j', 'https://relay.example/wh/route-a-1', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)",
+                (json.dumps([{"pointer": "/action", "value": "opened"}]),),
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routines VALUES ('cr-wh-1', 'ch-1', 'Deploy Alert', 'Notify deploy', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip')"
+            )
+            conn.execute(
+                "INSERT INTO projection_channel_routine_webhooks VALUES ('cr-wh-1', 'route-c-1', 'deploy', '[]', 'ZW5j', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_dir = root / "repo-cfg"
+            cfg_dir.mkdir()
+            exp = self._run_cli(
+                ["export", "--output", str(cfg_dir), "--openbot-dir", str(data_dir), "--vault-key", password],
+                cwd=root,
+            )
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "UPDATE projection_routine_webhooks SET route_id = 'route-a-new', url = 'https://relay.example/wh/route-a-new' WHERE routine_id = 'r-wh-1'"
+            )
+            conn.execute(
+                "UPDATE projection_channel_routine_webhooks SET url = 'https://relay.example/wh/route-c-1' WHERE routine_id = 'cr-wh-1'"
+            )
+            conn.commit()
+            conn.close()
+
+            no_diff = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(no_diff.operations, ())
+
+            binding_path(cfg_dir).unlink()
+            meta_a_path = cfg_dir / "agents" / "agent-a" / "metadata.json"
+            meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+            for routine in meta_a["routines"]:
+                if routine["key"] == "r-wh-1":
+                    routine["key"] = "friendly-pr-review"
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+
+            name_matched = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual(name_matched.operations, ())
+            self.assertEqual(dict(name_matched.agent_webhook_routine_ids), {"friendly-pr-review": "r-wh-1"})
+
+            for routine in meta_a["routines"]:
+                if routine["key"] == "friendly-pr-review":
+                    routine["webhook"]["filters"].append({"pointer": "/draft", "value": False})
+            meta_a_path.write_text(json.dumps(meta_a, indent=2) + "\n", encoding="utf-8")
+            filter_diff = plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertEqual([(op.resource_type, op.key, op.action) for op in filter_diff.operations], [("agent", "agent-a", "update")])
+            self.assertEqual([c.field for c in filter_diff.operations[0].changes], ["routines"])
+
+            conn = sqlite3.connect(data_dir / OPENBOT_DB_FILENAME)
+            conn.execute(
+                "INSERT INTO projection_agent_routines VALUES ('r-wh-dup', 'agent-a', 'PR Review', 'Duplicate name', 1, 'UTC', '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1, 'wait', 'skip', 'chat')"
+            )
+            conn.execute(
+                "INSERT INTO projection_routine_webhooks VALUES ('r-wh-dup', 'route-a-dup', NULL, '[]', 'ZW5j', NULL, '2026-12-05T01:00:00Z', '2026-12-05T02:00:00Z', 1)"
+            )
+            conn.commit()
+            conn.close()
+
+            with self.assertRaises(PlanError) as ambig_ctx:
+                plan_openbot(config_dir=cfg_dir, openbot_data_dir=data_dir, vault_key=password)
+            self.assertIn("matches multiple existing OpenBot webhook routines", "\n".join(ambig_ctx.exception.errors))
