@@ -21,7 +21,7 @@ from .constants import (
     RUN_MARKER_STALE_SECONDS,
     WEBHOOK_MAX_ROUTES,
 )
-from .context import default_agents_root
+from .context import default_agents_root, linux_openbot_service_command
 from .domain import (
     DesiredState,
     Plan,
@@ -59,12 +59,8 @@ def _running_openbot_error_message(platform: str | None = None) -> str:
     )
     target_platform = sys.platform if platform is None else platform
     if target_platform.startswith("linux"):
-        return (
-            f"{base}\n"
-            "Stop OpenBot on Linux first, for example:\n"
-            "  sudo openbot stop\n"
-            "  sudo systemctl stop openbot"
-        )
+        cmd = linux_openbot_service_command("stop")
+        return f"{base}\nStop OpenBot on Linux first:\n  {cmd}"
     return base
 
 

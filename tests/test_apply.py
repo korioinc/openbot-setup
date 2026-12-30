@@ -318,8 +318,10 @@ class ApplyTests(unittest.TestCase):
             with self.assertRaises(ApplyError) as linux_ctx:
                 check_openbot_not_running(data_dir, now_ms=now_ms, platform="linux")
             linux_msg = str(linux_ctx.exception)
-            self.assertIn("sudo openbot stop", linux_msg)
-            self.assertIn("sudo systemctl stop openbot", linux_msg)
+            self.assertIn(
+                "Stop OpenBot on Linux first:\n  sudo openbot stop && sudo systemctl stop openbot",
+                linux_msg,
+            )
             self.assertNotIn("systemctl --user", linux_msg)
             self.assertNotIn("pkill", linux_msg)
 
@@ -3795,10 +3797,12 @@ class ApplyTests(unittest.TestCase):
 
     def test_apply_complete_message_prints_linux_start_guidance_when_mutated(self) -> None:
         linux_mutated = _apply_complete_message(0, 1, 0, platform="linux")
-        self.assertIn("Apply complete! Resources: 0 added, 1 changed, 0 destroyed.", linux_mutated)
-        self.assertIn("Start OpenBot on Linux again, for example:", linux_mutated)
-        self.assertIn("  sudo openbot start", linux_mutated)
-        self.assertIn("  sudo systemctl start openbot", linux_mutated)
+        self.assertEqual(
+            linux_mutated,
+            "Apply complete! Resources: 0 added, 1 changed, 0 destroyed.\n"
+            "Start OpenBot on Linux again:\n"
+            "  sudo openbot start && sudo systemctl start openbot",
+        )
 
         linux_noop = _apply_complete_message(0, 0, 0, platform="linux")
         self.assertEqual(
@@ -3850,9 +3854,10 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             out_linux = stdout_linux.getvalue()
             self.assertIn("Apply complete! Resources: 0 added, 1 changed, 0 destroyed.", out_linux)
-            self.assertIn("Start OpenBot on Linux again, for example:\n", out_linux)
-            self.assertIn("  sudo openbot start\n", out_linux)
-            self.assertIn("  sudo systemctl start openbot\n", out_linux)
+            self.assertIn(
+                "Start OpenBot on Linux again:\n  sudo openbot start && sudo systemctl start openbot\n",
+                out_linux,
+            )
 
             stdout_noop = io.StringIO()
             with (
@@ -3872,6 +3877,7 @@ class ApplyTests(unittest.TestCase):
                 )
             self.assertEqual(rc_noop, 0)
             self.assertNotIn("sudo openbot start", stdout_noop.getvalue())
+            self.assertNotIn("sudo systemctl start openbot", stdout_noop.getvalue())
 
     def test_apply_preserves_local_unmanaged_routines_flows_positions_and_guards_collisions(self) -> None:
         password = "apply-once-preserve-pw"

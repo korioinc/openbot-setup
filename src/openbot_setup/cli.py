@@ -8,7 +8,11 @@ from pathlib import Path
 
 from . import __version__
 from .apply import apply_openbot, plan_counts
-from .context import current_repository_root, default_openbot_data_dir
+from .context import (
+    current_repository_root,
+    default_openbot_data_dir,
+    linux_openbot_service_command,
+)
 from .errors import ApplyCancelled, OpenBotSetupError
 from .export import export_openbot
 from .formatting import format_openbot
@@ -29,12 +33,8 @@ def _apply_complete_message(
     )
     target_platform = sys.platform if platform is None else platform
     if (added or changed or destroyed) and target_platform.startswith("linux"):
-        return (
-            f"{base}\n"
-            "Start OpenBot on Linux again, for example:\n"
-            "  sudo openbot start\n"
-            "  sudo systemctl start openbot"
-        )
+        cmd = linux_openbot_service_command("start")
+        return f"{base}\nStart OpenBot on Linux again:\n  {cmd}"
     return base
 
 

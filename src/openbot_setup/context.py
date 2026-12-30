@@ -99,3 +99,7 @@ def default_openbot_data_dir() -> Path:
         base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
         return base / "OpenBot"
     return linux_service_user_home() / ".config" / "OpenBot"
+
+
+def linux_openbot_service_command(action: str) -> str:
+    return f"sudo openbot {action} && sudo systemctl {action} openbot"
